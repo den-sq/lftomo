@@ -265,3 +265,19 @@ def test_cuda_bac_failure_includes_early_and_late_batches(monkeypatch):
 		Pipeline([zinger, create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
 			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION).run(state)
 	assert [p["nonfinite_count"] for p in caught.value.qc["projections"]] == [64, 0, 64]
+
+
+def test_r254_bac_floors_nonpositive_output_before_inversion(monkeypatch, hotopy_holo):
+	class FakeBAC:
+		def __call__(self, image):
+			return np.array([[np.nan, -1, 0, 0.5]], dtype=np.float32)
+
+	monkeypatch.setattr(hotopy_holo, "BronnikovAidedCorrection", FakeBAC, raising=False)
+	config = StageConfig(kind="phase", algorithm="bronnikov_aided", params={
+		"alpha": 2.4, "gamma": 1.2, "floor_output_nonpositive": True, "invert": True,
+	})
+	working = np.ones((1, 1, 4), dtype=np.float32)
+	result = Pipeline([create_stage(config)]).run(_state(working, config))
+	np.testing.assert_array_equal(
+		np.asarray(result.working_array), np.array([[[-1e-9, -1e-9, -1e-9, -0.5]]], dtype=np.float32),
+	)

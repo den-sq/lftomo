@@ -1,8 +1,11 @@
 import hashlib
+from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
 import tifffile as tf
+import yaml
 
 import lftomo.reference as reference_module
 from lftomo.reference import (
@@ -18,7 +21,7 @@ from lftomo.reference import (
 	sha256_file,
 )
 from lftomo.util.converter import CONVERTER
-from lftomo.util.shapes import ChunkGrid, Interval, Y
+from lftomo.util.shapes import ChunkGrid, Interval, Theta, Y
 
 
 @pytest.mark.parametrize(("numpy_version", "tomopy_version", "compatible"), (
@@ -141,3 +144,151 @@ def test_numerical_comparison_rejects_unrelated_output(tmp_path):
 
 	assert not result.passed
 	assert result.correlation < NumericalTolerance().min_correlation
+
+
+def _archive(tmp_path, dataset, producer):
+	metadata = Path(__file__).parent / "tier2_metadata"
+	archive = tmp_path / "reference" / producer
+	shutil.copytree(metadata / "references" / dataset / producer, archive)
+	shutil.copyfile(metadata / f"{dataset}.yaml", tmp_path / "scan.yaml")
+	return archive
+
+
+@pytest.mark.parametrize(("dataset", "producer"), [
+	("phase_contrast_hdf5", "r254"), ("phase_contrast_hdf5", "b10_recon"), ("striping_tiff", "recon_minimal"),
+])
+def test_archives_without_exact_provenance_still_skip(tmp_path, dataset, producer):
+	_archive(tmp_path, dataset, producer)
+	with pytest.raises(ReferenceNotReproducible):
+		run_reference_archive(tmp_path, producer)
+
+
+def test_striping_uses_archived_tiff_pipeline_and_only_writes_to_scratch(tmp_path, monkeypatch):
+	archive = _archive(tmp_path, "striping_tiff", "r254")
+	recipe = archive / "pipeline.yaml"
+	document = yaml.safe_load(recipe.read_text())
+	# Distinguish an actual expansion from either a bundled template or a hard-coded TIFF recipe.
+	next(stage for stage in document["pipeline"] if stage["kind"] == "center")["params"]["value_px"] = 6179.5
+	recipe.write_text(yaml.safe_dump(document))
+	(archive / "recon").mkdir()
+	frozen = archive / "recon/rec_01800.tif"
+	tf.imwrite(frozen, np.arange(64, dtype=np.float32).reshape(8, 8))
+	digest = sha256_file(frozen)
+	(archive / "recon.sha256").write_text(f"{digest}  recon/rec_01800.tif\n")
+
+	def run(pipeline, scan, output, *, source_window, window_config):
+		from lftomo.runner import load_recon
+
+		recon, _ = load_recon(pipeline)
+		assert recon.output_path is None
+		assert recon.pipeline[0].algorithm == "tiff_stack"
+		assert recon.pipeline[0].params["projection_count"] == 3937
+		assert next(stage for stage in recon.pipeline if stage.kind == "center").params["value_px"] == 6179.5
+		assert Path(recon.pipeline[1].params["pre_gain"]) == archive / "gains/gain.tif"
+		assert not output.is_relative_to(archive)
+		assert source_window.interval("Y") == Y.interval(1800, 1801)
+		output.mkdir()
+		shutil.copyfile(frozen, output / frozen.name)
+
+	monkeypatch.setattr(reference_module, "_validate_tomopy_numpy_runtime", lambda: None)
+	monkeypatch.setattr(reference_module, "run_reconstruction", run)
+	diagnostics = tmp_path / "generated"
+	report = run_reference_archive(tmp_path, "r254", slices=[1800], generated_output_dir=diagnostics)
+	assert sha256_file(diagnostics / "unified_01800.tif") == digest
+	assert report.passed and report.pipeline == str(recipe)
+	assert sha256_file(frozen) == digest
+	with pytest.raises(ValueError, match="outside the immutable"):
+		run_reference_archive(tmp_path, "r254", slices=[1800], generated_output_dir=archive / "recon")
+	linked = tmp_path / "linked"
+	linked.mkdir()
+	(linked / "unified_01800.tif").symlink_to(frozen)
+	with pytest.raises(FileExistsError):
+		run_reference_archive(tmp_path, "r254", slices=[1800], generated_output_dir=linked)
+	monkeypatch.setenv("LFTOMO_TIER2_SCRATCH", str(archive / "recon"))
+	with pytest.raises(ValueError, match="outside the immutable"):
+		run_reference_archive(tmp_path, "r254", slices=[1800])
+
+
+def test_reference_rejects_mismatched_pipeline(tmp_path, monkeypatch):
+	archive = _archive(tmp_path, "striping_tiff", "r254")
+	document = yaml.safe_load((archive / "pipeline.yaml").read_text())
+	document["metadata"]["dataset"] = "phase_contrast_hdf5"
+	(archive / "pipeline.yaml").write_text(yaml.safe_dump(document))
+	monkeypatch.setattr(reference_module, "_validate_tomopy_numpy_runtime", lambda: None)
+	with pytest.raises(ValueError, match="must match"):
+		run_reference_archive(tmp_path, "r254")
+
+
+def test_helical_archive_uses_local_rotation_and_absolute_file_indices(tmp_path):
+	archive = _archive(tmp_path, "helical_tiff", "r254")
+	scan, _ = reference_module.load_scan(tmp_path / "scan.yaml")
+	available = list(range(8350, 8360))
+	_, source = reference_module._archive_pipeline(
+		archive / "pipeline.yaml", scan, "helical_tiff", "r254", available, available[2:5],
+	)
+	assert source.raw.interval("Theta") == Theta.interval(8350, 16350)
+	assert source.dataset.full_window().interval("Y") == Y.interval(2, 5)
+	np.testing.assert_array_equal(source.dataset.acquisition_indices, np.arange(8350, 16350))
+	np.testing.assert_array_equal(source.dataset.angles, np.linspace(0, 2 * np.pi, 8000, dtype=np.float32))
+	_, shifts, _, stop = source.remap.output_geometry(
+		source.raw.shape, source.remap.params.pitch_px_per_projection, source.raw.internal,
+	)
+	np.testing.assert_array_equal(stop - 1 + shifts, 3055 - np.rint(3057 * np.arange(8000) / 8756))
+
+
+@pytest.mark.system
+def test_bounded_helical_subset_matches_direct_reconstruction(tmp_path, monkeypatch):
+	tomopy = pytest.importorskip("tomopy")
+	archive = _archive(tmp_path, "helical_tiff", "r254")
+	scan = yaml.safe_load((tmp_path / "scan.yaml").read_text())
+	scan["n_projections"] = scan["acquisition"]["n_projections"] = 32
+	scan["detector"].update(rows=8, columns=32)
+	(tmp_path / "scan.yaml").write_text(yaml.safe_dump(scan))
+	metadata = yaml.safe_load((archive / "metadata.yaml").read_text())
+	metadata["reference_selection"]["slices"] = [12, 13]
+	(archive / "metadata.yaml").write_text(yaml.safe_dump(metadata))
+	document = yaml.safe_load((archive / "pipeline.yaml").read_text())
+	read, _, remap, _, center, _, write = document["pipeline"]
+	read["params"].update(source_projection_count=32, window_start=12, window_count=16)
+	remap["params"].update(detector_rows=8, projections_per_rotation=16, detector_height_traversal_projections=24)
+	center["params"]["value_px"] = 16
+	write["params"]["start"] = 12
+	(archive / "pipeline.yaml").write_text(yaml.safe_dump(document))
+	(tmp_path / "projections").mkdir()
+	(archive / "gains").mkdir()
+	(archive / "recon").mkdir()
+	gain = np.full((8, 32), 210, np.float32)
+	dark = np.full((8, 32), 10, np.float32)
+	tf.imwrite(archive / "gains/gain.tif", gain)
+	tf.imwrite(archive / "gains/dark.tif", dark)
+	transmission = []
+	for i in range(32):
+		path = tmp_path / f"projections/proj_{i}.tif"
+		if not 12 <= i < 28:
+			path.write_bytes(b"outside the requested window")
+			continue
+		frame = (80 + np.arange(8)[:, None] * 9 + (np.arange(32) + i) % 21).astype(np.uint16)
+		tf.imwrite(path, frame)
+		# The first of two frozen rows is one above the producer's bottom row.
+		transmission.append((frame[6 - round(9 * (i - 12) / 24)].astype(np.float32) - 10) / 200)
+	expected = tomopy.recon(
+		-np.log(np.asarray(transmission)[:, None, :]), np.linspace(0, 2 * np.pi, 16, dtype=np.float32),
+		center=16, algorithm="gridrec", filter_name="butterworth", filter_par=[0.2, 2], ncore=1,
+	)
+	frozen = archive / "recon/rec_00012.tif"
+	tf.imwrite(frozen, expected[0])
+	(archive / "recon.sha256").write_text(f"{sha256_file(frozen)}  recon/rec_00012.tif\n")
+	read_rows = []
+	read_files = reference_module._read_tiff_files
+
+	def record(target, window, shape, projections, sources):
+		read_rows.append((sources[0][0].name, list(window.int_iter("Y"))))
+		read_files(target, window, shape, projections, sources)
+
+	monkeypatch.setattr(reference_module, "_read_tiff_files", record)
+	report = run_reference_archive(tmp_path, "r254", slices=[12])
+	assert report.window == Theta.interval(12, 28)
+	assert report.core_window == Theta.interval(12, 13)
+	assert report.comparisons[0].nrmse < 1e-6
+	assert report.passed
+	assert read_rows == [(f"proj_{12 + i}.tif", [6 - round(9 * i / 24)]) for i in range(16)]
