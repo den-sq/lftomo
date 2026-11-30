@@ -67,8 +67,8 @@ class ZingerFilterStage(ProjectionStage):
 			for handle in (state.artifacts[f"_zinger_{name}"]
 				for name in ("threshold", "mask"))
 		)
+		# The executor hands each worker its own per-worker median plane.
 		median_work = state.artifacts["_zinger_median"]
-		median_work = median_work[state.worker_index(median_work.shape, "Theta")]
 		# Retain sliced handles while NumPy views use their shared mappings.
 		threshold, mask, median = (handle.array()[0] for handle in (*work, median_work))
 		# Compute from the unchanged projection so replacements cannot influence

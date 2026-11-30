@@ -94,7 +94,7 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
 - Do not create nested pools. Vo-family reusable scratch stays indexed by
   source/window row and independent of worker count. Other Stages may declare
   per-worker work (`BoundedWorkRequest.per_worker`): one slot per executor
-  worker, selected with `PipelineState.worker_index`.
+  worker, handed to each worker process by the executor.
 - This does not prohibit separately justified bounded concurrency for I/O or
   event persistence. For CPU-heavy work, explicitly account for the supported
   Python versions, the GIL, external-engine threading, and process ownership;

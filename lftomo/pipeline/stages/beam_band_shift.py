@@ -223,13 +223,9 @@ class BeamBandShiftNormalizeStage(Stage):
 		try:
 			if _WARP not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
-			# Retain the sliced handles while their NumPy views are in use.
-			work = {
-				key: state.artifacts[key][state.worker_index(state.artifacts[key].shape, "Theta")]
-				for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
-			}
+			# The executor hands each worker its own per-worker blocks.
 			warped, lines, acc, tap = (
-				buffer_view(work[key])[0] for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
+				buffer_view(state.artifacts[key])[0] for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
 			)
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]

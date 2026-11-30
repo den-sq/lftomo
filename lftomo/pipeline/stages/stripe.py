@@ -281,8 +281,7 @@ class FourierWaveletStripeStage(SinogramStage):
 		if self.params.theta_mirror and state is not None:
 			buffer = state.artifacts.get(FW_THETA_MIRROR_WORK_ARTIFACT)
 			if buffer is not None:
-				# Retain the sliced handle while its NumPy view is in use.
-				buffer = buffer[state.worker_index(buffer.shape, "Y")]
+				# The executor hands each worker its own per-worker canvas.
 				mirror_work = buffer.array()[0]
 		level = self.params.level or int(np.ceil(np.log2(max(sinogram.shape))))
 		_remove_stripe_fw_array(

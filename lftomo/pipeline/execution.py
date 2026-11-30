@@ -28,7 +28,7 @@ from lftomo.pipeline.core import (
 from lftomo.pipeline.dispatch import DispatchKind
 from lftomo.storage import ManagedBuffer, buffer_view
 from lftomo.util.process import watch_parent_exit
-from lftomo.util.shapes import DataRange, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta
+from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
 
 
@@ -50,6 +50,8 @@ class _WorkerState:
 _WORKER_CPU_THREAD_LIMIT: int | None = None
 # This process's slot of per-worker bounded work; the coordinator uses slot 0.
 _WORKER_SLOT = 0
+# Artifact naming each prepared per-worker work key and its dispatched axis.
+_PER_WORKER_WORK = "_per_worker_work"
 
 
 def _worker_initializer(cpu_thread_limit: int, slot_counter=None, slots: int = 1) -> None:
@@ -95,18 +97,23 @@ def _limit_worker_cpu_threads(stage: Stage) -> None:
 def _worker_state(
 	buffer: ManagedBuffer, payload: _WorkerState, work_range: DataRange,
 ) -> PipelineState:
+	artifacts = dict(payload.artifacts)
+	# Hand this process its own slot of per-worker work.
+	for key, axis in artifacts.get(_PER_WORKER_WORK, {}).items():
+		handle = artifacts[key]
+		axis_type = next(shape for shape in DataShape.__subclasses__() if shape.names == (axis,))
+		artifacts[key] = handle[axis_type.drange(_WORKER_SLOT, _WORKER_SLOT + 1, 1).slice_index(handle.shape)]
 	return PipelineState(
 		working_array=buffer,
 		scan=payload.scan,
 		recon=payload.recon,
-		artifacts=dict(payload.artifacts),
+		artifacts=artifacts,
 		backend=payload.backend,
 		storage=None,
 		dataset=payload.dataset,
 		source_window=payload.source_window,
 		domain=payload.domain,
 		work_range=work_range,
-		worker_slot=_WORKER_SLOT,
 	)
 
 
@@ -410,6 +417,10 @@ def _prepare_bounded_work(
 				state, shape, spec.dtype, role=request.role, reuse_from=(request.role,),
 			)
 			state.artifacts[request.artifact_key] = buffer
+			if request.per_worker:
+				state.artifacts[_PER_WORKER_WORK] = {
+					**state.artifacts.get(_PER_WORKER_WORK, {}), request.artifact_key: axis,
+				}
 			allocated.append(request)
 			if request.fill_value is not None:
 				values.fill(request.fill_value)
@@ -466,6 +477,12 @@ def _release_bounded_work(
 		buffer = state.artifacts.pop(request.artifact_key)
 		if state.storage is not None and isinstance(buffer, ManagedBuffer):
 			state.storage.retire(buffer, role=request.role)
+	per_worker = {
+		key: axis for key, axis in state.artifacts.pop(_PER_WORKER_WORK, {}).items()
+		if key in state.artifacts
+	}
+	if per_worker:
+		state.artifacts[_PER_WORKER_WORK] = per_worker
 
 
 def write_tiff_slice_kernel(

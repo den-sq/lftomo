@@ -315,8 +315,9 @@ class BoundedWorkRequest:
 	``required_for_fallback`` retains algorithm-required work when execution
 	has no managed input/storage pair; optional work uses the numerical fallback.
 	``per_worker`` work is one unit on the dispatched axis; the segment
-	allocates one such slot per executor worker, and each process uses its own
-	slot through ``PipelineState.worker_index`` instead of its assigned sample.
+	allocates one such slot per executor worker, and the executor hands each
+	worker process its own slot instead of its assigned sample. A Stage reads
+	the first unit of the buffer it is given.
 	"""
 
 	artifact_key: str
@@ -376,7 +377,6 @@ class PipelineState:
 	source_window: TomoWindow | None = None
 	domain: DataDomain | None = None
 	work_range: DataRange | None = None
-	worker_slot: int = 0
 
 	def __post_init__(self):
 		if not isinstance(self.working_array, TypedBuffer):
@@ -433,15 +433,6 @@ class PipelineState:
 			return DataShape._shape_type(shape).point_index()
 		return self.work_range.slice_index(shape)
 
-	def worker_index(self, shape: type[DataShape] | DataShape, axis: str) -> tuple[slice, ...]:
-		"""Express this process's slot of ``per_worker`` work dispatched along ``axis``."""
-
-		axis_type = next(
-			shape_type for shape_type in DataShape.__subclasses__()
-			if shape_type.names == (axis,)
-		)
-		return axis_type.drange(self.worker_slot, self.worker_slot + 1, 1).slice_index(shape)
-
 	def with_array(
 		self,
 		working_array: TypedBuffer,
@@ -464,7 +455,6 @@ class PipelineState:
 			source_window=self.source_window,
 			domain=self.domain if domain is None else domain,
 			work_range=self.work_range,
-			worker_slot=self.worker_slot,
 		)
 
 
