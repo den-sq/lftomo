@@ -216,7 +216,7 @@ def probe_source_metadata(scan, stage: Stage) -> SourceMetadata:
 
 
 def _advise_following_frames(path, data, theta: slice) -> None:
-	"""Ask the kernel to start reading the next equal Theta window now.
+	"""Drop this Theta window's frames from the cache and prefetch the next.
 
 	Windows stream forward through a contiguous dataset, so the frames after
 	this window are the next read. The advice only fills the page cache while
@@ -230,12 +230,16 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 		return
 	frame = int(np.prod(data.shape[1:])) * data.dtype.itemsize
 	stop = min(data.shape[0], theta.stop + (theta.stop - theta.start))
-	if theta.stop >= stop:
-		return
 
 	def advise():
 		descriptor = os.open(path, os.O_RDONLY)
 		try:
+			# This window's frames are now in the run's buffer; drop their pages so
+			# a full scan does not accumulate in the memory cgroup's cache.
+			os.posix_fadvise(
+				descriptor, offset + theta.start * frame,
+				(theta.stop - theta.start) * frame, os.POSIX_FADV_DONTNEED,
+			)
 			for index in range(theta.stop, stop):
 				os.posix_fadvise(descriptor, offset + index * frame, frame, os.POSIX_FADV_WILLNEED)
 		finally:
@@ -244,6 +248,7 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 	# The advice blocks while the device queue is busy; a thread keeps that
 	# wait off the window's critical path.
 	threading.Thread(target=advise, name="lftomo-readahead", daemon=True).start()
+
 
 def _read_window(state: PipelineState) -> TomoWindow:
 	if state.dataset is None or state.source_window is None:
