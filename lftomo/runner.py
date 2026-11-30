@@ -776,7 +776,7 @@ def _run_directional_pipeline(
 			window = state.source_window
 			target_index = coverage.packed_index(window, state.layout)
 			source_index = window.with_pad().packed_index(window, state.layout)
-			outgoing.array()[target_index] = np.asarray(state.working_array)[source_index]
+			outgoing.write_from(np.asarray(state.working_array)[source_index], target_index)
 
 		artifacts = _run_streaming_pipeline(
 			stages=stages[segment.start:segment.stop], run_context=run_context,

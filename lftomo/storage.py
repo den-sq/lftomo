@@ -159,6 +159,7 @@ class FileBackedNPArray(ManagedBuffer):
 		self.__base_shape = shape
 		self.__mode = mode
 		self.__mapping = None
+		self.__written: list[tuple[int, int]] = []
 		probe = np.load(self.__path, mmap_mode="r", allow_pickle=False)
 		try:
 			if shape is not None:
@@ -241,6 +242,20 @@ class FileBackedNPArray(ManagedBuffer):
 			self.__path, self.__base_shape, self.__views + [view], self.__mode,
 		)
 
+	def _file_runs(self, view: np.ndarray) -> list[tuple[int, int, int]] | None:
+		"""Return ``(index, file offset, bytes)`` per first-axis entry, if contiguous."""
+
+		itemsize = view.dtype.itemsize
+		if view.ndim < 1 or not view.size or not all(
+			view.strides[axis] == int(np.prod(view.shape[axis + 1:])) * itemsize
+			for axis in range(1, view.ndim)
+		):
+			return None
+		inner = int(np.prod(view.shape[1:])) * itemsize
+		base = view.__array_interface__["data"][0] - self.__mapping.__array_interface__["data"][0]
+		start = self.__mapping.offset + base
+		return [(index, start + index * view.strides[0], inner) for index in range(view.shape[0])]
+
 	def read_into(self, target: np.ndarray, *, threads: int = 8) -> None:
 		"""Copy this view into ``target`` with concurrent positioned reads.
 
@@ -248,25 +263,15 @@ class FileBackedNPArray(ManagedBuffer):
 		page at a time: a 16-row sinogram window of the Theta-major B10
 		intermediate took 16-80 s on the transfer SSD. Reading each contiguous
 		run with ``pread`` from several threads keeps the device queue full and
-		takes well under a second. Views without contiguous rows fall back to
-		the mapped copy.
+		takes well under a second. The pages are dropped from the cache after
+		the copy; each intermediate region is read once. Views without
+		contiguous rows fall back to the mapped copy.
 		"""
 
 		view = self.array()
 		if target.shape != view.shape or target.dtype != view.dtype:
 			raise ValueError("read_into target must match the view's shape and dtype")
-		itemsize = view.dtype.itemsize
-		runs = None
-		if view.ndim >= 1 and target.flags.c_contiguous and view.size:
-			inner = int(np.prod(view.shape[1:])) * itemsize
-			contiguous_inner = all(
-				view.strides[axis] == int(np.prod(view.shape[axis + 1:])) * itemsize
-				for axis in range(1, view.ndim)
-			)
-			if contiguous_inner:
-				base = view.__array_interface__["data"][0] - self.__mapping.__array_interface__["data"][0]
-				start = self.__mapping.offset + base
-				runs = [(index, start + index * view.strides[0], inner) for index in range(view.shape[0])]
+		runs = self._file_runs(view) if target.flags.c_contiguous else None
 		if runs is None:
 			target[...] = view
 			return
@@ -282,9 +287,46 @@ class FileBackedNPArray(ManagedBuffer):
 					if count == 0:
 						raise EOFError(f"{self.__path} ended inside a mapped view")
 					done += count
+				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
 
 			with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
 				list(pool.map(read, runs))
+		finally:
+			os.close(descriptor)
+
+	def write_from(self, source: np.ndarray, index: Any = ()) -> None:
+		"""Write ``source`` into ``index`` of this view with positioned writes.
+
+		Writing a multi-gigabyte intermediate through the mapping leaves every
+		page cached and dirty, charged to the run's memory cgroup until the
+		kernel writes it back; on a slow device that pressure stalls the whole
+		run and swaps out other processes. Each call starts writeback for its
+		own pages and drops the previous call's, now written, from the cache, so
+		call it on one handle per file. Views without contiguous rows fall back
+		to the mapped copy.
+		"""
+
+		view = self.array()[index]
+		if source.shape != view.shape:
+			raise ValueError("write_from source must match the view's shape")
+		runs = self._file_runs(view)
+		if runs is None or self.__mode != "r+":
+			view[...] = source
+			return
+		descriptor = os.open(self.__path, os.O_WRONLY)
+		try:
+			for index, offset, length in runs:
+				block = np.ascontiguousarray(source[index], dtype=view.dtype)
+				buffer = memoryview(block.reshape(-1).view(np.uint8))
+				done = 0
+				while done < length:
+					done += os.pwritev(descriptor, [buffer[done:]], offset + done)
+			for offset, length in self.__written:
+				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
+			self.__written = [(offset, length) for _index, offset, length in runs]
+			for offset, length in self.__written:
+				# For dirty pages this starts writeback; they are dropped next call.
+				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
 		finally:
 			os.close(descriptor)
 
