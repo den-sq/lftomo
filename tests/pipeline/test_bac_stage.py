@@ -56,11 +56,9 @@ def test_bac_aliases_are_registered_and_process_each_projection(monkeypatch, hot
 	calls = []
 
 	class FakeBAC:
-		def __init__(self, shape, alpha, gamma, device):
-			calls.append((shape, alpha, gamma, device))
-
 		def __call__(self, image):
 			assert np.shares_memory(image, working)
+			calls.append((self.kernel.shape, self.gamma, self.device))
 			return image + 2
 
 	monkeypatch.setattr(hotopy_holo, "BronnikovAidedCorrection", FakeBAC, raising=False)
@@ -71,10 +69,19 @@ def test_bac_aliases_are_registered_and_process_each_projection(monkeypatch, hot
 	assert STAGE_REGISTRY["phase.bronnikov_aided"] is BronnikovAidedCorrectionStage
 	assert stage.contract.resources.cpu_thread_pool == "torch"
 	assert BronnikovAidedCorrectionFilterStage(alpha=2).contract.resources.cpu_thread_pool is None
-	assert calls
-	assert all(call[:3] == ((3, 5), 2, 1.25) for call in calls)
+	assert calls == [((3, 5), 1.25, None)] * working.shape[1]
 	assert np.asarray(result.working_array) is working
 	np.testing.assert_array_equal(working, -(before + 2))
+
+
+def test_published_bac_kernel_matches_the_hotopy_constructor():
+	holo = pytest.importorskip("hotopy.holo")
+	config = StageConfig(kind="phase", algorithm="bac", params={"alpha": 0.3})
+	state = _state(np.ones((7, 2, 11), dtype=np.float32), config)
+	stage = create_stage(config)
+	stage.prepare_projections(state)
+	expected = holo.BronnikovAidedCorrection((7, 11), alpha=0.3).kernel.numpy()
+	np.testing.assert_array_equal(np.asarray(state.artifacts["bac_hotopy_kernel"]), expected)
 
 
 def test_disabled_bac_is_noop(monkeypatch, hotopy_holo):
@@ -122,11 +129,9 @@ def test_bac_projection_order_processes_contiguous_projection_images(monkeypatch
 	shapes = []
 
 	class FakeBAC:
-		def __init__(self, shape, **_kwargs):
-			shapes.append(shape)
-
 		def __call__(self, image):
 			assert image.flags.c_contiguous
+			shapes.append(self.kernel.shape)
 			return image + 1
 
 	monkeypatch.setattr(hotopy_holo, "BronnikovAidedCorrection", FakeBAC, raising=False)

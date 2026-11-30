@@ -386,17 +386,9 @@ def test_process_bac_filter_then_negative_log_matches_coupled_stage(
 		"""import numpy as np
 
 class BronnikovAidedCorrection:
-	def __init__(self, shape, alpha, gamma, device):
-		self.alpha = alpha
-		self.gamma = gamma
-
+	# The Stage sets gamma, device and the published kernel, as on HoToPy's filter.
 	def __call__(self, image):
-		qy = 2 * np.pi * np.fft.fftfreq(image.shape[0])
-		qx = 2 * np.pi * np.fft.fftfreq(image.shape[1])
-		w2 = np.add.outer(qy ** 2, qx ** 2)
-		correction = -np.fft.ifft2(
-			np.fft.fft2(image - 1) * w2 / (w2 + self.alpha)
-		).real
+		correction = -np.fft.ifft2(np.fft.fft2(image - 1) * self.kernel).real
 		return -np.log(image / (1 - self.gamma * correction))
 """,
 		encoding="utf-8",

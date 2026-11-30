@@ -64,11 +64,15 @@ def _run(stages, data, layout):
 	).run(state)
 
 
-def _independent_bac(image, alpha, gamma):
-	qy = 2 * np.pi * np.fft.fftfreq(image.shape[0])
-	qx = 2 * np.pi * np.fft.fftfreq(image.shape[1])
+def _independent_bac_kernel(shape, alpha):
+	qy = 2 * np.pi * np.fft.fftfreq(shape[0])
+	qx = 2 * np.pi * np.fft.fftfreq(shape[1])
 	w2 = np.add.outer(qy**2, qx**2)
-	kernel = w2 / (w2 + alpha)
+	return w2 / (w2 + alpha)
+
+
+def _independent_bac(image, alpha, gamma):
+	kernel = _independent_bac_kernel(image.shape, alpha)
 	correction = -np.fft.ifft2(np.fft.fft2(image - 1) * kernel).real
 	return image / (1 - gamma * correction)
 
@@ -132,12 +136,12 @@ def test_bac_correction_then_negative_log_matches_legacy_fused_stage(monkeypatch
 	split = legacy.copy()
 
 	class IndependentBAC:
-		def __init__(self, _shape, alpha, gamma, device):
-			self.alpha = alpha
-			self.gamma = gamma
-
+		# The Stage sets gamma, device and the published kernel, as on HoToPy's filter.
 		def __call__(self, image):
-			return -np.log(_independent_bac(image, self.alpha, self.gamma))
+			np.testing.assert_allclose(
+				self.kernel, _independent_bac_kernel(image.shape, alpha), rtol=1e-14, atol=0,
+			)
+			return -np.log(_independent_bac(image, alpha, self.gamma))
 
 	fake_hotopy = ModuleType("hotopy")
 	fake_holo = ModuleType("hotopy.holo")

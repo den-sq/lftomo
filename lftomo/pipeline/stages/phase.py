@@ -621,9 +621,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		return self._correct(image, state)
 
 
-_BAC_OPERATORS: dict[tuple, object] = {}
-
-
 class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	"""Apply hotopy Bronnikov-aided correction to each projection image."""
 
@@ -649,7 +646,25 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 		)
 
 	def prepare_projections(self, state: PipelineState) -> None:
-		"""HoToPy owns its operator; there is no shared kernel to publish."""
+		if not self.params.enabled:
+			return
+		data = np.asarray(state.working_array)
+		layout = state.layout
+		shape = (data.shape[layout.axis_of("Y")], data.shape[layout.axis_of("X")])
+		alpha = float(self.params.alpha)
+
+		def build(out):
+			# HoToPy's BronnikovAidedCorrection constructor expression, evaluated
+			# in the same order so the published kernel is bit-identical to it.
+			qx = np.fft.fftfreq(shape[0], 1 / (2 * np.pi))[:, None]
+			qy = np.fft.fftfreq(shape[1], 1 / (2 * np.pi))[None, :]
+			laplace_kernel = -(qx**2 + qy**2)
+			out[...] = -laplace_kernel / (-laplace_kernel + alpha)
+
+		run_artifact(
+			state, "bac_hotopy_kernel", ("bac_hotopy", shape, alpha),
+			ImgSlice(*shape), np.float64, build,
+		)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		try:
@@ -664,17 +679,12 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			image[~np.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
-		key = (BronnikovAidedCorrection, image.shape, self.params.alpha, self.params.gamma, self.params.device)
-		operator = _BAC_OPERATORS.get(key)
-		if operator is None:
-			# The kernel depends only on shape and parameters; each worker builds
-			# it once instead of once per projection.
-			_BAC_OPERATORS.clear()
-			operator = _BAC_OPERATORS[key] = BronnikovAidedCorrection(
-				image.shape,
-				alpha=self.params.alpha,
-				gamma=self.params.gamma,
-				device=self.params.device,
-			)
+		# Wrap the run's published kernel instead of calling the constructor,
+		# which would rebuild it. On CPU the kernel setter's torch.as_tensor
+		# shares the mapped array; a device run uploads it per call.
+		operator = BronnikovAidedCorrection.__new__(BronnikovAidedCorrection)
+		operator.gamma = self.params.gamma
+		operator.device = self.params.device
+		operator.kernel = buffer_view(state.artifacts["bac_hotopy_kernel"])
 		corrected = np.asarray(operator(image), dtype=np.float32)
 		return -corrected if self.params.invert else corrected
