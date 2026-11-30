@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from io import BytesIO
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -238,6 +240,53 @@ class FileBackedNPArray(ManagedBuffer):
 		return type(self)(
 			self.__path, self.__base_shape, self.__views + [view], self.__mode,
 		)
+
+	def read_into(self, target: np.ndarray, *, threads: int = 8) -> None:
+		"""Copy this view into ``target`` with concurrent positioned reads.
+
+		A strided window of a large file read through the mapping faults one
+		page at a time: a 16-row sinogram window of the Theta-major B10
+		intermediate took 16-80 s on the transfer SSD. Reading each contiguous
+		run with ``pread`` from several threads keeps the device queue full and
+		takes well under a second. Views without contiguous rows fall back to
+		the mapped copy.
+		"""
+
+		view = self.array()
+		if target.shape != view.shape or target.dtype != view.dtype:
+			raise ValueError("read_into target must match the view's shape and dtype")
+		itemsize = view.dtype.itemsize
+		runs = None
+		if view.ndim >= 1 and target.flags.c_contiguous and view.size:
+			inner = int(np.prod(view.shape[1:])) * itemsize
+			contiguous_inner = all(
+				view.strides[axis] == int(np.prod(view.shape[axis + 1:])) * itemsize
+				for axis in range(1, view.ndim)
+			)
+			if contiguous_inner:
+				base = view.__array_interface__["data"][0] - self.__mapping.__array_interface__["data"][0]
+				start = self.__mapping.offset + base
+				runs = [(index, start + index * view.strides[0], inner) for index in range(view.shape[0])]
+		if runs is None:
+			target[...] = view
+			return
+		flat = target.reshape(view.shape[0], -1).view(np.uint8)
+		descriptor = os.open(self.__path, os.O_RDONLY)
+		try:
+			def read(run):
+				index, offset, length = run
+				buffer = memoryview(flat[index])
+				done = 0
+				while done < length:
+					count = os.preadv(descriptor, [buffer[done:]], offset + done)
+					if count == 0:
+						raise EOFError(f"{self.__path} ended inside a mapped view")
+					done += count
+
+			with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
+				list(pool.map(read, runs))
+		finally:
+			os.close(descriptor)
 
 	def flush(self) -> None:
 		"""Persist writes from this process's open mapping, if any."""

@@ -617,7 +617,7 @@ def _run_streaming_pipeline(
 							view.shape, view.dtype, role="raw_staging",
 							reuse_from=("raw_staging", "normalized", "reconstruction"),
 						)
-						working.array()[...] = view.array()
+						view.read_into(working.array())
 					finally:
 						view.close()
 					state = state.with_array(working, domain=incoming_domain)
