@@ -160,15 +160,15 @@ def selection_runs(
 	stride = shape.stride(np.dtype(dtype))
 	axis = {name: next(s for s in DataShape.__subclasses__() if s.names == (name,)) for name in names[:2]}
 	rows = axis[names[1]].drange(middle.start, middle.stop, 1)
-	runs = []
-	for position in outer:
-		base = _address(axis[names[0]].drange(position, position + 1, 1), offset=offset, stride=stride)
-		address, size = _contiguous_address(rows, offset=base, shape=shape, stride=stride)
-		# _contiguous_address breaks runs at Theta, so a Theta-middle layout yields single rows.
-		if size != len(middle) * getattr(stride, names[1]):
-			return None
-		runs.append((address, size))
-	return runs
+	base = _address(axis[names[0]].drange(outer.start, outer.start + 1, 1), offset=offset, stride=stride)
+	first, size = _contiguous_address(rows, offset=base, shape=shape, stride=stride)
+	# _contiguous_address breaks runs at Theta, so a Theta-middle layout yields single rows.
+	if size != len(middle) * getattr(stride, names[1]):
+		return None
+	# Building iterators per sample costs 40 ms for 1969 projections; samples
+	# are evenly spaced, so the rest follow from the first.
+	step = outer.step * getattr(stride, names[0])
+	return [(first + index * step, size) for index in range(len(outer))]
 
 
 def distribute_npy_read(
