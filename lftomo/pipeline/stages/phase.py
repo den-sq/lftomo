@@ -583,6 +583,9 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		return self._correct(image)
 
 
+_BAC_OPERATORS: dict[tuple, object] = {}
+
+
 class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	"""Apply hotopy Bronnikov-aided correction to each projection image."""
 
@@ -620,11 +623,17 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			image[~np.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
-		operator = BronnikovAidedCorrection(
-			image.shape,
-			alpha=self.params.alpha,
-			gamma=self.params.gamma,
-			device=self.params.device,
-		)
+		key = (BronnikovAidedCorrection, image.shape, self.params.alpha, self.params.gamma, self.params.device)
+		operator = _BAC_OPERATORS.get(key)
+		if operator is None:
+			# The kernel depends only on shape and parameters; each worker builds
+			# it once instead of once per projection.
+			_BAC_OPERATORS.clear()
+			operator = _BAC_OPERATORS[key] = BronnikovAidedCorrection(
+				image.shape,
+				alpha=self.params.alpha,
+				gamma=self.params.gamma,
+				device=self.params.device,
+			)
 		corrected = np.asarray(operator(image), dtype=np.float32)
 		return -corrected if self.params.invert else corrected

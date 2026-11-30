@@ -141,11 +141,10 @@ def test_zinger_work_capacity_and_results_do_not_depend_on_process_count(layout)
 			assert report["unit_axis"] == "Theta"
 			assert report["units"] == 3
 			assert {work["role"]: work["bytes"] for work in report["buffers"]} == {
-				"zinger_median": 3 * 7 * 11 * 4,
 				"zinger_threshold": 3 * 11 * 4,
 				"zinger_mask": 3 * 11,
 			}
-			for role in ("zinger_median", "zinger_threshold", "zinger_mask"):
+			for role in ("zinger_threshold", "zinger_mask"):
 				events = [event for event in context.storage.allocation_events if event["role"] == role]
 				assert [event["action"] for event in events] == ["allocate", "retire"]
 	assert reports[0] == reports[1]

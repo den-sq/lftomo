@@ -5,20 +5,55 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
-from scipy.ndimage import affine_transform, gaussian_filter1d, spline_filter
+from scipy.ndimage import gaussian_filter1d, spline_filter
 
 from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
-from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams, allocate_output
+from lftomo.pipeline.core import PipelineState, Stage, StageContract, StageParams, allocate_output
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import ManagedBuffer, TypedBuffer, buffer_view
-from lftomo.util.shapes import Proj, ProjOrder, SinoOrder, YSlice
+from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _finish_normalization, _normalization_output
 
 
+_ROW_BLOCK = 64
+# One detector texture and its column-filtered spline per calibration, reused by
+# every window of a run instead of rebuilt per window.
+_TEXTURE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _interpolate_rows(columns: np.ndarray, scale: float, offset: float, out: np.ndarray) -> None:
+	"""Evaluate SciPy's nearest-mode cubic spline at rows ``i * scale + offset``.
+
+	``columns`` holds spline coefficients already evaluated at the output
+	columns. The four-tap row pass reproduces ``affine_transform(order=3,
+	mode="nearest", prefilter=False)`` exactly, in float64 blocks.
+	"""
+
+	rows = columns.shape[0]
+	y = np.arange(out.shape[0]) * scale + offset
+	base = np.floor(y)
+	t = y - base
+	start = base.astype(np.intp) - 1
+	weights = (
+		(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6,
+		(-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6,
+	)
+	acc = np.empty((_ROW_BLOCK, out.shape[1]))
+	tap = np.empty_like(acc)
+	for lo in range(0, out.shape[0], _ROW_BLOCK):
+		hi = min(out.shape[0], lo + _ROW_BLOCK)
+		a, b = acc[:hi - lo], tap[:hi - lo]
+		for j, weight in enumerate(weights):
+			target = a if j == 0 else b
+			np.take(columns, np.clip(start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
+			target *= weight[lo:hi, None]
+			if j:
+				a += b
+		out[lo:hi] = a
+
+
 _PREPARED = "_beam_band_shift_prepared"
-_WARP = "_beam_band_shift_warp"
-_LINE = "_beam_band_shift_line"
 
 
 @dataclass
@@ -49,13 +84,6 @@ class BeamBandShiftNormalizeStage(Stage):
 
 	class Params(StageParams):
 		schedule_component: str = "beam_schedule"
-
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		shape = input_spec.shape.to(ProjOrder)
-		return (
-			BoundedWorkRequest(_WARP, BufferSpec(shape, np.float32), "beam_band_shift_warp", required_for_fallback=True),
-			BoundedWorkRequest(_LINE, BufferSpec(shape.extract(YSlice), np.float32), "beam_band_shift_line", required_for_fallback=True),
-		)
 
 	def prepare(self, state: PipelineState) -> None:
 		if state.backend.name != "numpy":
@@ -114,19 +142,37 @@ class BeamBandShiftNormalizeStage(Stage):
 			np.subtract(gain, dark, out=gain)
 			np.maximum(gain, 1, out=gain)
 			texture = allocate("texture")
-			np.log(gain, out=texture)
-			gaussian_filter1d(texture, model.sigma_x, axis=1, output=texture, mode="nearest")
 			coefficients = allocate("spline", spline_window, np.float64)
-			# Generated padding belongs to spline_window; edge replication itself
-			# is only a numerical fill of that canonical allocation.
-			inner = window.rescope(pos=window.pos - spline_window.pos).index
-			coefficients[inner] = texture
-			y_slice, x_slice = inner
-			coefficients[:y_slice.start, x_slice] = texture[:1]
-			coefficients[y_slice.stop:, x_slice] = texture[-1:]
-			coefficients[:, :x_slice.start] = coefficients[:, x_slice.start:x_slice.start + 1]
-			coefficients[:, x_slice.stop:] = coefficients[:, x_slice.stop - 1:x_slice.stop]
-			spline_filter(coefficients, order=3, output=coefficients, mode="nearest")
+			key = (str(ref.manifest_path), model.white_component, model.dark_component,
+				float(model.sigma_x), plane.as_tuple())
+			cached = _TEXTURE_CACHE.get(key)
+			if cached is not None:
+				texture[...] = cached[0]
+				coefficients[:, :plane.X] = cached[1]
+			else:
+				np.log(gain, out=texture)
+				gaussian_filter1d(texture, model.sigma_x, axis=1, output=texture, mode="nearest")
+				# Generated padding belongs to spline_window; edge replication itself
+				# is only a numerical fill of that canonical allocation.
+				inner = window.rescope(pos=window.pos - spline_window.pos).index
+				coefficients[inner] = texture
+				y_slice, x_slice = inner
+				coefficients[:y_slice.start, x_slice] = texture[:1]
+				coefficients[y_slice.stop:, x_slice] = texture[-1:]
+				coefficients[:, :x_slice.start] = coefficients[:, x_slice.start:x_slice.start + 1]
+				coefficients[:, x_slice.stop:] = coefficients[:, x_slice.stop - 1:x_slice.stop]
+				spline_filter(coefficients, order=3, output=coefficients, mode="nearest")
+				# Every projection samples the spline at integer columns, where the
+				# cubic B-spline reduces to the fixed (1, 4, 1) / 6 stencil. Apply
+				# the column pass once; projections then only interpolate rows.
+				x0 = x_slice.start
+				coefficients[:, :plane.X] = (
+					coefficients[:, x0 - 1:x0 - 1 + plane.X]
+					+ 4 * coefficients[:, x0:x0 + plane.X]
+					+ coefficients[:, x0 + 1:x0 + 1 + plane.X]
+				) / 6
+				_TEXTURE_CACHE.clear()
+				_TEXTURE_CACHE[key] = (texture.copy(), coefficients[:, :plane.X].copy())
 			if model.residual_component is not None:
 				read_map(model.residual_component, "beam_residual", allocate("residual"))
 		except BaseException:
@@ -141,15 +187,10 @@ class BeamBandShiftNormalizeStage(Stage):
 					state.storage.retire(buffer, role=f"beam_band_shift_{key}")
 
 	def run(self, state: PipelineState) -> PipelineState:
-		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
-
 		owned_preparation = _PREPARED not in state.artifacts
 		if owned_preparation:
 			self.prepare(state)
-		requests = ()
 		try:
-			if _WARP not in state.artifacts:
-				requests = _prepare_bounded_work(state, (self,), "Theta")
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
@@ -157,9 +198,14 @@ class BeamBandShiftNormalizeStage(Stage):
 			selection = source.index[source.shape.axis_of("Y")], source.index[source.shape.axis_of("X")]
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			coefficients = buffer_view(prepared.buffers["spline"])
+			# One contiguous copy per window; np.take on the strided view would copy
+			# the whole plane for every row block.
+			columns = np.ascontiguousarray(coefficients[:, source.pos.X:source.pos.X + source.shape.X])
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
-			work = buffer_view(state.artifacts[_WARP])
-			lines = buffer_view(state.artifacts[_LINE])
+			# Projections are warped one at a time in this process, so one plane
+			# and one line serve the whole window.
+			warped = np.empty((source.shape.Y, source.shape.X), np.float32)
+			line = np.empty(source.shape.X, np.float32)
 			for index in state.work_indices("Theta"):
 				source_index = state.source_window.source_index("Theta", index)
 				projection = int(state.dataset.acquisition_indices[source_index])
@@ -169,27 +215,24 @@ class BeamBandShiftNormalizeStage(Stage):
 				dy, magnification = bracket.before if bracket.before_time == projection else bracket.after
 				if not np.isfinite((dy, magnification)).all() or magnification <= 0:
 					raise ValueError(f"invalid beam shift/stretch for projection {projection}")
-				warped = work[index]
-				affine_transform(
-					coefficients, ((1 / magnification, 0), (0, 1)),
-					offset=(model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-						source.pos.X - prepared.spline_window.pos.X),
-					output=warped, order=3, mode="nearest", prefilter=False,
+				_interpolate_rows(
+					columns, 1 / magnification,
+					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
+					warped,
 				)
 				np.subtract(warped, texture, out=warped)
 				np.exp(warped, out=warped)
 				if residual is not None:
 					scale = float(np.clip(dy / model.dy_end, 0, model.s_max))
 					for row in range(warped.shape[0]):
-						np.multiply(residual[row], scale, out=lines[index])
-						np.exp(lines[index], out=lines[index])
-						np.multiply(warped[row], lines[index], out=warped[row])
+						np.multiply(residual[row], scale, out=line)
+						np.exp(line, out=line)
+						np.multiply(warped[row], line, out=warped[row])
 				np.multiply(warped, gain, out=warped)
 				image = data[state.layout.point_index(Theta=index)]
 				np.subtract(image, dark, out=image)
 				np.divide(image, warped, out=image)
 		finally:
-			_release_bounded_work(state, requests)
 			if owned_preparation:
 				self.finish(state)
 		return _finish_normalization(state, output)
