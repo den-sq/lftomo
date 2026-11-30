@@ -23,6 +23,8 @@ Installation is described in the
   validating models.
 - [Pipeline API](api-pipeline.md): Stage contracts, managed storage and
   dispatch.
+- [The window model](window-model.md): `TomoWindow` in the owner's words, with
+  the calls and the rules.
 - [Reconstruction conventions](reconstruction-conventions.md),
   [filtering conventions](filtering-conventions.md),
   [irregular projection angles](irregular-projection-angles.md).

@@ -28,6 +28,7 @@ nav:
  - API reference:
    - Configuration models: api/config.md
    - Pipeline: api-pipeline.md
+   - The window model: window-model.md
    - Adding a Stage: adding-a-stage.md
 
 plugins:
