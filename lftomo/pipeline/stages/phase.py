@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Any, Callable
 
 import numpy as np
 from pydantic import Field, model_validator
@@ -16,6 +17,7 @@ from lftomo.pipeline.core import (
 	Stage,
 	StageContract,
 	StageParams,
+	run_artifact,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.prep.phase import (
@@ -30,25 +32,15 @@ from lftomo.util.shapes import ImgSlice, ProjOrder
 
 
 def _managed_phase_filter(
-	state: PipelineState, values: np.ndarray, signature: tuple,
+	state: PipelineState, values: Callable[[], np.ndarray], shape: ImgSlice, dtype,
+	signature: tuple, matches: Callable[[Any, Any], bool] | None = None,
 ) -> np.ndarray:
 	"""Publish the detector-sized Fourier filter as a shared run artifact."""
 
-	if state.storage is None:
-		state.artifacts["phase_filter"] = values
-		state.artifacts["phase_filter_signature"] = signature
-		return values
-	previous = state.artifacts.get("phase_filter")
-	artifact = state.storage.allocate(
-		ImgSlice(*values.shape), values.dtype,
-		role="phase_filter", reuse_from=("phase_filter",),
-	)
-	artifact.array()[...] = values
-	state.artifacts["phase_filter"] = artifact
-	state.artifacts["phase_filter_signature"] = signature
-	if hasattr(previous, "name"):
-		state.storage.retire(previous, role="phase_filter")
-	return artifact.array()
+	def build(out):
+		out[...] = values()
+
+	return run_artifact(state, "phase_filter", signature, shape, dtype, build, matches=matches)
 
 
 def _resolved_phase_filter(
@@ -58,16 +50,17 @@ def _resolved_phase_filter(
 		"paganin", shape, float(alpha), float(state.scan.energy_keV),
 		float(state.scan.pixel_size_um), float(state.scan.ssd_cm),
 	)
-	if state.artifacts.get("phase_filter_signature") == signature:
-		return buffer_view(state.artifacts["phase_filter"])
-	values = _paganin_transfer(
-		shape,
-		alpha=alpha,
-		energy_kev=state.scan.energy_keV,
-		pixel_size_um=state.scan.pixel_size_um,
-		ssd_cm=state.scan.ssd_cm,
+	return _managed_phase_filter(
+		state,
+		lambda: _paganin_transfer(
+			shape,
+			alpha=alpha,
+			energy_kev=state.scan.energy_keV,
+			pixel_size_um=state.scan.pixel_size_um,
+			ssd_cm=state.scan.ssd_cm,
+		),
+		ImgSlice(*shape), np.float64, signature,
 	)
-	return _managed_phase_filter(state, values, signature)
 
 
 def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
@@ -99,17 +92,18 @@ def _resolved_slope_filter(
 	window = phase_fft_window(shape, pad)
 	pixel_m, distance_m = state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2
 	signature = ("slope", window, pixel_m, distance_m, slope)
-	previous = state.artifacts.get("phase_filter_signature")
-	if (
-		previous is not None and previous[0] == "slope"
-		and previous[2:] == signature[2:]
-		and previous[1].shape == window.shape
-		and previous[1].pad_before == window.pad_before
-		and previous[1].pad_after == window.pad_after
-	):
-		return buffer_view(state.artifacts["phase_filter"])
+
+	def matches(previous, signature):
+		return (
+			previous[0] == "slope" and previous[2:] == signature[2:]
+			and previous[1].shape == signature[1].shape
+			and previous[1].pad_before == signature[1].pad_before
+			and previous[1].pad_after == signature[1].pad_after
+		)
+
 	return _managed_phase_filter(
-		state, slope_denominator(window, pixel_m, distance_m, slope), signature,
+		state, lambda: slope_denominator(window, pixel_m, distance_m, slope),
+		slope_filter_shape(ImgSlice(*shape), pad), np.float64, signature, matches,
 	)
 
 
@@ -220,28 +214,38 @@ def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
 	return w2 / (w2 + alpha)
 
 
-_BAC_HALF_KERNELS: dict[tuple, np.ndarray] = {}
 _QC_ROWS = 128
+
+
+def _resolved_bac_kernel(state: PipelineState, shape: tuple[int, int], alpha: float) -> np.ndarray:
+	"""Publish BAC's half-spectrum kernel once per shape and ``alpha``.
+
+	The kernel is real and even, so the real-input transform's half spectrum
+	carries the complete filter.
+	"""
+
+	def build(out):
+		out[...] = _bac_filter_kernel(shape, alpha)[:, :shape[1] // 2 + 1]
+
+	return run_artifact(
+		state, "bac_kernel", ("bac", shape, float(alpha)),
+		ImgSlice(shape[0], shape[1] // 2 + 1), np.float64, build,
+	)
 
 
 def _bac_corrected_transmission(
 	image: np.ndarray,
 	*,
-	alpha: float,
+	kernel: np.ndarray,
 	gamma: float,
 ) -> np.ndarray:
-	"""Return BAC's corrected transmission before HoToPy's terminal ``-log``."""
+	"""Return BAC's corrected transmission before HoToPy's terminal ``-log``.
+
+	``kernel`` is the half-spectrum filter from ``_resolved_bac_kernel``.
+	"""
 
 	import scipy.fft
 
-	key = (image.shape, alpha)
-	kernel = _BAC_HALF_KERNELS.get(key)
-	if kernel is None:
-		# The kernel is real and even, so the real-input transform's half
-		# spectrum carries the complete filter.
-		_BAC_HALF_KERNELS.clear()
-		kernel = _BAC_HALF_KERNELS[key] = np.ascontiguousarray(
-			_bac_filter_kernel(image.shape, alpha)[:, :image.shape[1] // 2 + 1])
 	# The offset is subtracted in the input precision, as HoToPy and the previous
 	# full-spectrum path do, before the double-precision transform.
 	spectrum = scipy.fft.rfft2((image - 1).astype(np.float64, copy=False))
@@ -592,19 +596,29 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			raise BACNonFiniteError(self.name, qc)
 		return state
 
-	def _correct(self, image: np.ndarray) -> np.ndarray:
+	def prepare_projections(self, state: PipelineState) -> None:
+		if not self.params.enabled:
+			return
+		data = np.asarray(state.working_array)
+		layout = state.layout
+		_resolved_bac_kernel(
+			state, (data.shape[layout.axis_of("Y")], data.shape[layout.axis_of("X")]),
+			self.params.alpha,
+		)
+
+	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		if self.params.clip_input:
 			image[~np.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
 		return _bac_corrected_transmission(
-			image, alpha=self.params.alpha, gamma=self.params.gamma,
+			image, kernel=buffer_view(state.artifacts["bac_kernel"]), gamma=self.params.gamma,
 		)
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
 		if not self.params.enabled:
 			return None
-		return self._correct(image)
+		return self._correct(image, state)
 
 
 _BAC_OPERATORS: dict[tuple, object] = {}
@@ -634,7 +648,10 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			contract, resources=replace(contract.resources, cpu_thread_pool=None),
 		)
 
-	def _correct(self, image: np.ndarray) -> np.ndarray:
+	def prepare_projections(self, state: PipelineState) -> None:
+		"""HoToPy owns its operator; there is no shared kernel to publish."""
+
+	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		try:
 			from hotopy.holo import BronnikovAidedCorrection
 		except ImportError as error:

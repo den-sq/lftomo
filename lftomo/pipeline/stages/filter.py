@@ -12,7 +12,7 @@ from lftomo.pipeline.core import (
 	ProjectionStage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.util.shapes import Proj, YSlice
+from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
 
 class ZingerFilterStage(ProjectionStage):
@@ -52,7 +52,10 @@ class ZingerFilterStage(ProjectionStage):
 		) for name, shape, dtype in (
 			("threshold", input_spec.shape.extract(YSlice), input_spec.dtype),
 			("mask", input_spec.shape.extract(YSlice), np.dtype(bool)),
-		))
+		)) + (BoundedWorkRequest(
+			"_zinger_median", BufferSpec(replace(input_spec.shape.to(ProjOrder), Theta=1), input_spec.dtype),
+			"zinger_median", required_for_fallback=True, per_worker=True,
+		),)
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> None:
 		if not self.params.enabled:
@@ -64,13 +67,15 @@ class ZingerFilterStage(ProjectionStage):
 			for handle in (state.artifacts[f"_zinger_{name}"]
 				for name in ("threshold", "mask"))
 		)
+		median_work = state.artifacts["_zinger_median"]
+		median_work = median_work[state.worker_index(median_work.shape, "Theta")]
 		# Retain sliced handles while NumPy views use their shared mappings.
-		threshold, mask = (handle.array()[0] for handle in work)
+		threshold, mask, median = (handle.array()[0] for handle in (*work, median_work))
 		# Compute from the unchanged projection so replacements cannot influence
 		# their neighbors. OpenCV's 3x3 median replicates edge samples, matching
-		# SciPy's nearest mode bit for bit at about 1/50 of the cost; its result
-		# is this projection's only median plane.
-		median = cv2.medianBlur(image, 3)
+		# SciPy's nearest mode bit for bit at about 1/50 of the cost, and writes
+		# into this worker's declared median plane.
+		cv2.medianBlur(image, 3, dst=median)
 		for row, local_median in zip(image, median):
 			np.multiply(local_median, 1.5, out=threshold)
 			np.greater(row, threshold, out=mask)

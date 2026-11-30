@@ -105,7 +105,7 @@ def test_projection_declared_work_is_retired_after_dispatch_even_on_failure(exec
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
-def test_zinger_work_capacity_and_results_do_not_depend_on_process_count(layout):
+def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on_process_count(layout):
 	from lftomo.pipeline.stages.filter import ZingerFilterStage
 
 	theta, rows, columns = np.indices((3, 7, 11), dtype=np.float32)
@@ -140,14 +140,21 @@ def test_zinger_work_capacity_and_results_do_not_depend_on_process_count(layout)
 			reports.append(report)
 			assert report["unit_axis"] == "Theta"
 			assert report["units"] == 3
+			# Per-sample work spans the window; the median plane is one per worker.
 			assert {work["role"]: work["bytes"] for work in report["buffers"]} == {
 				"zinger_threshold": 3 * 11 * 4,
 				"zinger_mask": 3 * 11,
+				"zinger_median": workers * 7 * 11 * 4,
 			}
-			for role in ("zinger_threshold", "zinger_mask"):
+			assert {work["role"]: work["per_worker"] for work in report["buffers"]} == {
+				"zinger_threshold": False, "zinger_mask": False, "zinger_median": True,
+			}
+			for role in ("zinger_threshold", "zinger_mask", "zinger_median"):
 				events = [event for event in context.storage.allocation_events if event["role"] == role]
 				assert [event["action"] for event in events] == ["allocate", "retire"]
-	assert reports[0] == reports[1]
+	assert [buffer for buffer in reports[0]["buffers"] if not buffer["per_worker"]] == [
+		buffer for buffer in reports[1]["buffers"] if not buffer["per_worker"]
+	]
 
 
 class _UntypedBuffer(ManagedBuffer):
@@ -266,6 +273,30 @@ def test_file_backed_buffer_preserves_typed_shape_through_views_and_pickle(tmp_p
 	finally:
 		buffer.close()
 		clone.close()
+
+
+def test_file_backed_positioned_io_matches_mapped_copies(tmp_path):
+	path = tmp_path / "intermediate.npy"
+	values = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
+	expected = values.copy()
+	expected[:, :, ::2] += 1000
+	buffer = FileBackedNPArray.create(path, ProjOrder(4, 5, 6), np.float32)
+	try:
+		buffer.write_from(values[:2], (slice(0, 2),))
+		buffer.write_from(values[2:], (slice(2, 4),))
+		# Rows that are not contiguous in the file use the mapped copy.
+		buffer.write_from(values[:, :, ::2] + 1000, (slice(None), slice(None), slice(None, None, 2)))
+		buffer.flush()
+		np.testing.assert_array_equal(np.load(path), expected)
+		for view in (buffer[:, 1:3, :], buffer[:, :, ::2]):
+			try:
+				target = np.empty(view.shape.as_tuple(), np.float32)
+				view.read_into(target)
+				np.testing.assert_array_equal(target, view.array())
+			finally:
+				view.close()
+	finally:
+		buffer.close()
 
 
 def test_writable_file_backed_views_reopen_in_workers_and_preserve_existing_files(tmp_path):

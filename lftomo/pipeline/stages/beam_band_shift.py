@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, spline_filter
 
 from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
-from lftomo.pipeline.core import PipelineState, Stage, StageContract, StageParams, allocate_output
+from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams, run_artifact
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import ManagedBuffer, TypedBuffer, buffer_view
+from lftomo.storage import TypedBuffer, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _finish_normalization, _normalization_output
 
 
 _ROW_BLOCK = 64
-# One detector texture and its column-filtered spline per calibration, reused by
-# every window of a run instead of rebuilt per window.
-_TEXTURE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
 class _RowSpline:
@@ -27,10 +24,12 @@ class _RowSpline:
 
 	``columns`` holds spline coefficients already evaluated at the output
 	columns. The four-tap row pass reproduces ``affine_transform(order=3,
-	mode="nearest", prefilter=False)`` exactly, in float64 row blocks.
+	mode="nearest", prefilter=False)`` exactly, in float64 row blocks
+	accumulated in the caller's ``acc`` and ``tap`` work.
 	"""
 
-	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int):
+	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int,
+			acc: np.ndarray, tap: np.ndarray):
 		self.columns = columns
 		y = np.arange(rows) * scale + offset
 		base = np.floor(y)
@@ -40,8 +39,7 @@ class _RowSpline:
 			(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6,
 			(-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6,
 		)
-		self.acc = np.empty((_ROW_BLOCK, columns.shape[1]))
-		self.tap = np.empty_like(self.acc)
+		self.acc, self.tap = acc, tap
 
 	def __call__(self, lo: int, hi: int, out: np.ndarray) -> None:
 		"""Write output rows ``lo:hi`` into ``out``."""
@@ -58,6 +56,10 @@ class _RowSpline:
 
 
 _PREPARED = "_beam_band_shift_prepared"
+_WARP = "_beam_band_shift_warp"
+_LINE = "_beam_band_shift_line"
+_SPLINE_ACC = "_beam_band_shift_spline_acc"
+_SPLINE_TAP = "_beam_band_shift_spline_tap"
 
 
 @dataclass
@@ -89,6 +91,22 @@ class BeamBandShiftNormalizeStage(Stage):
 	class Params(StageParams):
 		schedule_component: str = "beam_schedule"
 
+	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		# Each projection is warped and applied in row blocks, so a worker needs
+		# one block, not a detector-sized warp plane per projection.
+		shape = input_spec.shape.to(ProjOrder)
+		block = replace(shape, Theta=1, Y=min(_ROW_BLOCK, shape.Y))
+		return tuple(
+			BoundedWorkRequest(
+				key, BufferSpec(block, dtype), f"beam_band_shift_{name}",
+				required_for_fallback=True, per_worker=True,
+			)
+			for key, name, dtype in (
+				(_WARP, "warp", np.float32), (_LINE, "line", np.float32),
+				(_SPLINE_ACC, "spline_acc", np.float64), (_SPLINE_TAP, "spline_tap", np.float64),
+			)
+		)
+
 	def prepare(self, state: PipelineState) -> None:
 		if state.backend.name != "numpy":
 			raise TypeError(f"{self.name} requires the NumPy backend")
@@ -109,13 +127,19 @@ class BeamBandShiftNormalizeStage(Stage):
 		spline_window = window.with_output_padding(Proj(12, 12))
 		prepared = _Prepared(bundle, window, spline_window)
 		state.artifacts[_PREPARED] = prepared
+		# Every plane depends only on the calibration and the detector plane, so
+		# a windowed run builds them once and later windows reuse them.
+		signature = (
+			"beam_band_shift", str(ref.manifest_path), self.params.schedule_component,
+			model.white_component, model.dark_component, model.residual_component,
+			float(model.sigma_x), plane.as_tuple(),
+		)
 		try:
-			def allocate(key, geometry=window, dtype=np.float32):
-				buffer, values = allocate_output(
-					state, geometry.shape, dtype, role=f"beam_band_shift_{key}",
-					reuse_from=(f"beam_band_shift_{key}",),
+			def publish(key, build, geometry=window, dtype=np.float32):
+				values = run_artifact(
+					state, f"beam_band_shift_{key}", signature, geometry.shape, dtype, build,
 				)
-				prepared.buffers[key] = buffer
+				prepared.buffers[key] = state.artifacts[f"beam_band_shift_{key}"]
 				return values
 
 			def read_map(name, kind, target):
@@ -139,28 +163,23 @@ class BeamBandShiftNormalizeStage(Stage):
 						raise ValueError(f"{name!r} must be a finite full-detector field")
 					target[chunk.index] = values
 
-			dark = allocate("dark")
-			read_map(model.dark_component, "dark", dark)
-			gain = allocate("gain")
-			read_map(model.white_component, "detector_static", gain)
-			np.subtract(gain, dark, out=gain)
-			np.maximum(gain, 1, out=gain)
-			texture = allocate("texture")
-			# Rows keep the spline window's edge extension; columns are already
-			# evaluated at the detector's integer columns (see below).
-			coefficients = allocate("spline", spline_window.rescope(
-				pos=Proj(spline_window.pos.Y, window.pos.X),
-				shape=Proj(spline_window.shape.Y, plane.X)), np.float64)
-			key = (str(ref.manifest_path), model.white_component, model.dark_component,
-				float(model.sigma_x), plane.as_tuple())
-			cached = _TEXTURE_CACHE.get(key)
-			if cached is not None:
-				texture[...] = cached[0]
-				coefficients[...] = cached[1]
-			else:
-				np.log(gain, out=texture)
-				gaussian_filter1d(texture, model.sigma_x, axis=1, output=texture, mode="nearest")
-				# The edge-extended spline canvas is a temporary of this cache miss.
+			dark = publish("dark", lambda out: read_map(model.dark_component, "dark", out))
+
+			def build_gain(out):
+				read_map(model.white_component, "detector_static", out)
+				np.subtract(out, dark, out=out)
+				np.maximum(out, 1, out=out)
+
+			gain = publish("gain", build_gain)
+
+			def build_texture(out):
+				np.log(gain, out=out)
+				gaussian_filter1d(out, model.sigma_x, axis=1, output=out, mode="nearest")
+
+			texture = publish("texture", build_texture)
+
+			def build_spline(coefficients):
+				# The edge-extended spline canvas is a temporary of this build.
 				padded = np.empty(spline_window.shape.as_tuple())
 				inner = window.rescope(pos=window.pos - spline_window.pos).index
 				padded[inner] = texture
@@ -178,27 +197,40 @@ class BeamBandShiftNormalizeStage(Stage):
 				np.add(padded[:, x0 - 1:x0 - 1 + plane.X], coefficients, out=coefficients)
 				coefficients += padded[:, x0 + 1:x0 + 1 + plane.X]
 				coefficients /= 6
-				del padded
-				_TEXTURE_CACHE.clear()
-				_TEXTURE_CACHE[key] = (texture.copy(), coefficients.copy())
+
+			# Rows keep the spline window's edge extension; columns are already
+			# evaluated at the detector's integer columns.
+			publish("spline", build_spline, spline_window.rescope(
+				pos=Proj(spline_window.pos.Y, window.pos.X),
+				shape=Proj(spline_window.shape.Y, plane.X)), np.float64)
 			if model.residual_component is not None:
-				read_map(model.residual_component, "beam_residual", allocate("residual"))
+				publish("residual", lambda out: read_map(model.residual_component, "beam_residual", out))
 		except BaseException:
 			self.finish(state)
 			raise
 
 	def finish(self, state: PipelineState) -> None:
-		prepared = state.artifacts.pop(_PREPARED, None)
-		if prepared is not None and state.storage is not None:
-			for key, buffer in prepared.buffers.items():
-				if isinstance(buffer, ManagedBuffer):
-					state.storage.retire(buffer, role=f"beam_band_shift_{key}")
+		# The prepared planes are run artifacts; their owner retires them.
+		state.artifacts.pop(_PREPARED, None)
 
 	def run(self, state: PipelineState) -> PipelineState:
+		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
+
 		owned_preparation = _PREPARED not in state.artifacts
 		if owned_preparation:
 			self.prepare(state)
+		requests = ()
 		try:
+			if _WARP not in state.artifacts:
+				requests = _prepare_bounded_work(state, (self,), "Theta")
+			# Retain the sliced handles while their NumPy views are in use.
+			work = {
+				key: state.artifacts[key][state.worker_index(state.artifacts[key].shape, "Theta")]
+				for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
+			}
+			warped, lines, acc, tap = (
+				buffer_view(work[key])[0] for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
+			)
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
@@ -211,10 +243,6 @@ class BeamBandShiftNormalizeStage(Stage):
 				# np.take on a strided view copies the whole plane per row block.
 				columns = np.ascontiguousarray(columns)
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
-			# Each projection is warped and applied in row blocks, so the warped
-			# beam never exists as a detector-sized plane.
-			warped = np.empty((_ROW_BLOCK, source.shape.X), np.float32)
-			lines = np.empty_like(warped)
 			for index in state.work_indices("Theta"):
 				source_index = state.source_window.source_index("Theta", index)
 				projection = int(state.dataset.acquisition_indices[source_index])
@@ -227,7 +255,7 @@ class BeamBandShiftNormalizeStage(Stage):
 				spline = _RowSpline(
 					columns, 1 / magnification,
 					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-					source.shape.Y,
+					source.shape.Y, acc, tap,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
 				image = data[state.layout.point_index(Theta=index)]
@@ -247,6 +275,7 @@ class BeamBandShiftNormalizeStage(Stage):
 					np.subtract(rows, dark[lo:hi], out=rows)
 					np.divide(rows, block, out=rows)
 		finally:
+			_release_bounded_work(state, requests)
 			if owned_preparation:
 				self.finish(state)
 		return _finish_normalization(state, output)

@@ -55,6 +55,7 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
+from lftomo.pipeline.core import RUN_ARTIFACTS
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
@@ -500,12 +501,27 @@ def _detached_artifact(value: Any) -> Any:
 	return deepcopy(value)
 
 
+def _run_artifacts(state: PipelineState) -> dict[str, Any]:
+	"""Return the window's run artifacts and their signatures, which outlive it."""
+
+	keys = tuple(key for key in state.artifacts.get(RUN_ARTIFACTS, ()) if key in state.artifacts)
+	carried: dict[str, Any] = {RUN_ARTIFACTS: keys} if keys else {}
+	for key in keys:
+		carried[key] = state.artifacts[key]
+		carried[f"{key}_signature"] = state.artifacts[f"{key}_signature"]
+	return carried
+
+
 def _retire_window_state(state: PipelineState) -> None:
 	if state.storage is None:
 		return
 	handles = [state.working_array]
 	handles.extend(state.artifacts.values())
-	seen = set()
+	# Run artifacts are retired when they are replaced or the segment ends.
+	seen = {
+		value.name for key, value in _run_artifacts(state).items()
+		if key != RUN_ARTIFACTS and isinstance(value, ManagedBuffer)
+	}
 	for value in handles:
 		if not isinstance(value, ManagedBuffer) or value.name in seen:
 			continue
@@ -570,6 +586,22 @@ def _run_streaming_pipeline(
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
 	pending = None
+	# Run artifacts of the latest window, carried into the next one.
+	carried: dict[str, Any] = {}
+
+	def carry(state):
+		latest = _run_artifacts(state)
+		keys = tuple(dict.fromkeys((*carried.get(RUN_ARTIFACTS, ()), *latest.get(RUN_ARTIFACTS, ()))))
+		carried.update(latest)
+		if keys:
+			carried[RUN_ARTIFACTS] = keys
+
+	def retire_carried():
+		for key in carried.get(RUN_ARTIFACTS, ()):
+			value = carried[key]
+			if run_context.storage is not None and isinstance(value, ManagedBuffer):
+				run_context.storage.retire(value, role=key)
+		carried.clear()
 
 	def finish_window(state, window, center_artifacts):
 		if publish_window is not None:
@@ -640,7 +672,7 @@ def _run_streaming_pipeline(
 			)
 
 		window_stages = list(stages)
-		window_initial = dict(initial_artifacts)
+		window_initial = {**initial_artifacts, **carried}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
@@ -654,7 +686,9 @@ def _run_streaming_pipeline(
 			)
 			prepass_state = prepass.run(prepass_state)
 			center_artifacts = _center_artifacts(prepass_state)
+			carry(prepass_state)
 			_retire_window_state(prepass_state)
+			window_initial.update(carried)
 			window_initial.update(center_artifacts)
 			window_stages = [
 				_ReplayCenterArtifactStage(stage)
@@ -698,6 +732,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = compute.run(state)
+			carry(state)
 		else:
 			prefix = _planned_pipeline(
 				compute_stages[:reconstruction_start], run_scan, backend,
@@ -707,6 +742,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = prefix.run(state)
+			carry(state)
 			settle_pending()
 			reconstruction = _planned_pipeline(
 				compute_stages[reconstruction_start:], run_scan, backend,
@@ -738,12 +774,14 @@ def _run_streaming_pipeline(
 		windows = list(dataset)
 		for window, following in zip(windows, windows[1:] + [None]):
 			run_window(window, following)
+		settle_pending()
 	except BaseException:
 		# Never leave a writer thread using buffers the caller is about to release.
 		if pending is not None:
 			pending[0].join()
 		raise
-	settle_pending()
+	finally:
+		retire_carried()
 	aggregated["window_results"] = window_records
 	if output_files:
 		aggregated["output_files"] = output_files

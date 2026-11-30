@@ -63,8 +63,9 @@ regression tests rather than in a second specification here.
   A Stage declares segment workspace through `Stage.bounded_work_requests`
   using `BufferSpec`. "Bounded" describes lifetime, not extent: the generic
   execution lifecycle merges requests across the segment, allocates each once
-  per segment execution, gives each worker a view for its assigned `DataRange`,
-  and retires it when the segment completes. A workspace's extent on the
+  per segment execution, gives each worker a view for its assigned `DataRange`
+  (or, for per-worker work, its worker slot), and retires it when the segment
+  completes. A workspace's extent on the
   dispatched axis is the extent the Stage computes, taken from the canonical
   window as described under "Window and padding geometry", never from the bound
   buffer or `with_pad()` by default.
@@ -88,8 +89,10 @@ regression tests rather than in a second specification here.
 - In the order-aware Stage and Vo execution path, preserve the run-scoped
   process executor and gather-once / run-chain / scatter-once design in
   `lftomo.pipeline.execution` and `lftomo.pipeline.dispatch`.
-- Do not create nested pools. Keep reusable scratch indexed by source/window
-  row and independent of worker count.
+- Do not create nested pools. Vo-family reusable scratch stays indexed by
+  source/window row and independent of worker count. Other Stages may declare
+  per-worker work (`BoundedWorkRequest.per_worker`): one slot per executor
+  worker, selected with `PipelineState.worker_index`.
 - This does not prohibit separately justified bounded concurrency for I/O or
   event persistence. For CPU-heavy work, explicitly account for the supported
   Python versions, the GIL, external-engine threading, and process ownership;

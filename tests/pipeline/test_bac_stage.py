@@ -156,7 +156,7 @@ def test_bac_reports_missing_optional_dependency(monkeypatch):
 
 
 class _NonFiniteBAC(BronnikovAidedCorrectionFilterStage):
-	def _correct(self, image):
+	def _correct(self, image, state):
 		result = image.copy()
 		if image[0, 0] == 2:
 			result[0, :2] = [np.nan, np.inf]

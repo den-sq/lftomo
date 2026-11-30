@@ -28,7 +28,6 @@ VO_FLOAT_WORK_ARTIFACT = "_vo_float_work"
 VO_INDEX_WORK_ARTIFACT = "_vo_index_work"
 VO_MEDIAN_PAD_WORK_ARTIFACT = "_vo_median_pad_work"
 FW_THETA_MIRROR_WORK_ARTIFACT = "_fw_theta_mirror_work"
-_FW_MIRROR_CANVAS: dict[tuple, np.ndarray] = {}
 
 
 def _vo_work_requests(
@@ -261,20 +260,30 @@ class FourierWaveletStripeStage(SinogramStage):
 					values["wname"] = wavelet
 			return values
 
+	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if not self.params.theta_mirror:
+			return ()
+		from lftomo.prep.stripe import _fw_theta_mirror_window
+
+		# The mirror canvas is one row's work, so each worker reuses one canvas
+		# for its rows instead of the window holding one per row.
+		window = _fw_theta_mirror_window(replace(input_spec.shape.to(SinoOrder), Y=1))
+		return (BoundedWorkRequest(
+			FW_THETA_MIRROR_WORK_ARTIFACT,
+			BufferSpec(window.with_pad().shape, input_spec.dtype), "fw_theta_mirror_work",
+			per_worker=True,
+		),)
+
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
 		from lftomo.prep.stripe import _remove_stripe_fw_array
 
-		# The mirror canvas is one row's work. Each worker keeps one canvas for
-		# its sinograms instead of the window reserving one canvas per row, and
-		# reuses it so every row does not fault in fresh pages.
 		mirror_work = None
-		if self.params.theta_mirror:
-			key = (sinogram.shape, sinogram.dtype)
-			mirror_work = _FW_MIRROR_CANVAS.get(key)
-			if mirror_work is None:
-				_FW_MIRROR_CANVAS.clear()
-				mirror_work = _FW_MIRROR_CANVAS[key] = np.empty(
-					(2 * sinogram.shape[0], sinogram.shape[1]), sinogram.dtype)
+		if self.params.theta_mirror and state is not None:
+			buffer = state.artifacts.get(FW_THETA_MIRROR_WORK_ARTIFACT)
+			if buffer is not None:
+				# Retain the sliced handle while its NumPy view is in use.
+				buffer = buffer[state.worker_index(buffer.shape, "Y")]
+				mirror_work = buffer.array()[0]
 		level = self.params.level or int(np.ceil(np.log2(max(sinogram.shape))))
 		_remove_stripe_fw_array(
 			sinogram, level=level, wname=self.params.wname,

@@ -314,6 +314,9 @@ class BoundedWorkRequest:
 	must agree. A request describes temporary work, not a published artifact.
 	``required_for_fallback`` retains algorithm-required work when execution
 	has no managed input/storage pair; optional work uses the numerical fallback.
+	``per_worker`` work is one unit on the dispatched axis; the segment
+	allocates one such slot per executor worker, and each process uses its own
+	slot through ``PipelineState.worker_index`` instead of its assigned sample.
 	"""
 
 	artifact_key: str
@@ -322,6 +325,7 @@ class BoundedWorkRequest:
 	fill_value: float | int | None = None
 	grow_axes: tuple[str, ...] = ()
 	required_for_fallback: bool = False
+	per_worker: bool = False
 
 
 def collect_bounded_work(
@@ -342,6 +346,7 @@ def collect_bounded_work(
 				or previous.role != request.role or previous.fill_value != request.fill_value
 				or previous.grow_axes != request.grow_axes
 				or previous.required_for_fallback != request.required_for_fallback
+				or previous.per_worker != request.per_worker
 			):
 				raise ValueError(f"incompatible bounded work requests for {request.artifact_key!r}")
 			extents = {}
@@ -371,6 +376,7 @@ class PipelineState:
 	source_window: TomoWindow | None = None
 	domain: DataDomain | None = None
 	work_range: DataRange | None = None
+	worker_slot: int = 0
 
 	def __post_init__(self):
 		if not isinstance(self.working_array, TypedBuffer):
@@ -427,6 +433,15 @@ class PipelineState:
 			return DataShape._shape_type(shape).point_index()
 		return self.work_range.slice_index(shape)
 
+	def worker_index(self, shape: type[DataShape] | DataShape, axis: str) -> tuple[slice, ...]:
+		"""Express this process's slot of ``per_worker`` work dispatched along ``axis``."""
+
+		axis_type = next(
+			shape_type for shape_type in DataShape.__subclasses__()
+			if shape_type.names == (axis,)
+		)
+		return axis_type.drange(self.worker_slot, self.worker_slot + 1, 1).slice_index(shape)
+
 	def with_array(
 		self,
 		working_array: TypedBuffer,
@@ -449,6 +464,7 @@ class PipelineState:
 			source_window=self.source_window,
 			domain=self.domain if domain is None else domain,
 			work_range=self.work_range,
+			worker_slot=self.worker_slot,
 		)
 
 
@@ -473,6 +489,52 @@ def allocate_output(
 		alias_from=alias_from, proof=proof,
 	)
 	return buffer, buffer_view(buffer)
+
+
+RUN_ARTIFACTS = "run_artifacts"
+
+
+def run_artifact(
+	state: PipelineState,
+	key: str,
+	signature: Any,
+	shape: DataShape,
+	dtype: np.dtype,
+	build: Callable[[np.ndarray], None],
+	*,
+	matches: Callable[[Any, Any], bool] | None = None,
+) -> np.ndarray:
+	"""Return a derived read-only array shared by every worker for a run.
+
+	The array depends only on ``signature`` (shape and parameters, calibration
+	identity), so ``build`` fills it only when the signature changes; the
+	previous array is then retired. Unlike bounded work it is input, not
+	workspace: the streaming runner carries every key registered here into the
+	next window and retires it when the segment completes, so a windowed run
+	builds it once per signature rather than once per window.
+	"""
+
+	previous_signature = state.artifacts.get(f"{key}_signature")
+	if key in state.artifacts and previous_signature is not None and (
+		matches(previous_signature, signature) if matches is not None
+		else previous_signature == signature
+	):
+		return buffer_view(state.artifacts[key])
+	previous = state.artifacts.get(key)
+	if state.storage is None:
+		values = np.empty(shape.as_tuple(), dtype=dtype)
+		buffer = values
+	else:
+		buffer, values = allocate_output(state, shape, dtype, role=key, reuse_from=(key,))
+	build(values)
+	state.artifacts[key] = buffer
+	state.artifacts[f"{key}_signature"] = signature
+	keys = state.artifacts.get(RUN_ARTIFACTS, ())
+	if key not in keys:
+		state.artifacts[RUN_ARTIFACTS] = (*keys, key)
+	if state.storage is not None and isinstance(previous, ManagedBuffer):
+		state.storage.retire(previous, role=key)
+	return values
 
 
 def commit_output(
