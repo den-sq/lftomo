@@ -59,7 +59,7 @@ from lftomo.pipeline.core import RUN_ARTIFACTS
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
+from lftomo.storage import FileBackedNPArray, ManagedBuffer, basic_view_shape, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -647,22 +647,12 @@ def _run_streaming_pipeline(
 
 				layout = type(incoming.shape)
 				index = incoming_window.packed_index(window.with_pad(), layout)
-				view = incoming[index]
-				try:
-					working = run_context.storage.allocate(
-						view.shape, view.dtype, role="raw_staging",
-						reuse_from=("raw_staging", "normalized", "reconstruction"),
-					)
-					runs = distribute_npy_read(
-						incoming.path, incoming.data_offset, incoming.shape, index, working,
-					)
-					if runs is None:
-						working.array()[...] = view.array()
-					else:
-						# Each intermediate region is read once.
-						advise_runs(incoming.path, runs, "dontneed")
-				finally:
-					view.close()
+				working = run_context.storage.allocate(
+					basic_view_shape(incoming.shape, [index]), incoming.dtype, role="raw_staging",
+					reuse_from=("raw_staging", "normalized", "reconstruction"),
+				)
+				# Each intermediate region is read once.
+				advise_runs(incoming.path, distribute_npy_read(incoming, index, working), "dontneed")
 				if following is not None:
 					# The next window's gather then copies from the page cache.
 					advise_runs(incoming.path, selection_runs(
@@ -843,13 +833,7 @@ def _run_directional_pipeline(
 			window = state.source_window
 			target_index = coverage.packed_index(window, state.layout)
 			source_index = window.with_pad().packed_index(window, state.layout)
-			runs = distribute_npy_write(
-				outgoing.path, outgoing.data_offset, outgoing.shape, target_index,
-				state.working_array, source_index,
-			)
-			if runs is None:
-				outgoing.array()[target_index] = np.asarray(state.working_array)[source_index]
-				return
+			runs = distribute_npy_write(outgoing, target_index, state.working_array, source_index) or []
 			# Start writeback of this window's pages, and drop the previous
 			# window's, which are written by now.
 			advise_runs(outgoing.path, written + runs, "dontneed")

@@ -10,7 +10,7 @@ import numpy as np
 import tifffile as tf
 
 from lftomo.util.log import log
-from lftomo.util.io import np_convert, byteread_helper, file_interval_pad, get_file_set, write_slice
+from lftomo.util.io import np_convert, byte_buffer, byteread_helper, file_interval_pad, get_file_set, write_slice
 from lftomo.util.io import read_window, read_file, file_loader
 from lftomo.util.shapes import X, Y, DataRange, ProjOrder, XSlice
 from lftomo.util.mem import SharedNPArray, SharedNPManager
@@ -46,7 +46,7 @@ def test_byteread_helper(tmp_path):
 	with x as x_arr:
 		x_arr[:] = 52
 		assert np.all(x_arr == np.full((2048), 52))
-		byteread_helper(x.name, image_path, source_offset, 0, x.size())
+		byteread_helper(byte_buffer(x), image_path, source_offset, 0, x.size())
 		assert np.all(x_arr == np.ones((2048), np.uint16))
 
 	print(type(x_arr))
@@ -57,7 +57,7 @@ def test_byteread_helper(tmp_path):
 	with x as x_arr:
 		x_arr[:] = 52
 		assert np.all(x_arr == np.full((2048), 52))
-		byteread_helper(x.name, image_path, source_offset, [i * read for i in range(0, 4)], read)
+		byteread_helper(byte_buffer(x), image_path, source_offset, [i * read for i in range(0, 4)], read)
 		assert np.all(x_arr == np.ones((2048), np.uint16))
 
 	# Multiple reads, each with one write.
@@ -65,7 +65,7 @@ def test_byteread_helper(tmp_path):
 	with x as x_arr:
 		x_arr[:] = 52
 		assert np.all(x_arr == np.full((2048), 52))
-		byteread_helper(x.name, image_path, [source_offset + i * read for i in range(0, 2)], 0, read)
+		byteread_helper(byte_buffer(x), image_path, [source_offset + i * read for i in range(0, 2)], 0, read)
 		target_arr = np.ones((2048), np.uint16)
 		target_arr[1024:] = 52
 
@@ -73,7 +73,7 @@ def test_byteread_helper(tmp_path):
 
 	# Get the error:
 	with pytest.raises(ValueError):
-		byteread_helper(x.name, image_path, [0, 25], [0, 25], read)
+		byteread_helper(byte_buffer(x), image_path, [0, 25], [0, 25], read)
 
 	del x
 
@@ -259,36 +259,31 @@ def test_file_loader():
 
 def test_npy_selection_reads_and_writes_match_numpy_indexing(tmp_path):
 	from lftomo.storage import FileBackedNPArray
-	from lftomo.util.io import distribute_npy_read, distribute_npy_write, selection_runs
+	from lftomo.util.io import distribute_npy_read, distribute_npy_write
 
 	values = np.arange(5 * 6 * 7, dtype=np.float32).reshape(5, 6, 7)
 	intermediate = FileBackedNPArray.create(tmp_path / "intermediate.npy", ProjOrder(5, 6, 7), np.float32)
 	window = SharedNPArray("NpySelectionWindow", ProjOrder(5, 4, 7), np.float32, allocate=True)
+	gathered = SharedNPArray("NpySelectionGather", ProjOrder(5, 3, 7), np.float32, allocate=True)
 	try:
 		window.array()[...] = values[:, 1:5]
-		# Publish the window's core rows 1..3 into file rows 2..4.
+		# Publish the window's core rows 1..3 into file rows 2..4, then gather them back.
 		file_index = (slice(0, 5, 1), slice(2, 5, 1), slice(0, 7, 1))
-		runs = distribute_npy_write(
-			intermediate.path, intermediate.data_offset, intermediate.shape, file_index,
-			window, (slice(0, 5, 1), slice(1, 4, 1), slice(0, 7, 1)),
-		)
+		runs = distribute_npy_write(intermediate, file_index, window, (slice(0, 5, 1), slice(1, 4, 1), slice(0, 7, 1)))
 		assert runs is not None and len(runs) == 5
 		expected = np.zeros_like(values)
 		expected[:, 2:5] = values[:, 2:5]
 		np.testing.assert_array_equal(np.load(intermediate.path), expected)
+		assert distribute_npy_read(intermediate, file_index, gathered) == runs
+		np.testing.assert_array_equal(gathered.array(), expected[:, 2:5])
 
-		gathered = SharedNPArray("NpySelectionGather", ProjOrder(5, 3, 7), np.float32, allocate=True)
-		try:
-			assert distribute_npy_read(
-				intermediate.path, intermediate.data_offset, intermediate.shape, file_index, gathered,
-			) == runs
-			np.testing.assert_array_equal(gathered.array(), expected[:, 2:5])
-		finally:
-			gathered.shutdown()
-
-		# Partial columns or stepped rows are not one run per projection.
-		for index in ((slice(0, 5, 1), slice(2, 5, 1), slice(0, 6, 1)), (slice(0, 5, 1), slice(0, 6, 2), slice(0, 7, 1))):
-			assert selection_runs(index, shape=intermediate.shape, dtype=np.float32) is None
+		# Partial columns are not one run per projection; they go through the mapping.
+		partial = (slice(0, 5, 1), slice(0, 2, 1), slice(0, 6, 1))
+		assert distribute_npy_write(intermediate, partial, window, (slice(0, 5, 1), slice(0, 2, 1), slice(1, 7, 1))) is None
+		expected[:, 0:2, 0:6] = values[:, 1:3, 1:7]
+		intermediate.flush()
+		np.testing.assert_array_equal(np.load(intermediate.path), expected)
 	finally:
 		window.shutdown()
+		gathered.shutdown()
 		intermediate.close()
