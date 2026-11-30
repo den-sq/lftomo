@@ -601,128 +601,131 @@ def _run_streaming_pipeline(
 			raise outcome["error"]
 		finish_window(outcome["state"], window, center_artifacts)
 
+	def run_window(window):
+		nonlocal pending
+		def initial_state(artifacts):
+			state = PipelineState(
+				np.empty((0,), dtype=np.float32), run_scan, concrete,
+				artifacts=dict(artifacts), backend=backend,
+				storage=run_context.storage, executor=run_context.executor,
+				dataset=dataset, source_window=window,
+			)
+			if incoming is not None:
+				view = incoming[incoming_window.packed_index(window.with_pad(), type(incoming.shape))]
+				try:
+					working = run_context.storage.allocate(
+						view.shape, view.dtype, role="raw_staging",
+						reuse_from=("raw_staging", "normalized", "reconstruction"),
+					)
+					view.read_into(working.array())
+				finally:
+					view.close()
+				state = state.with_array(working, domain=incoming_domain)
+			return state
+
+		def input_options(state):
+			return dict(
+				mode="fragment",
+				initial_domain=state.domain,
+				initial_buffer=(
+					BufferSpec.from_buffer(state.working_array)
+					if isinstance(state.working_array, ManagedBuffer) else None
+				),
+			)
+
+		window_stages = list(stages)
+		window_initial = dict(initial_artifacts)
+		center_artifacts = {}
+		prepass_stop = _center_prepass_stop(window_stages)
+		if prepass_stop is not None:
+			prepass_stages = window_stages[:prepass_stop]
+			prepass_state = initial_state(window_initial)
+			prepass = _planned_pipeline(
+				prepass_stages, run_scan, backend, window_initial, stage_observer,
+				concrete, execution_observer=execution_observer,
+				dataset=dataset, source_window=window,
+				stage_index_offset=stage_index_offset, **input_options(prepass_state),
+			)
+			prepass_state = prepass.run(prepass_state)
+			center_artifacts = _center_artifacts(prepass_state)
+			_retire_window_state(prepass_state)
+			window_initial.update(center_artifacts)
+			window_stages = [
+				_ReplayCenterArtifactStage(stage)
+				if stage.name.startswith("center.") and stage.name != "center.manual"
+				else stage
+				for stage in window_stages
+			]
+		writer_start = next((
+			index for index, stage in enumerate(window_stages)
+			if stage.name.startswith("write.")
+		), len(window_stages))
+		compute_stages = window_stages[:writer_start]
+		writer_stages = window_stages[writer_start:]
+		state = initial_state(window_initial)
+		reconstruction_start = next((
+			stage_index for stage_index, stage in enumerate(compute_stages)
+			if stage.name.startswith("recon.")
+		), None)
+		if reconstruction_start is None:
+			settle_pending()
+			compute = _planned_pipeline(
+				compute_stages, run_scan, backend, window_initial, stage_observer,
+				concrete, execution_observer=execution_observer,
+				dataset=dataset, source_window=window,
+				stage_index_offset=stage_index_offset, **input_options(state),
+			)
+			state = compute.run(state)
+		else:
+			prefix = _planned_pipeline(
+				compute_stages[:reconstruction_start], run_scan, backend,
+				window_initial, stage_observer, concrete,
+				execution_observer=execution_observer,
+				dataset=dataset, source_window=window,
+				stage_index_offset=stage_index_offset, **input_options(state),
+			)
+			state = prefix.run(state)
+			settle_pending()
+			reconstruction = _planned_pipeline(
+				compute_stages[reconstruction_start:], run_scan, backend,
+				state.artifacts, stage_observer, concrete,
+				execution_observer=execution_observer,
+				stage_index_offset=stage_index_offset + reconstruction_start,
+				**input_options(state),
+				dataset=dataset, source_window=window,
+			)
+			state = reconstruction.run(state)
+		if writer_stages and state.domain is not DataDomain.RECON:
+			raise ValueError("windowed writers require a reconstruction-producing Stage")
+		if writer_stages:
+			writer = Pipeline(
+				writer_stages, backend=backend, validate=False, observer=stage_observer,
+				execution_observer=execution_observer,
+				stage_indices=tuple(range(
+					stage_index_offset + writer_start,
+					stage_index_offset + writer_start + len(writer_stages),
+				)),
+			)
+			if publish_window is None and reconstruction_start is not None:
+				# Write this window's slices while the next window reads and
+				# filters its sinograms; only its reconstruction waits for them.
+				outcome = {}
+
+				def write(writer=writer, state=state, outcome=outcome):
+					try:
+						outcome["state"] = writer.run(state)
+					except BaseException as error:
+						outcome["error"] = error
+
+				thread = threading.Thread(target=write, name="lftomo-writer", daemon=True)
+				thread.start()
+				pending = (thread, outcome, window, center_artifacts)
+				return
+			state = writer.run(state)
+		finish_window(state, window, center_artifacts)
 	try:
 		for window in dataset:
-			def initial_state(artifacts):
-				state = PipelineState(
-					np.empty((0,), dtype=np.float32), run_scan, concrete,
-					artifacts=dict(artifacts), backend=backend,
-					storage=run_context.storage, executor=run_context.executor,
-					dataset=dataset, source_window=window,
-				)
-				if incoming is not None:
-					view = incoming[incoming_window.packed_index(window.with_pad(), type(incoming.shape))]
-					try:
-						working = run_context.storage.allocate(
-							view.shape, view.dtype, role="raw_staging",
-							reuse_from=("raw_staging", "normalized", "reconstruction"),
-						)
-						view.read_into(working.array())
-					finally:
-						view.close()
-					state = state.with_array(working, domain=incoming_domain)
-				return state
-
-			def input_options(state):
-				return dict(
-					mode="fragment",
-					initial_domain=state.domain,
-					initial_buffer=(
-						BufferSpec.from_buffer(state.working_array)
-						if isinstance(state.working_array, ManagedBuffer) else None
-					),
-				)
-
-			window_stages = list(stages)
-			window_initial = dict(initial_artifacts)
-			center_artifacts = {}
-			prepass_stop = _center_prepass_stop(window_stages)
-			if prepass_stop is not None:
-				prepass_stages = window_stages[:prepass_stop]
-				prepass_state = initial_state(window_initial)
-				prepass = _planned_pipeline(
-					prepass_stages, run_scan, backend, window_initial, stage_observer,
-					concrete, execution_observer=execution_observer,
-					dataset=dataset, source_window=window,
-					stage_index_offset=stage_index_offset, **input_options(prepass_state),
-				)
-				prepass_state = prepass.run(prepass_state)
-				center_artifacts = _center_artifacts(prepass_state)
-				_retire_window_state(prepass_state)
-				window_initial.update(center_artifacts)
-				window_stages = [
-					_ReplayCenterArtifactStage(stage)
-					if stage.name.startswith("center.") and stage.name != "center.manual"
-					else stage
-					for stage in window_stages
-				]
-			writer_start = next((
-				index for index, stage in enumerate(window_stages)
-				if stage.name.startswith("write.")
-			), len(window_stages))
-			compute_stages = window_stages[:writer_start]
-			writer_stages = window_stages[writer_start:]
-			state = initial_state(window_initial)
-			reconstruction_start = next((
-				stage_index for stage_index, stage in enumerate(compute_stages)
-				if stage.name.startswith("recon.")
-			), None)
-			if reconstruction_start is None:
-				settle_pending()
-				compute = _planned_pipeline(
-					compute_stages, run_scan, backend, window_initial, stage_observer,
-					concrete, execution_observer=execution_observer,
-					dataset=dataset, source_window=window,
-					stage_index_offset=stage_index_offset, **input_options(state),
-				)
-				state = compute.run(state)
-			else:
-				prefix = _planned_pipeline(
-					compute_stages[:reconstruction_start], run_scan, backend,
-					window_initial, stage_observer, concrete,
-					execution_observer=execution_observer,
-					dataset=dataset, source_window=window,
-					stage_index_offset=stage_index_offset, **input_options(state),
-				)
-				state = prefix.run(state)
-				settle_pending()
-				reconstruction = _planned_pipeline(
-					compute_stages[reconstruction_start:], run_scan, backend,
-					state.artifacts, stage_observer, concrete,
-					execution_observer=execution_observer,
-					stage_index_offset=stage_index_offset + reconstruction_start,
-					**input_options(state),
-					dataset=dataset, source_window=window,
-				)
-				state = reconstruction.run(state)
-			if writer_stages and state.domain is not DataDomain.RECON:
-				raise ValueError("windowed writers require a reconstruction-producing Stage")
-			if writer_stages:
-				writer = Pipeline(
-					writer_stages, backend=backend, validate=False, observer=stage_observer,
-					execution_observer=execution_observer,
-					stage_indices=tuple(range(
-						stage_index_offset + writer_start,
-						stage_index_offset + writer_start + len(writer_stages),
-					)),
-				)
-				if publish_window is None and reconstruction_start is not None:
-					# Write this window's slices while the next window reads and
-					# filters its sinograms; only its reconstruction waits for them.
-					outcome = {}
-
-					def write(writer=writer, state=state, outcome=outcome):
-						try:
-							outcome["state"] = writer.run(state)
-						except BaseException as error:
-							outcome["error"] = error
-
-					thread = threading.Thread(target=write, name="lftomo-writer", daemon=True)
-					thread.start()
-					pending = (thread, outcome, window, center_artifacts)
-					continue
-				state = writer.run(state)
-			finish_window(state, window, center_artifacts)
+			run_window(window)
 	except BaseException:
 		# Never leave a writer thread using buffers the caller is about to release.
 		if pending is not None:

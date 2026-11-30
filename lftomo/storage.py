@@ -315,8 +315,8 @@ class FileBackedNPArray(ManagedBuffer):
 			return
 		descriptor = os.open(self.__path, os.O_WRONLY)
 		try:
-			for index, offset, length in runs:
-				block = np.ascontiguousarray(source[index], dtype=view.dtype)
+			for entry, offset, length in runs:
+				block = np.ascontiguousarray(source[entry], dtype=view.dtype)
 				buffer = memoryview(block.reshape(-1).view(np.uint8))
 				done = 0
 				while done < length:

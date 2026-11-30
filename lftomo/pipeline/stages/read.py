@@ -214,7 +214,6 @@ def probe_source_metadata(scan, stage: Stage) -> SourceMetadata:
 	raise TypeError(f"unsupported read stage for source probing: {stage.name}")
 
 
-
 def _advise_following_frames(path, data, theta: slice) -> None:
 	"""Drop this Theta window's frames from the cache and prefetch the next.
 
