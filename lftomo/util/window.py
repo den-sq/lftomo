@@ -91,9 +91,9 @@ class DataRef(object):
 		return self.shape.stride(self.dtype)
 
 	def with_pad(self, pad_dim: Sequence = None, shrink=False) -> Self:
-		"""This window grown by its padding: scan rows 1012 to 1060.
+		"""Returns the window grown by its padding; e.g. window Y=1024 to 1048, with padding Y=12, gives Y=1012 to 1060.
 
-		Called on ``internal`` it gives buffer rows 0 to 48, the whole buffer.
+		internal() will return 0 at the start of the padded dimension (0 to 48 for the example above).
 		"""
 		if pad_dim is None:
 			pad_dim = [field.name for field in fields(self.pad_before)]
@@ -118,7 +118,8 @@ class DataRef(object):
 					shape: DataShape = None, *, pad_after: DataShape = None) -> Self:
 		"""A new window made from this one.
 
-		``rescope(pad=Y(1))`` keeps the padded range 1012 to 1060 and makes the rows 1013 to 1059.
+		For window Y=1024 to 1048, with padding Y=12, ``rescope(pad=Y(1))`` keeps the padded range 1012 to 1060
+		and makes the rows 1013 to 1059.
 		"""
 		new_shape = replace(self.shape, **asdict(shape)) if shape is not None else self.shape
 		new_pos = (
@@ -285,7 +286,7 @@ class TomoWindow(DataRef):
 	def source_index(self, axis: str, buffer_index: int, *, include_padding: bool = True) -> int:
 		"""Map a packed buffer ordinal to its source coordinate on ``axis``.
 
-		The buffer includes the realized halo by default. On a Theta read with a
+		The buffer includes the padding by default. On a Theta read with a
 		stride, ``internal`` still counts in source steps, so there its positions
 		are not packed buffer ordinals.
 		"""
