@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import os
 from pathlib import Path
-import threading
 from typing import Literal
 
 import numpy as np
@@ -223,30 +221,19 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 	frame: a single large range is truncated by the kernel's readahead limit.
 	"""
 
+	from lftomo.util.io import advise_runs
+
 	offset = data.id.get_offset()
-	step = theta.step or 1
-	if offset is None or step != 1 or not hasattr(os, "posix_fadvise"):
+	if offset is None or (theta.step or 1) != 1:
 		return
 	frame = int(np.prod(data.shape[1:])) * data.dtype.itemsize
 	stop = min(data.shape[0], theta.stop + (theta.stop - theta.start))
-
-	def advise():
-		descriptor = os.open(path, os.O_RDONLY)
-		try:
-			# This window's frames are now in the run's buffer; drop their pages so
-			# a full scan does not accumulate in the memory cgroup's cache.
-			os.posix_fadvise(
-				descriptor, offset + theta.start * frame,
-				(theta.stop - theta.start) * frame, os.POSIX_FADV_DONTNEED,
-			)
-			for index in range(theta.stop, stop):
-				os.posix_fadvise(descriptor, offset + index * frame, frame, os.POSIX_FADV_WILLNEED)
-		finally:
-			os.close(descriptor)
-
-	# The advice blocks while the device queue is busy; a thread keeps that
-	# wait off the window's critical path.
-	threading.Thread(target=advise, name="lftomo-readahead", daemon=True).start()
+	# This window's frames are now in the run's buffer; drop their pages so a
+	# full scan does not accumulate in the memory cgroup's cache.
+	advise_runs(path, [(offset + theta.start * frame, (theta.stop - theta.start) * frame)], "dontneed",
+		background=True)
+	advise_runs(path, [(offset + index * frame, frame) for index in range(theta.stop, stop)], "willneed",
+		background=True)
 
 
 def _read_window(state: PipelineState) -> TomoWindow:

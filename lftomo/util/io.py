@@ -4,8 +4,10 @@ from functools import partial
 from multiprocessing import shared_memory, Pool, cpu_count
 from multiprocessing.pool import ThreadPool
 from multiprocessing.connection import Connection
+import os
 from os import PathLike
 from pathlib import Path
+import threading
 from typing import Sequence
 
 import h5py
@@ -122,6 +124,138 @@ def _contiguous_address(
 
 def _address(dr: DataRange, *, offset: int, stride: DataShape) -> int:
 	return int(next(dr.get_iter(partial(MemAddressIter, offset=offset, stride=stride))))
+
+
+def bytewrite_helper(source: str, image: PathLike, source_offset: int, target_offset: int, size: int):
+	"""Write one run from shared memory into a file at its offset; ``byteread_helper``'s twin."""
+
+	sm = shared_memory.SharedMemory(name=source)
+	try:
+		with open(image, "r+b") as handle:
+			handle.seek(target_offset)
+			handle.write(sm.buf[source_offset:source_offset + size])
+	finally:
+		sm.close()
+
+
+def selection_runs(
+	index: tuple[slice, ...], *, shape: DataShape, dtype: np.dtype, offset: int = 0,
+) -> list[tuple[int, int]] | None:
+	"""Return ``(address, bytes)`` for each outermost-axis sample of a basic selection.
+
+	``index`` holds one slice per axis of ``shape``'s layout, as
+	``TomoWindow.packed_index`` returns it. Each sample is one run when the
+	selection keeps the innermost axis whole and steps the middle axis by one,
+	as a row window of a Theta-major intermediate does. Otherwise this returns
+	None and callers copy through a mapping.
+	"""
+
+	names = shape.names
+	if len(names) != 3:
+		return None
+	outer, middle, inner = (
+		range(*part.indices(getattr(shape, name))) for part, name in zip(index, names, strict=True)
+	)
+	if inner != range(getattr(shape, names[2])) or middle.step != 1 or not len(middle) or not len(outer):
+		return None
+	stride = shape.stride(np.dtype(dtype))
+	axis = {name: next(s for s in DataShape.__subclasses__() if s.names == (name,)) for name in names[:2]}
+	rows = axis[names[1]].drange(middle.start, middle.stop, 1)
+	runs = []
+	for position in outer:
+		base = _address(axis[names[0]].drange(position, position + 1, 1), offset=offset, stride=stride)
+		address, size = _contiguous_address(rows, offset=base, shape=shape, stride=stride)
+		if size != len(middle) * getattr(stride, names[1]):
+			return None
+		runs.append((address, size))
+	return runs
+
+
+def _paired_runs(file_index, file_shape, file_offset, buffer_index, buffer, dtype):
+	file_runs = selection_runs(file_index, shape=file_shape, dtype=dtype, offset=file_offset)
+	buffer_runs = selection_runs(buffer_index, shape=buffer.shape, dtype=dtype)
+	if (
+		file_runs is None or buffer_runs is None or not hasattr(buffer, "name")
+		or getattr(buffer, "has_views", True)
+		or [size for _address, size in file_runs] != [size for _address, size in buffer_runs]
+	):
+		return None
+	return list(zip(file_runs, buffer_runs))
+
+
+def distribute_npy_read(
+	path: PathLike, file_offset: int, file_shape: DataShape, file_index: tuple[slice, ...],
+	target: SharedNPArray, thread_max: int = 8,
+) -> list[tuple[int, int]] | None:
+	"""Read a selection of an NPY file into a whole shared buffer with positioned reads.
+
+	Faulting a strided window of a large file through a mapping reads one page
+	at a time: a 16-row window of the Theta-major B10 intermediate took 16 to
+	80 s on the transfer SSD, against well under a second for these reads.
+	Returns the file runs read, or None when the selection is not run-shaped.
+	"""
+
+	pairs = _paired_runs(
+		file_index, file_shape, file_offset, tuple(slice(None) for _ in target.shape.names), target, target.dtype,
+	)
+	if pairs is None:
+		return None
+	with ThreadPool(min(thread_max, len(pairs))) as pool:
+		pool.starmap(byteread_helper, [
+			(target.name, path, source, destination, size)
+			for (source, size), (destination, _size) in pairs
+		])
+	return [run for run, _buffer_run in pairs]
+
+
+def distribute_npy_write(
+	path: PathLike, file_offset: int, file_shape: DataShape, file_index: tuple[slice, ...],
+	source: SharedNPArray, source_index: tuple[slice, ...], thread_max: int = 8,
+) -> list[tuple[int, int]] | None:
+	"""Write a selection of a shared buffer into an NPY file with positioned writes.
+
+	Writing through a mapping leaves every page dirty in the run's memory
+	cgroup until the kernel writes it back. Returns the file runs written, or
+	None when either selection is not run-shaped.
+	"""
+
+	pairs = _paired_runs(file_index, file_shape, file_offset, source_index, source, source.dtype)
+	if pairs is None:
+		return None
+	with ThreadPool(min(thread_max, len(pairs))) as pool:
+		pool.starmap(bytewrite_helper, [
+			(source.name, path, origin, destination, size)
+			for (destination, size), (origin, _size) in pairs
+		])
+	return [run for run, _buffer_run in pairs]
+
+
+def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) -> None:
+	"""Pass ``posix_fadvise`` advice ("willneed" or "dontneed") for file runs.
+
+	"willneed" starts reading runs into the page cache; "dontneed" starts
+	writeback of dirty runs and drops clean ones, so a large file does not
+	accumulate in the run's memory cgroup. Advice allocates no process memory.
+	It blocks while the device queue is busy, so ``background`` issues it from
+	a thread.
+	"""
+
+	flag = getattr(os, f"POSIX_FADV_{advice.upper()}", None)
+	if flag is None or not runs:
+		return
+
+	def advise():
+		descriptor = os.open(path, os.O_RDONLY)
+		try:
+			for address, size in runs:
+				os.posix_fadvise(descriptor, address, size, flag)
+		finally:
+			os.close(descriptor)
+
+	if background:
+		threading.Thread(target=advise, name="lftomo-advice", daemon=True).start()
+	else:
+		advise()
 
 
 def _tiff_read_geometry(

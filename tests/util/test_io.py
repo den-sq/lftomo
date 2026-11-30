@@ -255,3 +255,40 @@ def test_file_loader():
 	sleep(0.1)
 
 	fl.close()
+
+
+def test_npy_selection_reads_and_writes_match_numpy_indexing(tmp_path):
+	from lftomo.storage import FileBackedNPArray
+	from lftomo.util.io import distribute_npy_read, distribute_npy_write, selection_runs
+
+	values = np.arange(5 * 6 * 7, dtype=np.float32).reshape(5, 6, 7)
+	intermediate = FileBackedNPArray.create(tmp_path / "intermediate.npy", ProjOrder(5, 6, 7), np.float32)
+	window = SharedNPArray("NpySelectionWindow", ProjOrder(5, 4, 7), np.float32, allocate=True)
+	try:
+		window.array()[...] = values[:, 1:5]
+		# Publish the window's core rows 1..3 into file rows 2..4.
+		file_index = (slice(0, 5, 1), slice(2, 5, 1), slice(0, 7, 1))
+		runs = distribute_npy_write(
+			intermediate.path, intermediate.data_offset, intermediate.shape, file_index,
+			window, (slice(0, 5, 1), slice(1, 4, 1), slice(0, 7, 1)),
+		)
+		assert runs is not None and len(runs) == 5
+		expected = np.zeros_like(values)
+		expected[:, 2:5] = values[:, 2:5]
+		np.testing.assert_array_equal(np.load(intermediate.path), expected)
+
+		gathered = SharedNPArray("NpySelectionGather", ProjOrder(5, 3, 7), np.float32, allocate=True)
+		try:
+			assert distribute_npy_read(
+				intermediate.path, intermediate.data_offset, intermediate.shape, file_index, gathered,
+			) == runs
+			np.testing.assert_array_equal(gathered.array(), expected[:, 2:5])
+		finally:
+			gathered.shutdown()
+
+		# Partial columns or stepped rows are not one run per projection.
+		for index in ((slice(0, 5, 1), slice(2, 5, 1), slice(0, 6, 1)), (slice(0, 5, 1), slice(0, 6, 2), slice(0, 7, 1))):
+			assert selection_runs(index, shape=intermediate.shape, dtype=np.float32) is None
+	finally:
+		window.shutdown()
+		intermediate.close()

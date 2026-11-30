@@ -275,30 +275,6 @@ def test_file_backed_buffer_preserves_typed_shape_through_views_and_pickle(tmp_p
 		clone.close()
 
 
-def test_file_backed_positioned_io_matches_mapped_copies(tmp_path):
-	path = tmp_path / "intermediate.npy"
-	values = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
-	expected = values.copy()
-	expected[:, :, ::2] += 1000
-	buffer = FileBackedNPArray.create(path, ProjOrder(4, 5, 6), np.float32)
-	try:
-		buffer.write_from(values[:2], (slice(0, 2),))
-		buffer.write_from(values[2:], (slice(2, 4),))
-		# Rows that are not contiguous in the file use the mapped copy.
-		buffer.write_from(values[:, :, ::2] + 1000, (slice(None), slice(None), slice(None, None, 2)))
-		buffer.flush()
-		np.testing.assert_array_equal(np.load(path), expected)
-		for view in (buffer[:, 1:3, :], buffer[:, :, ::2]):
-			try:
-				target = np.empty(view.shape.as_tuple(), np.float32)
-				view.read_into(target)
-				np.testing.assert_array_equal(target, view.array())
-			finally:
-				view.close()
-	finally:
-		buffer.close()
-
-
 def test_writable_file_backed_views_reopen_in_workers_and_preserve_existing_files(tmp_path):
 	path = tmp_path / "working.npy"
 	expected = np.arange(24, dtype=np.float32).reshape(2, 3, 4)

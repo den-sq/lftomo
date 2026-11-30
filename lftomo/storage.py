@@ -3,14 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from io import BytesIO
-import os
 from pathlib import Path
 import shutil
 import tempfile
-import threading
 from types import TracebackType
 from typing import Any, Callable, Self
 
@@ -69,19 +66,6 @@ class ManagedBuffer(TypedBuffer):
 
 	def close(self) -> None:
 		"""Release this process's attachment, if one is open."""
-
-	def read_into(self, target: np.ndarray) -> None:
-		"""Copy this buffer into ``target``; backends may read more efficiently."""
-
-		target[...] = self.array()
-
-	def prefetch(self) -> None:
-		"""Hint that this buffer will be read soon; a no-op unless overridden."""
-
-	def write_from(self, source: np.ndarray, index: Any = ()) -> None:
-		"""Write ``source`` into ``index`` of this buffer; backends may write more efficiently."""
-
-		self.array()[index] = source
 
 
 def is_advanced_index(index: Any) -> bool:
@@ -173,7 +157,6 @@ class FileBackedNPArray(ManagedBuffer):
 		self.__base_shape = shape
 		self.__mode = mode
 		self.__mapping = None
-		self.__written: list[tuple[int, int]] = []
 		probe = np.load(self.__path, mmap_mode="r", allow_pickle=False)
 		try:
 			if shape is not None:
@@ -192,6 +175,7 @@ class FileBackedNPArray(ManagedBuffer):
 				view.shape if shape is None else basic_view_shape(shape, self.__views)
 			)
 			self.__dtype = view.dtype
+			self.__data_offset = int(probe.offset)
 		finally:
 			mmap = getattr(probe, "_mmap", None)
 			if mmap is not None:
@@ -232,6 +216,12 @@ class FileBackedNPArray(ManagedBuffer):
 		return self.__path
 
 	@property
+	def data_offset(self) -> int:
+		"""Byte offset of the array data after the NPY header."""
+
+		return self.__data_offset
+
+	@property
 	def shape(self) -> DataShape | tuple[int, ...]:
 		return self.__shape
 
@@ -255,117 +245,6 @@ class FileBackedNPArray(ManagedBuffer):
 		return type(self)(
 			self.__path, self.__base_shape, self.__views + [view], self.__mode,
 		)
-
-	def _file_runs(self, view: np.ndarray) -> list[tuple[int, int, int]] | None:
-		"""Return ``(index, file offset, bytes)`` per first-axis entry, if contiguous."""
-
-		itemsize = view.dtype.itemsize
-		if view.ndim < 1 or not view.size or not all(
-			view.strides[axis] == int(np.prod(view.shape[axis + 1:])) * itemsize
-			for axis in range(1, view.ndim)
-		):
-			return None
-		inner = int(np.prod(view.shape[1:])) * itemsize
-		base = view.__array_interface__["data"][0] - self.__mapping.__array_interface__["data"][0]
-		start = self.__mapping.offset + base
-		return [(index, start + index * view.strides[0], inner) for index in range(view.shape[0])]
-
-	def read_into(self, target: np.ndarray, *, threads: int = 8) -> None:
-		"""Copy this view into ``target`` with concurrent positioned reads.
-
-		A strided window of a large file read through the mapping faults one
-		page at a time: a 16-row sinogram window of the Theta-major B10
-		intermediate took 16-80 s on the transfer SSD. Reading each contiguous
-		run with ``pread`` from several threads keeps the device queue full and
-		takes well under a second. The pages are dropped from the cache after
-		the copy; each intermediate region is read once. Views without
-		contiguous rows fall back to the mapped copy.
-		"""
-
-		view = self.array()
-		if target.shape != view.shape or target.dtype != view.dtype:
-			raise ValueError("read_into target must match the view's shape and dtype")
-		runs = self._file_runs(view) if target.flags.c_contiguous else None
-		if runs is None:
-			target[...] = view
-			return
-		flat = target.reshape(view.shape[0], -1).view(np.uint8)
-		descriptor = os.open(self.__path, os.O_RDONLY)
-		try:
-			def read(run):
-				index, offset, length = run
-				buffer = memoryview(flat[index])
-				done = 0
-				while done < length:
-					count = os.preadv(descriptor, [buffer[done:]], offset + done)
-					if count == 0:
-						raise EOFError(f"{self.__path} ended inside a mapped view")
-					done += count
-				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
-
-			with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
-				list(pool.map(read, runs))
-		finally:
-			os.close(descriptor)
-
-	def prefetch(self) -> None:
-		"""Ask the kernel to start reading this view's contiguous runs.
-
-		Called for the next window while the current one computes, so its
-		``read_into`` copies from the page cache. Advice only: it allocates no
-		process memory, and it runs in a thread because it blocks while the
-		device queue is busy.
-		"""
-
-		runs = self._file_runs(self.array())
-		if runs is None:
-			return
-
-		def advise():
-			descriptor = os.open(self.__path, os.O_RDONLY)
-			try:
-				for _index, offset, length in runs:
-					os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_WILLNEED)
-			finally:
-				os.close(descriptor)
-
-		threading.Thread(target=advise, name="lftomo-prefetch", daemon=True).start()
-
-	def write_from(self, source: np.ndarray, index: Any = ()) -> None:
-		"""Write ``source`` into ``index`` of this view with positioned writes.
-
-		Writing a multi-gigabyte intermediate through the mapping leaves every
-		page cached and dirty, charged to the run's memory cgroup until the
-		kernel writes it back; on a slow device that pressure stalls the whole
-		run and swaps out other processes. Each call starts writeback for its
-		own pages and drops the previous call's, now written, from the cache, so
-		call it on one handle per file. Views without contiguous rows fall back
-		to the mapped copy.
-		"""
-
-		view = self.array()[index]
-		if source.shape != view.shape:
-			raise ValueError("write_from source must match the view's shape")
-		runs = self._file_runs(view)
-		if runs is None or self.__mode != "r+":
-			view[...] = source
-			return
-		descriptor = os.open(self.__path, os.O_WRONLY)
-		try:
-			for entry, offset, length in runs:
-				block = np.ascontiguousarray(source[entry], dtype=view.dtype)
-				buffer = memoryview(block.reshape(-1).view(np.uint8))
-				done = 0
-				while done < length:
-					done += os.pwritev(descriptor, [buffer[done:]], offset + done)
-			for offset, length in self.__written:
-				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
-			self.__written = [(offset, length) for _index, offset, length in runs]
-			for offset, length in self.__written:
-				# For dirty pages this starts writeback; they are dropped next call.
-				os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_DONTNEED)
-		finally:
-			os.close(descriptor)
 
 	def flush(self) -> None:
 		"""Persist writes from this process's open mapping, if any."""

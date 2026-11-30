@@ -643,21 +643,32 @@ def _run_streaming_pipeline(
 				dataset=dataset, source_window=window,
 			)
 			if incoming is not None:
-				view = incoming[incoming_window.packed_index(window.with_pad(), type(incoming.shape))]
+				from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
+
+				layout = type(incoming.shape)
+				index = incoming_window.packed_index(window.with_pad(), layout)
+				view = incoming[index]
 				try:
 					working = run_context.storage.allocate(
 						view.shape, view.dtype, role="raw_staging",
 						reuse_from=("raw_staging", "normalized", "reconstruction"),
 					)
-					view.read_into(working.array())
+					runs = distribute_npy_read(
+						incoming.path, incoming.data_offset, incoming.shape, index, working,
+					)
+					if runs is None:
+						working.array()[...] = view.array()
+					else:
+						# Each intermediate region is read once.
+						advise_runs(incoming.path, runs, "dontneed")
 				finally:
 					view.close()
 				if following is not None:
-					ahead = incoming[incoming_window.packed_index(following.with_pad(), type(incoming.shape))]
-					try:
-						ahead.prefetch()
-					finally:
-						ahead.close()
+					# The next window's gather then copies from the page cache.
+					advise_runs(incoming.path, selection_runs(
+						incoming_window.packed_index(following.with_pad(), layout),
+						shape=incoming.shape, dtype=incoming.dtype, offset=incoming.data_offset,
+					), "willneed", background=True)
 				state = state.with_array(working, domain=incoming_domain)
 			return state
 
@@ -816,9 +827,12 @@ def _run_directional_pipeline(
 		outgoing = None
 		coverage = segment.dataset.full_window()
 		output_domain = None
+		written = []
 
 		def publish(state):
-			nonlocal outgoing, output_domain, coverage
+			from lftomo.util.io import advise_runs, distribute_npy_write
+
+			nonlocal outgoing, output_domain, coverage, written
 			if outgoing is None:
 				outgoing = run_context.create_intermediate(
 					coverage.frange.length.to(state.layout), state.working_array.dtype,
@@ -829,7 +843,17 @@ def _run_directional_pipeline(
 			window = state.source_window
 			target_index = coverage.packed_index(window, state.layout)
 			source_index = window.with_pad().packed_index(window, state.layout)
-			outgoing.write_from(np.asarray(state.working_array)[source_index], target_index)
+			runs = distribute_npy_write(
+				outgoing.path, outgoing.data_offset, outgoing.shape, target_index,
+				state.working_array, source_index,
+			)
+			if runs is None:
+				outgoing.array()[target_index] = np.asarray(state.working_array)[source_index]
+				return
+			# Start writeback of this window's pages, and drop the previous
+			# window's, which are written by now.
+			advise_runs(outgoing.path, written + runs, "dontneed")
+			written = runs
 
 		artifacts = _run_streaming_pipeline(
 			stages=stages[segment.start:segment.stop], run_context=run_context,
