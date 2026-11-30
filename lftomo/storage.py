@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 from types import TracebackType
 from typing import Any, Callable, Self
 
@@ -293,6 +294,29 @@ class FileBackedNPArray(ManagedBuffer):
 				list(pool.map(read, runs))
 		finally:
 			os.close(descriptor)
+
+	def prefetch(self) -> None:
+		"""Ask the kernel to start reading this view's contiguous runs.
+
+		Called for the next window while the current one computes, so its
+		``read_into`` copies from the page cache. Advice only: it allocates no
+		process memory, and it runs in a thread because it blocks while the
+		device queue is busy.
+		"""
+
+		runs = self._file_runs(self.array())
+		if runs is None:
+			return
+
+		def advise():
+			descriptor = os.open(self.__path, os.O_RDONLY)
+			try:
+				for _index, offset, length in runs:
+					os.posix_fadvise(descriptor, offset, length, os.POSIX_FADV_WILLNEED)
+			finally:
+				os.close(descriptor)
+
+		threading.Thread(target=advise, name="lftomo-prefetch", daemon=True).start()
 
 	def write_from(self, source: np.ndarray, index: Any = ()) -> None:
 		"""Write ``source`` into ``index`` of this view with positioned writes.

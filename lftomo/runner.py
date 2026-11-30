@@ -601,7 +601,7 @@ def _run_streaming_pipeline(
 			raise outcome["error"]
 		finish_window(outcome["state"], window, center_artifacts)
 
-	def run_window(window):
+	def run_window(window, following):
 		nonlocal pending
 		def initial_state(artifacts):
 			state = PipelineState(
@@ -620,6 +620,12 @@ def _run_streaming_pipeline(
 					view.read_into(working.array())
 				finally:
 					view.close()
+				if following is not None:
+					ahead = incoming[incoming_window.packed_index(following.with_pad(), type(incoming.shape))]
+					try:
+						ahead.prefetch()
+					finally:
+						ahead.close()
 				state = state.with_array(working, domain=incoming_domain)
 			return state
 
@@ -724,8 +730,9 @@ def _run_streaming_pipeline(
 			state = writer.run(state)
 		finish_window(state, window, center_artifacts)
 	try:
-		for window in dataset:
-			run_window(window)
+		windows = list(dataset)
+		for window, following in zip(windows, windows[1:] + [None]):
+			run_window(window, following)
 	except BaseException:
 		# Never leave a writer thread using buffers the caller is about to release.
 		if pending is not None:
