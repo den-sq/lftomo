@@ -22,35 +22,39 @@ _ROW_BLOCK = 64
 _TEXTURE_CACHE: dict[tuple, tuple[np.ndarray, np.ndarray]] = {}
 
 
-def _interpolate_rows(columns: np.ndarray, scale: float, offset: float, out: np.ndarray) -> None:
+class _RowSpline:
 	"""Evaluate SciPy's nearest-mode cubic spline at rows ``i * scale + offset``.
 
 	``columns`` holds spline coefficients already evaluated at the output
 	columns. The four-tap row pass reproduces ``affine_transform(order=3,
-	mode="nearest", prefilter=False)`` exactly, in float64 blocks.
+	mode="nearest", prefilter=False)`` exactly, in float64 row blocks.
 	"""
 
-	rows = columns.shape[0]
-	y = np.arange(out.shape[0]) * scale + offset
-	base = np.floor(y)
-	t = y - base
-	start = base.astype(np.intp) - 1
-	weights = (
-		(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6,
-		(-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6,
-	)
-	acc = np.empty((_ROW_BLOCK, out.shape[1]))
-	tap = np.empty_like(acc)
-	for lo in range(0, out.shape[0], _ROW_BLOCK):
-		hi = min(out.shape[0], lo + _ROW_BLOCK)
-		a, b = acc[:hi - lo], tap[:hi - lo]
-		for j, weight in enumerate(weights):
+	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int):
+		self.columns = columns
+		y = np.arange(rows) * scale + offset
+		base = np.floor(y)
+		t = y - base
+		self.start = base.astype(np.intp) - 1
+		self.weights = (
+			(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6,
+			(-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6,
+		)
+		self.acc = np.empty((_ROW_BLOCK, columns.shape[1]))
+		self.tap = np.empty_like(self.acc)
+
+	def __call__(self, lo: int, hi: int, out: np.ndarray) -> None:
+		"""Write output rows ``lo:hi`` into ``out``."""
+
+		rows = self.columns.shape[0]
+		a, b = self.acc[:hi - lo], self.tap[:hi - lo]
+		for j, weight in enumerate(self.weights):
 			target = a if j == 0 else b
-			np.take(columns, np.clip(start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
+			np.take(self.columns, np.clip(self.start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
 			target *= weight[lo:hi, None]
 			if j:
 				a += b
-		out[lo:hi] = a
+		out[...] = a
 
 
 _PREPARED = "_beam_band_shift_prepared"
@@ -207,10 +211,10 @@ class BeamBandShiftNormalizeStage(Stage):
 				# np.take on a strided view copies the whole plane per row block.
 				columns = np.ascontiguousarray(columns)
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
-			# Projections are warped one at a time in this process, so one plane
-			# and one line serve the whole window.
-			warped = np.empty((source.shape.Y, source.shape.X), np.float32)
-			line = np.empty(source.shape.X, np.float32)
+			# Each projection is warped and applied in row blocks, so the warped
+			# beam never exists as a detector-sized plane.
+			warped = np.empty((_ROW_BLOCK, source.shape.X), np.float32)
+			lines = np.empty_like(warped)
 			for index in state.work_indices("Theta"):
 				source_index = state.source_window.source_index("Theta", index)
 				projection = int(state.dataset.acquisition_indices[source_index])
@@ -220,23 +224,28 @@ class BeamBandShiftNormalizeStage(Stage):
 				dy, magnification = bracket.before if bracket.before_time == projection else bracket.after
 				if not np.isfinite((dy, magnification)).all() or magnification <= 0:
 					raise ValueError(f"invalid beam shift/stretch for projection {projection}")
-				_interpolate_rows(
+				spline = _RowSpline(
 					columns, 1 / magnification,
 					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-					warped,
+					source.shape.Y,
 				)
-				np.subtract(warped, texture, out=warped)
-				np.exp(warped, out=warped)
-				if residual is not None:
-					scale = float(np.clip(dy / model.dy_end, 0, model.s_max))
-					for row in range(warped.shape[0]):
-						np.multiply(residual[row], scale, out=line)
-						np.exp(line, out=line)
-						np.multiply(warped[row], line, out=warped[row])
-				np.multiply(warped, gain, out=warped)
+				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
 				image = data[state.layout.point_index(Theta=index)]
-				np.subtract(image, dark, out=image)
-				np.divide(image, warped, out=image)
+				for lo in range(0, source.shape.Y, _ROW_BLOCK):
+					hi = min(source.shape.Y, lo + _ROW_BLOCK)
+					block = warped[:hi - lo]
+					spline(lo, hi, block)
+					np.subtract(block, texture[lo:hi], out=block)
+					np.exp(block, out=block)
+					if residual is not None:
+						line = lines[:hi - lo]
+						np.multiply(residual[lo:hi], scale, out=line)
+						np.exp(line, out=line)
+						np.multiply(block, line, out=block)
+					np.multiply(block, gain[lo:hi], out=block)
+					rows = image[lo:hi]
+					np.subtract(rows, dark[lo:hi], out=rows)
+					np.divide(rows, block, out=rows)
 		finally:
 			if owned_preparation:
 				self.finish(state)
