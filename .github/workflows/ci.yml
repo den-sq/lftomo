@@ -41,6 +41,7 @@ jobs:
             tests/experiment/test_prefix_cache.py::test_invalidation_corruption_recovery_eviction_and_sampled_verification
             tests/experiment/test_prefix_cache.py::test_bounds_bypass_before_cache_creation
             tests/evaluation/test_aggregation_ranking.py
+            tests/util/test_window_surface.py
           )
           existing_test_paths=()
           for test_path in "${test_paths[@]}"; do

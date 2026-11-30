@@ -1,5 +1,10 @@
 # B6 — Unit dispatch + FileBackedNPArray DataShape (G4)
 
+> **Superseded.** This briefing is a record of the August 2026 migration.
+> `units()`, which it relies on, was removed on 15 November 2026 (#364). Do not
+> build from this text. The window model is in
+> [`docs/window-model.md`](../../window-model.md).
+
 **Wave B · size L · issue #260 · depends on B5 (#244, landed) · in-wave consumer B13 (#262)**
 
 Line references exact against `670eca8` (post-Wave-A master).
