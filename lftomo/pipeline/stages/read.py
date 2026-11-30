@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
+import threading
 from typing import Literal
 
 import numpy as np
@@ -231,12 +232,18 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 	stop = min(data.shape[0], theta.stop + (theta.stop - theta.start))
 	if theta.stop >= stop:
 		return
-	descriptor = os.open(path, os.O_RDONLY)
-	try:
-		for index in range(theta.stop, stop):
-			os.posix_fadvise(descriptor, offset + index * frame, frame, os.POSIX_FADV_WILLNEED)
-	finally:
-		os.close(descriptor)
+
+	def advise():
+		descriptor = os.open(path, os.O_RDONLY)
+		try:
+			for index in range(theta.stop, stop):
+				os.posix_fadvise(descriptor, offset + index * frame, frame, os.POSIX_FADV_WILLNEED)
+		finally:
+			os.close(descriptor)
+
+	# The advice blocks while the device queue is busy; a thread keeps that
+	# wait off the window's critical path.
+	threading.Thread(target=advise, name="lftomo-readahead", daemon=True).start()
 
 def _read_window(state: PipelineState) -> TomoWindow:
 	if state.dataset is None or state.source_window is None:
