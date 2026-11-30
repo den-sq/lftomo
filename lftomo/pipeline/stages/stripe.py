@@ -28,6 +28,7 @@ VO_FLOAT_WORK_ARTIFACT = "_vo_float_work"
 VO_INDEX_WORK_ARTIFACT = "_vo_index_work"
 VO_MEDIAN_PAD_WORK_ARTIFACT = "_vo_median_pad_work"
 FW_THETA_MIRROR_WORK_ARTIFACT = "_fw_theta_mirror_work"
+_FW_MIRROR_CANVAS: dict[tuple, np.ndarray] = {}
 
 
 def _vo_work_requests(
@@ -263,13 +264,22 @@ class FourierWaveletStripeStage(SinogramStage):
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
 		from lftomo.prep.stripe import _remove_stripe_fw_array
 
-		# The mirror canvas is one row's work: each worker allocates it per
-		# sinogram instead of the window reserving one canvas per row.
+		# The mirror canvas is one row's work. Each worker keeps one canvas for
+		# its sinograms instead of the window reserving one canvas per row, and
+		# reuses it so every row does not fault in fresh pages.
+		mirror_work = None
+		if self.params.theta_mirror:
+			key = (sinogram.shape, sinogram.dtype)
+			mirror_work = _FW_MIRROR_CANVAS.get(key)
+			if mirror_work is None:
+				_FW_MIRROR_CANVAS.clear()
+				mirror_work = _FW_MIRROR_CANVAS[key] = np.empty(
+					(2 * sinogram.shape[0], sinogram.shape[1]), sinogram.dtype)
 		level = self.params.level or int(np.ceil(np.log2(max(sinogram.shape))))
 		_remove_stripe_fw_array(
 			sinogram, level=level, wname=self.params.wname,
 			sigma=self.params.sigma, zero_pad=self.params.zero_pad,
-			theta_mirror=self.params.theta_mirror,
+			theta_mirror=self.params.theta_mirror, mirror_work=mirror_work,
 		)
 
 

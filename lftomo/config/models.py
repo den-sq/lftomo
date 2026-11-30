@@ -13,6 +13,9 @@ from pydantic import (
 
 from lftomo.util.shapes import Proj, ProjOrder
 
+# libyaml's loader parses the same safe YAML several times faster when present.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 
 # Normalization configuration keys consumed by the runner before Stage construction.
 CALIBRATION_RESOLUTION_FIELDS = {
@@ -35,7 +38,7 @@ class ConfigModel(BaseModel):
 	@classmethod
 	def from_yaml(cls, text: str):
 		"""Parse a model instance from a YAML string."""
-		return cls.model_validate(yaml.safe_load(text))
+		return cls.model_validate(yaml.load(text, Loader=_SAFE_LOADER))
 
 
 class Machine(ConfigModel):
