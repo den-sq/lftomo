@@ -142,37 +142,41 @@ class BeamBandShiftNormalizeStage(Stage):
 			np.subtract(gain, dark, out=gain)
 			np.maximum(gain, 1, out=gain)
 			texture = allocate("texture")
-			coefficients = allocate("spline", spline_window, np.float64)
+			# Rows keep the spline window's edge extension; columns are already
+			# evaluated at the detector's integer columns (see below).
+			coefficients = allocate("spline", spline_window.rescope(
+				pos=Proj(spline_window.pos.Y, window.pos.X),
+				shape=Proj(spline_window.shape.Y, plane.X)), np.float64)
 			key = (str(ref.manifest_path), model.white_component, model.dark_component,
 				float(model.sigma_x), plane.as_tuple())
 			cached = _TEXTURE_CACHE.get(key)
 			if cached is not None:
 				texture[...] = cached[0]
-				coefficients[:, :plane.X] = cached[1]
+				coefficients[...] = cached[1]
 			else:
 				np.log(gain, out=texture)
 				gaussian_filter1d(texture, model.sigma_x, axis=1, output=texture, mode="nearest")
-				# Generated padding belongs to spline_window; edge replication itself
-				# is only a numerical fill of that canonical allocation.
+				# The edge-extended spline canvas is a temporary of this cache miss.
+				padded = np.empty(spline_window.shape.as_tuple())
 				inner = window.rescope(pos=window.pos - spline_window.pos).index
-				coefficients[inner] = texture
+				padded[inner] = texture
 				y_slice, x_slice = inner
-				coefficients[:y_slice.start, x_slice] = texture[:1]
-				coefficients[y_slice.stop:, x_slice] = texture[-1:]
-				coefficients[:, :x_slice.start] = coefficients[:, x_slice.start:x_slice.start + 1]
-				coefficients[:, x_slice.stop:] = coefficients[:, x_slice.stop - 1:x_slice.stop]
-				spline_filter(coefficients, order=3, output=coefficients, mode="nearest")
+				padded[:y_slice.start, x_slice] = texture[:1]
+				padded[y_slice.stop:, x_slice] = texture[-1:]
+				padded[:, :x_slice.start] = padded[:, x_slice.start:x_slice.start + 1]
+				padded[:, x_slice.stop:] = padded[:, x_slice.stop - 1:x_slice.stop]
+				spline_filter(padded, order=3, output=padded, mode="nearest")
 				# Every projection samples the spline at integer columns, where the
 				# cubic B-spline reduces to the fixed (1, 4, 1) / 6 stencil. Apply
 				# the column pass once; projections then only interpolate rows.
 				x0 = x_slice.start
-				coefficients[:, :plane.X] = (
-					coefficients[:, x0 - 1:x0 - 1 + plane.X]
-					+ 4 * coefficients[:, x0:x0 + plane.X]
-					+ coefficients[:, x0 + 1:x0 + 1 + plane.X]
-				) / 6
+				np.multiply(padded[:, x0:x0 + plane.X], 4, out=coefficients)
+				np.add(padded[:, x0 - 1:x0 - 1 + plane.X], coefficients, out=coefficients)
+				coefficients += padded[:, x0 + 1:x0 + 1 + plane.X]
+				coefficients /= 6
+				del padded
 				_TEXTURE_CACHE.clear()
-				_TEXTURE_CACHE[key] = (texture.copy(), coefficients[:, :plane.X].copy())
+				_TEXTURE_CACHE[key] = (texture.copy(), coefficients.copy())
 			if model.residual_component is not None:
 				read_map(model.residual_component, "beam_residual", allocate("residual"))
 		except BaseException:
@@ -198,9 +202,10 @@ class BeamBandShiftNormalizeStage(Stage):
 			selection = source.index[source.shape.axis_of("Y")], source.index[source.shape.axis_of("X")]
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			coefficients = buffer_view(prepared.buffers["spline"])
-			# One contiguous copy per window; np.take on the strided view would copy
-			# the whole plane for every row block.
-			columns = np.ascontiguousarray(coefficients[:, source.pos.X:source.pos.X + source.shape.X])
+			columns = coefficients[:, source.pos.X:source.pos.X + source.shape.X]
+			if not columns.flags.c_contiguous:
+				# np.take on a strided view copies the whole plane per row block.
+				columns = np.ascontiguousarray(columns)
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
 			# Projections are warped one at a time in this process, so one plane
 			# and one line serve the whole window.

@@ -220,6 +220,9 @@ def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
 	return w2 / (w2 + alpha)
 
 
+_BAC_HALF_KERNELS: dict[tuple, np.ndarray] = {}
+
+
 def _bac_corrected_transmission(
 	image: np.ndarray,
 	*,
@@ -228,14 +231,30 @@ def _bac_corrected_transmission(
 ) -> np.ndarray:
 	"""Return BAC's corrected transmission before HoToPy's terminal ``-log``."""
 
-	kernel = _bac_filter_kernel(image.shape, alpha)
-	correction = -np.real(np.fft.ifft2(np.fft.fft2(image - 1) * kernel))
-	denominator = 1 - gamma * correction
+	import scipy.fft
+
+	key = (image.shape, alpha)
+	kernel = _BAC_HALF_KERNELS.get(key)
+	if kernel is None:
+		# The kernel is real and even, so the real-input transform's half
+		# spectrum carries the complete filter.
+		_BAC_HALF_KERNELS.clear()
+		kernel = _BAC_HALF_KERNELS[key] = np.ascontiguousarray(
+			_bac_filter_kernel(image.shape, alpha)[:, :image.shape[1] // 2 + 1])
+	# The offset is subtracted in the input precision, as HoToPy and the previous
+	# full-spectrum path do, before the double-precision transform.
+	spectrum = scipy.fft.rfft2((image - 1).astype(np.float64, copy=False))
+	spectrum *= kernel
+	correction = scipy.fft.irfft2(spectrum, s=image.shape)
+	del spectrum
+	# 1 - gamma * (-c), computed in place: (gamma * c) + 1 is the same IEEE value.
+	correction *= gamma
+	correction += 1
 	# Finiteness is checked for the completed held window by the Stage, which
 	# can report every projection's count. Preserve the existing positive-
 	# transmission requirement before the split negative-log consumer.
 	with np.errstate(divide="ignore", invalid="ignore"):
-		corrected = image / denominator
+		corrected = np.divide(image, correction, out=correction)
 	if np.any(np.isfinite(corrected) & (corrected <= 0)):
 		raise ValueError(
 			"phase.bac_correction produced non-positive or non-finite transmission; "
