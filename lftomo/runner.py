@@ -668,6 +668,22 @@ def _run_streaming_pipeline(
 		), len(window_stages))
 		compute_stages = window_stages[:writer_start]
 		writer_stages = window_stages[writer_start:]
+		writer = Pipeline(
+			writer_stages, backend=backend, validate=False, observer=stage_observer,
+			execution_observer=execution_observer,
+			stage_indices=tuple(range(
+				stage_index_offset + writer_start,
+				stage_index_offset + writer_start + len(writer_stages),
+			)),
+		) if writer_stages else None
+
+		def write(state):
+			if writer is None:
+				return state
+			if state.domain is not DataDomain.RECON:
+				raise ValueError("windowed writers require a reconstruction-producing Stage")
+			return writer.run(state)
+
 		state = initial_state(window_initial)
 		reconstruction_start = next((
 			stage_index for stage_index, stage in enumerate(compute_stages)
@@ -700,14 +716,6 @@ def _run_streaming_pipeline(
 				**input_options(state),
 				dataset=dataset, source_window=window,
 			)
-			writer = Pipeline(
-				writer_stages, backend=backend, validate=False, observer=stage_observer,
-				execution_observer=execution_observer,
-				stage_indices=tuple(range(
-					stage_index_offset + writer_start,
-					stage_index_offset + writer_start + len(writer_stages),
-				)),
-			) if writer_stages else None
 			if publish_window is None:
 				# Reconstruct and write this window while the next one gathers and
 				# filters its sinograms. The next reconstruction waits for both, so
@@ -716,12 +724,7 @@ def _run_streaming_pipeline(
 
 				def finish(state=state, outcome=outcome):
 					try:
-						state = reconstruction.run(state)
-						if writer is not None:
-							if state.domain is not DataDomain.RECON:
-								raise ValueError("windowed writers require a reconstruction-producing Stage")
-							state = writer.run(state)
-						outcome["state"] = state
+						outcome["state"] = write(reconstruction.run(state))
 					except BaseException as error:
 						outcome["error"] = error
 
@@ -730,18 +733,7 @@ def _run_streaming_pipeline(
 				pending = (thread, outcome, window, center_artifacts)
 				return
 			state = reconstruction.run(state)
-		if writer_stages and state.domain is not DataDomain.RECON:
-			raise ValueError("windowed writers require a reconstruction-producing Stage")
-		if writer_stages:
-			state = Pipeline(
-				writer_stages, backend=backend, validate=False, observer=stage_observer,
-				execution_observer=execution_observer,
-				stage_indices=tuple(range(
-					stage_index_offset + writer_start,
-					stage_index_offset + writer_start + len(writer_stages),
-				)),
-			).run(state)
-		finish_window(state, window, center_artifacts)
+		finish_window(write(state), window, center_artifacts)
 	try:
 		windows = list(dataset)
 		for window, following in zip(windows, windows[1:] + [None]):

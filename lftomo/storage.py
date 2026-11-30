@@ -70,6 +70,19 @@ class ManagedBuffer(TypedBuffer):
 	def close(self) -> None:
 		"""Release this process's attachment, if one is open."""
 
+	def read_into(self, target: np.ndarray) -> None:
+		"""Copy this buffer into ``target``; backends may read more efficiently."""
+
+		target[...] = self.array()
+
+	def prefetch(self) -> None:
+		"""Hint that this buffer will be read soon; a no-op unless overridden."""
+
+	def write_from(self, source: np.ndarray, index: Any = ()) -> None:
+		"""Write ``source`` into ``index`` of this buffer; backends may write more efficiently."""
+
+		self.array()[index] = source
+
 
 def is_advanced_index(index: Any) -> bool:
 	"""Return whether ``index`` would materialize rather than preserve a view."""

@@ -90,9 +90,7 @@ def _locked(method):
 	"""
 
 	def call(self, *args, **kwargs):
-		# dict.setdefault is atomic under the GIL, so concurrent first calls
-		# still share one lock.
-		with self.__dict__.setdefault("_ledger_lock", threading.RLock()):
+		with self._ledger_lock:
 			return method(self, *args, **kwargs)
 
 	call.__name__, call.__doc__ = method.__name__, method.__doc__
@@ -211,6 +209,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		self._retired: dict[str, list[str]] = {}
 		self._events: list[dict] = []
 		self._minimum_capacities: dict[str, int] = {}
+		self._ledger_lock = threading.RLock()
 
 		self.__mem_queue = []
 		for mem in queue_mem or ():
