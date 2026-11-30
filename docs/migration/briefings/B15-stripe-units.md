@@ -1,5 +1,10 @@
 # B15 — Stripe: per-row sub-windows from units()
 
+> **Superseded.** This briefing is a record of the August 2026 migration.
+> `units()`, which it relies on, was removed on 15 November 2026 (#364). Do not
+> build from this text. The window model is in
+> [`docs/window-model.md`](../../window-model.md).
+
 **Wave B · size M · issue #264 · depends on B14 (#263)**
 
 Line references exact against `670eca8` (post-Wave-A master).

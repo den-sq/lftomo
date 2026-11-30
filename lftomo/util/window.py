@@ -38,6 +38,7 @@ class DataRef(object):
 
 	@property
 	def index(self) -> tuple[slice]:
+		"""One slice per axis for this window. Scan coordinates on the window, buffer coordinates on ``internal``."""
 		start = list(self.pos.merge(self.shape.make_with(0)).as_dict().values())
 		stop = list((self.shape + self.pos).as_dict().values())
 		step = list(self.step.merge(self.shape.make_with(1)).as_dict().values())
@@ -46,6 +47,7 @@ class DataRef(object):
 
 	@property
 	def frange(self) -> DataRange:
+		"""This window as a ``DataRange``, the source for iteration."""
 		return DataRange(self.pos, (self.shape + self.pos).extract(self.pos), self.step)
 
 	@property
@@ -89,6 +91,10 @@ class DataRef(object):
 		return self.shape.stride(self.dtype)
 
 	def with_pad(self, pad_dim: Sequence = None, shrink=False) -> Self:
+		"""This window grown by its padding: scan rows 1012 to 1060.
+
+		Called on ``internal`` it gives buffer rows 0 to 48, the whole buffer.
+		"""
 		if pad_dim is None:
 			pad_dim = [field.name for field in fields(self.pad_before)]
 		try:
@@ -110,6 +116,10 @@ class DataRef(object):
 
 	def rescope(self, pos: DataShape = None, pad: DataShape = None, dtype: type = None,
 					shape: DataShape = None, *, pad_after: DataShape = None) -> Self:
+		"""A new window made from this one.
+
+		``rescope(pad=Y(1))`` keeps the padded range 1012 to 1060 and makes the rows 1013 to 1059.
+		"""
 		new_shape = replace(self.shape, **asdict(shape)) if shape is not None else self.shape
 		new_pos = (
 			pos if pos is not None and set(self.pos.names) < set(pos.names)
@@ -164,7 +174,7 @@ class DataRef(object):
 		return self.rescope(pos=position, shape=shape)
 
 	def int_iter(self, axis: str | None = None) -> Iterator[int]:
-		"""Iterate one semantic axis across this reference's sample positions."""
+		"""Go through this window one step at a time, as integers. ``axis`` names the axis to go along."""
 
 		if axis is None:
 			if len(self.step.names) != 1:
@@ -174,14 +184,23 @@ class DataRef(object):
 		return DataRange(bounds.start, bounds.stop, self.step.extract(bounds.start)).get_iter(IntIter)
 
 	def step_iter(self) -> Iterator:
+		"""Go through this window one step at a time, as shapes such as ``Y(1024)``."""
 		return self.frange.get_iter()
 
 	def slice_iter(self) -> Iterator:
+		"""Go through this window one step at a time, as numpy indexes such as ``(:, 12, :)`` on ``internal``."""
 		return self.frange.get_iter(conv=partial(SliceIter, shape=self.shape))
 
 
 @dataclass(frozen=True, eq=False)
 class TomoWindow(DataRef):
+	"""The region of the scan being worked on now: its rows in scan coordinates and the padding the
+	algorithms need around them.
+
+	``internal`` gives the same rows in the buffer, ``with_pad()`` gives the padded range, and the
+	iterators hand rows to workers. Do not copy these numbers into another object.
+	"""
+
 	work_dtype: np.dtype = np.dtype(np.float32)
 
 	def __post_init__(self):
@@ -260,13 +279,15 @@ class TomoWindow(DataRef):
 
 	@property
 	def internal(self):
+		"""This window in buffer coordinates. Scan rows 1024 to 1048 with padding 12 are buffer rows 12 to 36."""
 		return self.rescope(pos=self.pad_before.extract(self.pos), dtype=self.work_dtype)
 
 	def source_index(self, axis: str, buffer_index: int, *, include_padding: bool = True) -> int:
 		"""Map a packed buffer ordinal to its source coordinate on ``axis``.
 
-		The buffer includes the realized halo by default. ``internal`` retains
-		source-coordinate stride; its positions are not packed buffer ordinals.
+		The buffer includes the realized halo by default. On a Theta read with a
+		stride, ``internal`` still counts in source steps, so there its positions
+		are not packed buffer ordinals.
 		"""
 
 		self.shape.axis_of(axis)
