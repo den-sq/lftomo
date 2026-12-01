@@ -175,6 +175,7 @@ class FileBackedNPArray(ManagedBuffer):
 				view.shape if shape is None else basic_view_shape(shape, self.__views)
 			)
 			self.__dtype = view.dtype
+			self.__data_offset = int(probe.offset)
 		finally:
 			mmap = getattr(probe, "_mmap", None)
 			if mmap is not None:
@@ -213,6 +214,12 @@ class FileBackedNPArray(ManagedBuffer):
 	@property
 	def path(self) -> Path:
 		return self.__path
+
+	@property
+	def data_offset(self) -> int:
+		"""Byte offset of the array data after the NPY header."""
+
+		return self.__data_offset
 
 	@property
 	def shape(self) -> DataShape | tuple[int, ...]:
