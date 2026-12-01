@@ -857,9 +857,9 @@ class PrefixCacheStore:
 			artifact_bytes = {}
 			for index, name in enumerate(managed_artifacts):
 				if name not in state.artifacts:
-					raise PrefixCacheError(
-						f"Stage contract declares managed artifact {name!r}, but it was not produced"
-					)
+					# A Stage may declare an artifact it does not create for this
+					# input; there is nothing to snapshot or restore.
+					continue
 				value = buffer_view(state.artifacts[name])
 				if value.dtype.hasobject:
 					raise PrefixCacheError(
@@ -891,7 +891,7 @@ class PrefixCacheStore:
 			state_path = build / "state.json"
 			managed_artifact_specs = {
 				name: _buffer_spec_to_document(state.artifacts[name])
-				for name in managed_artifacts
+				for name in artifact_files
 			}
 			_write_json(state_path, {
 				"artifacts": _state_value_to_document(ordinary_artifacts),
