@@ -76,7 +76,25 @@ class ZingerFilterStage(ProjectionStage):
 		# SciPy's nearest mode bit for bit at about 1/50 of the cost, and writes
 		# into this worker's declared median plane.
 		cv2.medianBlur(image, 3, dst=median)
-		for row, local_median in zip(image, median):
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		own = self.contract.required_pad.resolve(
+			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+		)
+		reads = writes.rescope(
+			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		)
+		selection = tuple(writes.internal.rescope(
+			pos=writes.internal.pos - reads.internal.pos,
+		).axis_slice(axis) for axis in ("Y", "X"))
+		threshold, mask = threshold[selection[1]], mask[selection[1]]
+		for row, local_median in zip(image[selection], median[selection]):
 			np.multiply(local_median, 1.5, out=threshold)
 			np.greater(row, threshold, out=mask)
 			np.copyto(row, local_median, where=mask)

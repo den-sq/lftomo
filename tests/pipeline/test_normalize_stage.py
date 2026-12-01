@@ -1,3 +1,4 @@
+from dataclasses import replace
 from uuid import uuid4
 
 import numpy as np
@@ -13,7 +14,7 @@ from lftomo.pipeline import (
 	Stage,
 	StageContract,
 )
-from lftomo.pipeline.stages.normalize import TaperBlendedNormalizeStage, WeightedNormalizeStage
+from lftomo.pipeline.stages.normalize import TaperBlendedNormalizeStage, ThetaSwitchNormalizeStage, WeightedNormalizeStage
 from lftomo.prep.flat import weighted_normalize
 from lftomo.util.mem import SharedNPArray
 from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, Y
@@ -98,7 +99,9 @@ def test_weighted_normalize_stage_matches_classic_function_in_pipeline():
 
 
 @pytest.mark.parametrize("layout,flat_origin", [(ProjOrder, "selected"), (SinoOrder, "physical")])
-def test_legacy_flat_fields_are_sliced_from_the_canonical_source_window(layout, flat_origin):
+@pytest.mark.parametrize("stage", [WeightedNormalizeStage(), ThetaSwitchNormalizeStage(gain_averaging=True), TaperBlendedNormalizeStage()])
+@pytest.mark.parametrize("future,active", [((Y(1), Y(2)), slice(0, 5)), ((Y(0), Y(1)), slice(1, 4))])
+def test_legacy_flat_fields_are_sliced_from_the_canonical_source_window(layout, flat_origin, stage, future, active):
 	physical = ProjOrder(Theta=8, Y=8, X=2)
 	detector_rows = np.arange(physical.Y, dtype=np.float32)
 	if flat_origin == "selected":
@@ -118,14 +121,17 @@ def test_legacy_flat_fields_are_sliced_from_the_canonical_source_window(layout, 
 		Recon(pipeline=[StageConfig(kind="normalize")]),
 		dataset=dataset, source_window=window,
 	)
-	result = WeightedNormalizeStage().run(state)
+	stage.contract = replace(stage.contract, required_pad=replace(stage.contract.required_pad, future_pad=future))
+	result = stage.run(state)
 
 	assert result.working_array.dtype == np.float32
 	np.testing.assert_array_equal(working, 10)
 	for index, projection in enumerate((1, 4, 7)):
 		expected_gain = 20 + 10 * np.arange(2, 7)[:, None] + 2 * projection
-		expected = np.broadcast_to(10 / expected_gain, (5, 2))
+		expected = np.full((5, 2), 10, dtype=np.float32)
+		expected[active] = (10 / expected_gain)[active]
 		np.testing.assert_allclose(np.asarray(result.working_array)[layout.point_index(Theta=index)], expected)
+	assert result.source_window is window
 	assert result.artifacts["flat_fields"].shape == (4, 5, 2)
 	assert state.scan.metadata["flat_fields"].shape == (4, len(detector_rows), 2)
 

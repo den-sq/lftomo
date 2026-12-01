@@ -296,7 +296,7 @@ def test_beta_scale_processes_only_assigned_projections_once(layout, managed):
 		domain=DataDomain.ATTENUATION,
 	))
 	expected = values.copy()
-	index = layout.point_index(Theta=slice(1, 4, 2))
+	index = layout.point_index(Theta=slice(1, 4, 2), Y=slice(1, 2))
 	expected[index] = scaled[index]
 	with PipelineRunContext(max_workers=2) if managed else nullcontext() as context:
 		working = (
@@ -311,6 +311,7 @@ def test_beta_scale_processes_only_assigned_projections_once(layout, managed):
 			executor=context.executor if managed else None,
 			domain=DataDomain.ATTENUATION, work_range=Theta.drange(1, 4, 2),
 		)
+		state.source_window = state.source_window.rescope(pad=ProjOrder(0, 1, 0))
 		result = (
 			context.executor.run_stage(state, BetaScaleStage())
 			if managed else BetaScaleStage().run(state)

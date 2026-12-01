@@ -125,9 +125,10 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 	serial = attach_source_geometry(
 		LocalArray(values.copy(), shape), _scan(theta=shape.Theta), _recon(), domain=DataDomain.TRANSMISSION,
 	)
+	serial.source_window = serial.source_window.rescope(pad=ProjOrder(0, 2, 0), pad_after=ProjOrder(0, 1, 0))
 	ZingerFilterStage().run(serial)
 	expected = np.asarray(serial.working_array).copy()
-	assert np.count_nonzero(expected != values) == 3
+	assert np.count_nonzero(expected != values) == 1
 	assert not any(isinstance(value, (LocalArray, ManagedBuffer)) for value in serial.artifacts.values())
 	reports = []
 	for workers in (1, 2):
@@ -138,6 +139,7 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 				buffer, _scan(theta=shape.Theta), _recon(), storage=context.storage, executor=context.executor,
 				domain=DataDomain.TRANSMISSION,
 			)
+			state.source_window = serial.source_window
 			result = context.executor.run_stage(state, ZingerFilterStage())
 			np.testing.assert_array_equal(np.asarray(result.working_array), expected)
 			assert not any(isinstance(value, (LocalArray, ManagedBuffer))
@@ -150,7 +152,7 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 			assert {work["role"]: work["bytes"] for work in report["buffers"]} == {
 				"zinger_threshold": 3 * 11 * 4,
 				"zinger_mask": 3 * 11,
-				"zinger_median": workers * 7 * 11 * 4,
+				"zinger_median": workers * 6 * 11 * 4,
 			}
 			assert {work["role"]: work["per_worker"] for work in report["buffers"]} == {
 				"zinger_threshold": False, "zinger_mask": False, "zinger_median": True,

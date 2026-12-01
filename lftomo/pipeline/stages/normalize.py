@@ -30,7 +30,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import LocalArray, buffer_view
-from lftomo.util.shapes import FlatFieldOrder, ProjOrder, SinoOrder, Theta
+from lftomo.util.shapes import FlatFieldOrder, Proj, ProjOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
 
 
@@ -144,25 +144,33 @@ class WeightedNormalizeStage(Stage):
 		output, working = _normalization_output(state)
 		flats = _managed_flat_fields(state)
 		layout = state.layout
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
 		if working.ndim != 3:
 			raise ValueError("weighted-normalize expects a three-dimensional working array")
-		y_size = working.shape[layout.axis_of("Y")]
+		y_size = window.with_pad().shape.Y
 		if flats.shape != (4, y_size, working.shape[layout.axis_of("X")]):
 			raise ValueError(
 				"flat_fields must have shape (4, Y, X) matching the working array"
 			)
+		flats = flats[FlatFieldOrder.point_index(Y=writes.internal.axis_slice("Y"))]
 
 		scope = TomoWindow.from_bounds(
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
 		)
 		for local_index in state.work_indices("Theta"):
-			image = working[layout.point_index(Theta=local_index)]
+			image = working[layout.point_index(Theta=local_index, Y=writes.internal.axis_slice("Y"))]
 			_weighted_normalize_projection(
 				image,
 				image,
 				flats,
-				state.source_window.with_pad().rescope(
+				writes.rescope(
 					pos=Theta(state.source_window.source_index("Theta", local_index)),
 					shape=Theta(1),
 				),
@@ -266,9 +274,17 @@ class BeamTrackingNormalizeStage(Stage):
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.beam_tracking expects a three-dimensional array")
-		y_size = data.shape[layout.axis_of("Y")]
-		pre_gain, post_gain, pre_dark, post_dark = _tracking_fields(
-			state, y_size, self.params.component_names,
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		pre_gain, post_gain, pre_dark, post_dark = (
+			field[writes.internal.axis_slice("Y")] for field in _tracking_fields(
+				state, window.with_pad().shape.Y, self.params.component_names,
+			)
 		)
 		projection_count = state.dataset.physical_shape.Theta
 		schedule = self.params.schedule
@@ -286,7 +302,10 @@ class BeamTrackingNormalizeStage(Stage):
 				state.source_window.source_index("Theta", int(index)) for index in indices
 			]) / max(projection_count - 1, 1)
 			fit = calibrate_schedule(
-				np.stack([data[layout.point_index(Theta=int(index))] for index in indices]),
+				np.stack([
+					data[layout.point_index(Theta=int(index), Y=writes.internal.axis_slice("Y"))]
+					for index in indices
+				]),
 				fractions, pre_gain, post_gain,
 			)
 			schedule = fit.schedule
@@ -302,7 +321,7 @@ class BeamTrackingNormalizeStage(Stage):
 			# not carry that motion model, so keep them within measured endpoints.
 			dark_time = float(np.clip(beam_time, 0, 1))
 			dark = (1 - dark_time) * pre_dark + dark_time * post_dark
-			image = data[layout.point_index(Theta=local_index)]
+			image = data[layout.point_index(Theta=local_index, Y=writes.internal.axis_slice("Y"))]
 			image[:] = _normalize_with_maps(
 				image, gain, dark, self.params.pre_subtracted, floor_nonpositive=True,
 			)
@@ -338,12 +357,14 @@ class BeamKeyframesNormalizeStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		output, data = _normalization_output(state)
 		layout = state.layout
-		y_size = data.shape[layout.axis_of("Y")]
-		source_window = state.source_window.with_pad(["Y"])
-		start = source_window.pos.Y
-		stop = start + source_window.shape.Y
-		if stop - start != y_size:
-			raise ValueError("calibration rows do not match the canonical source window")
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		start, stop = writes.axis_slice("Y").start, writes.axis_slice("Y").stop
 		ref = state.artifacts.get("calibration_bundle")
 		if not isinstance(ref, CalibrationBundleRef):
 			raise ValueError("normalize.beam_keyframes requires a selected calibration bundle")
@@ -385,7 +406,7 @@ class BeamKeyframesNormalizeStage(Stage):
 				- np.log(np.clip(bracket.before, 1e-6, None)), self.params.transport_sigma,
 			)
 			gain = np.exp(average + (bracket.weight - 0.5) * transport)
-			image = data[layout.point_index(Theta=local_index)]
+			image = data[layout.point_index(Theta=local_index, Y=writes.internal.axis_slice("Y"))]
 			image[:] = _normalize_with_maps(image, gain, dark, False, floor_nonpositive=True)
 		state.artifacts["beam_keyframe_qc"] = {
 			"component": self.params.component, "maximum_gap_seen": maximum_seen_gap,
@@ -454,12 +475,14 @@ class BeamBasisFitNormalizeStage(Stage):
 		descriptor = bundle.component(self.params.component)
 		if descriptor.kind != "beam_basis" or descriptor.coordinate_frame != "beam":
 			raise ValueError("beam-basis component must have kind='beam_basis' in beam coordinates")
-		y_size = data.shape[layout.axis_of("Y")]
-		source_window = state.source_window.with_pad(["Y"])
-		start = source_window.pos.Y
-		stop = start + source_window.shape.Y
-		if stop - start != y_size:
-			raise ValueError("calibration rows do not match the canonical source window")
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		start, stop = writes.axis_slice("Y").start, writes.axis_slice("Y").stop
 		basis = bundle.read_component(self.params.component, y_start=start, y_stop=stop)
 		if basis.shape[2] != state.working_array.shape.X:
 			raise ValueError("beam-basis X extent is incompatible with the active detector window")
@@ -478,10 +501,11 @@ class BeamBasisFitNormalizeStage(Stage):
 		training_max = np.asarray(metadata.get("training_coefficient_max", []), dtype=float)
 		qcs, coefficients, violations = [], [], []
 		for index in state.work_indices("Theta"):
-			image = data[layout.point_index(Theta=index)]
+			image = data[layout.point_index(Theta=index, Y=writes.internal.axis_slice("Y"))]
+			mask = self._mask(state, layout, index, window.with_pad().shape.extract(Proj).as_tuple())
 			fit = fit_projection_beam(
 				image, basis, detector=detector,
-				air_mask=self._mask(state, layout, index, image.shape),
+				air_mask=None if mask is None else mask[writes.internal.axis_slice("Y")],
 				air_threshold=self.params.air_threshold,
 				minimum_air_pixels=self.params.minimum_air_pixels,
 				minimum_air_fraction=self.params.minimum_air_fraction,
@@ -576,7 +600,16 @@ class ThetaSwitchNormalizeStage(Stage):
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.theta_switch expects a three-dimensional tomography array")
-		flats = _flat_fields(state, data, layout)
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		flats = _flat_fields(state, data, layout)[
+			FlatFieldOrder.point_index(Y=writes.internal.axis_slice("Y"))
+		]
 		pre_gain, post_gain, pre_dark, post_dark = flats
 		total_count = state.dataset.physical_shape.Theta
 		for local_projection in state.work_indices("Theta"):
@@ -589,7 +622,7 @@ class ThetaSwitchNormalizeStage(Stage):
 				gain, dark = post_gain, post_dark
 			else:
 				gain, dark = pre_gain, pre_dark
-			image = data[layout.point_index(Theta=local_projection)]
+			image = data[layout.point_index(Theta=local_projection, Y=writes.internal.axis_slice("Y"))]
 			image[:] = _normalize_with_maps(
 				image, gain, dark, self.params.pre_subtracted,
 				self.params.floor_nonpositive, self.params.floor_value,
@@ -623,9 +656,17 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 		return
 	data = np.asarray(state.working_array)
 	layout = state.layout
-	y_size = data.shape[layout.axis_of("Y")]
-	pre_gain, post_gain, _pre_dark, _post_dark = _tracking_fields(
-		state, y_size, stage.params.component_names,
+	window = state.source_window
+	future = stage.contract.required_pad.future_pad
+	zero = ProjOrder(0, 0, 0)
+	writes = window.rescope(
+		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+	)
+	pre_gain, post_gain, _pre_dark, _post_dark = (
+		field[writes.internal.axis_slice("Y")] for field in _tracking_fields(
+			state, window.with_pad().shape.Y, stage.params.component_names,
+		)
 	)
 	projection_count = state.dataset.physical_shape.Theta
 	assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
@@ -636,7 +677,10 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 		state.source_window.source_index("Theta", int(index)) for index in indices
 	]) / max(projection_count - 1, 1)
 	stage._dispatch_schedule_fit = calibrate_schedule(
-		np.stack([data[layout.point_index(Theta=int(index))] for index in indices]),
+		np.stack([
+			data[layout.point_index(Theta=int(index), Y=writes.internal.axis_slice("Y"))]
+			for index in indices
+		]),
 		fractions, pre_gain, post_gain,
 	)
 

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -117,7 +118,8 @@ def test_manual_tilt_uses_source_rows_when_gridrec_crops_halo(monkeypatch, layou
 
 	assert calls["data_shape"] == layout(Theta=6, Y=4, X=8).as_tuple()
 	np.testing.assert_array_equal(calls["center"], [4, 4.25, 4.5, 4.75])
-	np.testing.assert_array_equal(result.artifacts["center"], [3.5, 3.75, 4, 4.25, 4.5, 4.75, 5, 5.25])
+	np.testing.assert_array_equal(result.artifacts["center"], [4, 4.25, 4.5, 4.75])
+	assert result.source_window is window
 
 
 def test_vo_center_transposes_data_and_fits_tilt(monkeypatch):
@@ -184,11 +186,11 @@ def test_vo_tilt_fit_uses_source_y_coordinates_and_row_span(monkeypatch):
 	result = Pipeline([create_stage(config)]).run(state)
 
 	np.testing.assert_allclose(
-		result.artifacts["center"], [13.9, 14.1, 14.3, 14.5, 14.7, 14.9, 15.1],
+		result.artifacts["center"], [13.9, 14.5, 15.1],
 	)
 	metadata = result.artifacts["center_fit"]
-	np.testing.assert_array_equal(metadata["sampled_source_rows"], [99, 105, 111])
-	assert metadata["row_span"] == 12
+	np.testing.assert_array_equal(metadata["sampled_source_rows"], [100, 102, 104])
+	assert metadata["row_span"] == 4
 
 
 def test_vo_tilt_fit_rejects_or_forces_failed_residual_qc(monkeypatch):
@@ -254,10 +256,12 @@ def test_phase_correlation_uses_first_and_last_projection(monkeypatch):
 		return 3.5
 
 	monkeypatch.setattr("tomopy.find_center_pc", find_center_pc)
-	result = Pipeline([create_stage(config)]).run(_state(working, [config]))
+	state = _state(working, [config])
+	state.source_window = state.source_window.rescope(pad=Y(1))
+	result = Pipeline([create_stage(config)]).run(state)
 
-	np.testing.assert_array_equal(calls["first"], working[:, 0, :])
-	np.testing.assert_array_equal(calls["last"], working[:, -1, :])
+	np.testing.assert_array_equal(calls["first"], working[1:3, 0, :])
+	np.testing.assert_array_equal(calls["last"], working[1:3, -1, :])
 	assert calls["kwargs"] == {"tol": 0.25, "rotc_guess": 3}
 	assert result.artifacts["center"] == pytest.approx(3.5)
 
@@ -404,25 +408,39 @@ def test_entropy_local_diagnostics_are_durable_outputs(tmp_path, monkeypatch):
 
 
 def test_vo_can_fall_back_to_entropy_local(monkeypatch):
-	working = np.ones((3, 4, 8), dtype=np.float32)
+	working = np.arange(7 * 4 * 8, dtype=np.float32).reshape(7, 4, 8)
 	config = StageConfig(
 		kind="center",
 		algorithm="vo",
 		params={
 			"fallback": "entropy_local",
-			"fallback_params": {"start": 4, "range": 0},
+			"fallback_params": {"start": 4, "range": 0, "slice_index": 0},
 		},
 	)
-	monkeypatch.setattr("tomopy.find_center_vo", lambda *_args, **_kwargs: np.nan)
+	selected = []
 	monkeypatch.setattr(
-		"tomopy.recon",
-		lambda *_args, **_kwargs: np.ones((1, 8, 8), dtype=np.float32),
+		"tomopy.find_center_vo", lambda data, **_kwargs: selected.append(data) or np.nan,
+	)
+	monkeypatch.setattr(
+		"tomopy.recon", lambda data, *_args, **_kwargs:
+			selected.append(data) or np.ones((1, 8, 8), dtype=np.float32),
 	)
 	monkeypatch.setattr("tomopy.circ_mask", lambda data, **_kwargs: data)
 
-	result = Pipeline([create_stage(config)]).run(_state(working, [config]))
+	state = _state(working, [config])
+	window = state.source_window.rescope(pad=Y(2))
+	state.source_window = window
+	stage = create_stage(config)
+	stage.contract = replace(stage.contract, required_pad=replace(
+		stage.contract.required_pad, future_pad=(ProjOrder(0, 2, 0), ProjOrder(0, 0, 0)),
+	))
+	result = Pipeline([stage]).run(state)
 
 	assert result.artifacts["center"] == pytest.approx(4)
+	np.testing.assert_array_equal(selected[0], working[2])
+	np.testing.assert_array_equal(selected[1], working[:1])
+	assert result.artifacts["center_entropy"]["source_slice_index"] == 0
+	assert result.source_window is window
 
 
 def test_vo_fallback_does_not_hide_unexpected_programming_errors(monkeypatch):

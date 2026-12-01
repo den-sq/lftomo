@@ -318,6 +318,14 @@ class AllOfTheStripeStage(Stage):
 
 		import tomopy
 
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		shape = state.working_array.shape
 		tomopy_input = shape.transposed_view(data, ProjOrder)
 		# TomoPy copies this view into its own multiprocessing shared array and

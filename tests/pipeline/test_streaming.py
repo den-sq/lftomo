@@ -30,6 +30,7 @@ from lftomo.pipeline.stages import (
 	PaganinPhaseAbsorptionStage,
 	PaganinStage,
 	WeightedNormalizeStage,
+	ZingerFilterStage,
 	create_stage,
 )
 from lftomo.prep.phase import _phase_pad, _wavelength
@@ -85,6 +86,38 @@ def test_stage_padding_composes_into_the_canonical_dataset():
 		(ProjOrder(0, 3, 0), ProjOrder(0, 3, 0)),
 		(ProjOrder(0, 0, 0), ProjOrder(0, 0, 0)),
 	]
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_stage_padding_chain_preserves_each_predecessors_output(rows):
+	scan = _scan(rows=133)
+	stages = [ZingerFilterStage(), PaganinFilterStage(), MovementCorrectStage(y=10)]
+	dataset = resolve_streaming_plan(stages, scan, WindowConfig(rows=rows))
+	zero = ProjOrder(0, 0, 0)
+	interior = 0
+	for window in dataset:
+		previous = window.with_pad()
+		for stage in stages:
+			requirement = stage.contract.required_pad
+			writes = window.rescope(
+				pad=ProjOrder.param_max(window.pad_before - requirement.future_pad[0], zero),
+				pad_after=ProjOrder.param_max(window.pad_after - requirement.future_pad[1], zero),
+			)
+			own = requirement.resolve(scan, dataset.step_shape, physical_shape=dataset.physical_shape)
+			reads = writes.rescope(
+				pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+				pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+			)
+			assert reads.index == previous.index
+			if isinstance(stage, PaganinFilterStage) and (
+				window.pad_before.Y == dataset.pad_before.Y and window.pad_after.Y == dataset.pad_after.Y
+				and window.shape.Y == rows
+			):
+				assert reads.shape.Y == writes.shape.Y + 2 * _phase_pad(writes.shape.Y, 1e-4, 10, 20)
+				interior += 1
+			previous = writes
+		assert writes.index == window.index
+	assert interior
 
 
 def test_asymmetric_stage_requirements_compose_by_side():

@@ -28,14 +28,14 @@ from lftomo.prep.phase import (
 	slope_denominator,
 )
 from lftomo.storage import buffer_view
-from lftomo.util.shapes import ImgSlice, ProjOrder
+from lftomo.util.shapes import ImgSlice, ProjOrder, Y
 
 
 def _managed_phase_filter(
 	state: PipelineState, values: Callable[[], np.ndarray], shape: ImgSlice, dtype,
 	signature: tuple, matches: Callable[[Any, Any], bool] | None = None,
 ) -> np.ndarray:
-	"""Publish the detector-sized Fourier filter as a shared run artifact."""
+	"""Publish the read canvas's Fourier filter as a shared run artifact."""
 
 	def build(out):
 		out[...] = values()
@@ -68,11 +68,21 @@ def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 
 	if getattr(stage.params, "slope", None) is not None and not stage.params.enabled:
 		return
-	data = np.asarray(state.working_array)
-	layout = state.layout
-	shape = (
-		data.shape[layout.axis_of("Y")], data.shape[layout.axis_of("X")],
+	window = state.source_window
+	future = stage.contract.required_pad.future_pad
+	zero = ProjOrder(0, 0, 0)
+	writes = window.rescope(
+		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
 	)
+	own = stage.contract.required_pad.resolve(
+		state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+	)
+	reads = writes.rescope(
+		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+	)
+	shape = (reads.internal.shape.Y, reads.internal.shape.X)
 	if getattr(stage.params, "slope", None) is None:
 		_resolved_phase_filter(state, shape, stage.params.alpha)
 	else:
@@ -252,7 +262,7 @@ def _bac_corrected_transmission(
 	# 1 - gamma * (-c), computed in place: (gamma * c) + 1 is the same IEEE value.
 	correction *= gamma
 	correction += 1
-	# Finiteness is checked for the completed held window by the Stage, which
+	# Finiteness is checked for the completed write rows by the Stage, which
 	# can report every projection's count. Preserve the existing positive-
 	# transmission requirement before the split negative-log consumer.
 	with np.errstate(divide="ignore", invalid="ignore"):
@@ -438,7 +448,16 @@ class BetaScaleStage(Stage):
 			raise ValueError("phase.beta_scale expects a three-dimensional tomography array")
 		if not self.params.enabled:
 			return state
-		data[state.work_index()] /= 4 * np.pi / _wavelength_cm(state.scan.energy_keV)
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		data[state.work_index()][state.layout.point_index(
+			Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
+		)] /= 4 * np.pi / _wavelength_cm(state.scan.energy_keV)
 		return state
 
 
@@ -563,20 +582,31 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		if not self.params.enabled:
 			return state
 		data = np.asarray(state.working_array)
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
 		projections = []
 		for local_index in state.work_indices("Theta"):
 			source_index = state.source_window.source_index("Theta", local_index)
-			image = data[state.layout.point_index(Theta=local_index)]
+			image = data[state.layout.point_index(
+				Theta=local_index, X=writes.internal.axis_slice("X"),
+			)]
 			# Count in row blocks: QC needs no detector-sized mask, and one
 			# call per row made this serial step cost more than the counting.
 			finite = sum(
-				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
-				for start in range(0, image.shape[0], _QC_ROWS)
+				int(np.count_nonzero(np.isfinite(image[
+					start:min(start + _QC_ROWS, writes.internal.interval("Y").stop.Y)
+				])))
+				for start in replace(writes.internal, step=Y(_QC_ROWS)).int_iter("Y")
 			)
 			projections.append({
 				"projection_index": source_index,
 				"acquisition_index": int(state.dataset.acquisition_indices[source_index]),
-				"nonfinite_count": int(image.size - finite),
+				"nonfinite_count": int(writes.internal.shape.Y * writes.internal.shape.X - finite),
 			})
 		qc = {
 			"stage": self.name, "projections": projections,
@@ -590,15 +620,28 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		data = np.asarray(state.working_array)
-		layout = state.layout
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		own = self.contract.required_pad.resolve(
+			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+		)
+		reads = writes.rescope(
+			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		)
 		_resolved_bac_kernel(
-			state, (data.shape[layout.axis_of("Y")], data.shape[layout.axis_of("X")]),
+			state, (reads.internal.shape.Y, reads.internal.shape.X),
 			self.params.alpha,
 		)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		if self.params.clip_input:
+			image = image.copy()
 			image[~np.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
@@ -641,9 +684,21 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		data = np.asarray(state.working_array)
-		layout = state.layout
-		shape = (data.shape[layout.axis_of("Y")], data.shape[layout.axis_of("X")])
+		window = state.source_window
+		future = self.contract.required_pad.future_pad
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		own = self.contract.required_pad.resolve(
+			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+		)
+		reads = writes.rescope(
+			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		)
+		shape = (reads.internal.shape.Y, reads.internal.shape.X)
 		alpha = float(self.params.alpha)
 
 		def build(out):
@@ -669,6 +724,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			) from error
 
 		if self.params.clip_input:
+			image = image.copy()
 			image[~np.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value

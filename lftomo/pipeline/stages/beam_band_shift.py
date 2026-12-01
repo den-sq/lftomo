@@ -196,9 +196,7 @@ class BeamBandShiftNormalizeStage(Stage):
 
 			# Rows keep the spline window's edge extension; columns are already
 			# evaluated at the detector's integer columns.
-			publish("spline", build_spline, spline_window.rescope(
-				pos=Proj(spline_window.pos.Y, window.pos.X),
-				shape=Proj(spline_window.shape.Y, plane.X)), np.float64)
+			publish("spline", build_spline, window.with_output_padding(Proj(12, 0)), np.float64)
 			if model.residual_component is not None:
 				publish("residual", lambda out: read_map(model.residual_component, "beam_residual", out))
 		except BaseException:
@@ -222,16 +220,22 @@ class BeamBandShiftNormalizeStage(Stage):
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
-			source = state.source_window.with_pad(["Y"])
+			window = state.source_window
+			future = self.contract.required_pad.future_pad
+			zero = ProjOrder(0, 0, 0)
+			writes = window.rescope(
+				pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+				pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+			)
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]
-			rows = min(_ROW_BLOCK, source.shape.Y)
+			rows = min(_ROW_BLOCK, writes.shape.Y)
 			acc, tap = work[:rows], work[rows:2 * rows]
-			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, source.shape.X)
-			selection = source.index[source.shape.axis_of("Y")], source.index[source.shape.axis_of("X")]
+			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)
+			selection = writes.axis_slice("Y"), writes.axis_slice("X")
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			coefficients = buffer_view(prepared.buffers["spline"])
-			columns = coefficients[:, source.pos.X:source.pos.X + source.shape.X]
+			columns = coefficients[:, selection[1]]
 			if not columns.flags.c_contiguous:
 				# np.take on a strided view copies the whole plane per row block.
 				columns = np.ascontiguousarray(columns)
@@ -247,13 +251,13 @@ class BeamBandShiftNormalizeStage(Stage):
 					raise ValueError(f"invalid beam shift/stretch for projection {projection}")
 				spline = _RowSpline(
 					columns, 1 / magnification,
-					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-					source.shape.Y, acc, tap,
+					model.source_y(writes.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
+					writes.shape.Y, acc, tap,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
-				image = data[state.layout.point_index(Theta=index)]
-				for lo in range(0, source.shape.Y, _ROW_BLOCK):
-					hi = min(source.shape.Y, lo + _ROW_BLOCK)
+				image = data[state.layout.point_index(Theta=index, Y=writes.internal.axis_slice("Y"))]
+				for lo in range(0, writes.shape.Y, _ROW_BLOCK):
+					hi = min(writes.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
 					spline(lo, hi, block)
 					np.subtract(block, texture[lo:hi], out=block)

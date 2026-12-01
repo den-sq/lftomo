@@ -200,7 +200,8 @@ def test_bac_failure_keeps_all_window_counts_and_source_indices(managed):
 		assert np.isinf(np.asarray(state.working_array)[1, 0, 1])
 
 
-def test_bac_success_records_finite_projection_counts(hotopy_holo):
+@pytest.mark.parametrize("clip_input", [False, True])
+def test_bac_success_records_finite_projection_counts(hotopy_holo, clip_input):
 	class FiniteBAC:
 		def __init__(self, *args, **kwargs):
 			pass
@@ -209,7 +210,16 @@ def test_bac_success_records_finite_projection_counts(hotopy_holo):
 			return image + 0.1
 
 	hotopy_holo.BronnikovAidedCorrection = FiniteBAC
-	config = StageConfig(kind="phase", algorithm="bac", params={"alpha": 1.6, "gamma": 1.2})
+	config = StageConfig(kind="phase", algorithm="bac", params={
+		"alpha": 1.6, "gamma": 1.2, "clip_input": clip_input,
+	})
 	state = _state(np.ones((3, 2, 4), dtype=np.float32), config, ProjOrder)
+	values = np.asarray(state.working_array)
+	values[:, 0] = np.nan
+	state.source_window = state.source_window.rescope(
+		pad=ProjOrder(0, 1, 0), pad_after=ProjOrder(0, 0, 0),
+	)
 	create_stage(config).run(state)
+	assert np.isnan(values[:, 0]).all()
+	np.testing.assert_array_equal(values[:, 1], np.float32(1.1))
 	assert [item["nonfinite_count"] for item in state.artifacts["bac_qc"]["projections"]] == [0, 0, 0]

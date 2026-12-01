@@ -6,8 +6,11 @@ import ast
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 import lftomo.pipeline as pipeline
-from lftomo.util.shapes import Y
+from lftomo.util.shapes import ProjOrder, Y
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -26,7 +29,7 @@ _POSITIONAL_SHAPE_CEILINGS = {
 	"pipeline/stages/geometry.py": 5,  # OpenCV affine image and target dimensions.
 	"pipeline/stages/multimaterial.py": 1,  # NumPy air-reference image kernel.
 	"pipeline/stages/normalize.py": 1,  # Calibration bundle's external basis array.
-	"pipeline/stages/phase.py": 1,  # BAC QC row blocks; #394 owns the loop migration.
+	"pipeline/stages/phase.py": 0,
 	"pipeline/stages/read.py": 4,  # HDF5 file-byte advice and calibration datasets.
 	"pipeline/stages/super_resolve.py": 11,  # Library adapters and DRHT scratch/rows (#394).
 	"pipeline/stages/write.py": 2,  # Neuroglancer rows and CloudVolume block boundary.
@@ -84,6 +87,46 @@ def test_removed_padding_and_window_types_are_not_reintroduced():
 	for name in _REMOVED_TYPES:
 		assert not hasattr(pipeline, name)
 	assert pipeline.Y is Y
+
+
+@pytest.mark.system
+def test_stage_reads_and_writes_follow_the_planned_window():
+	from lftomo.config import Recon
+	from lftomo.pipeline.stages import PaganinFilterStage, ZingerFilterStage
+	from tests.pipeline.test_streaming import _scan
+	from tests.sample_data import attach_source_geometry
+
+	scan = _scan(rows=2048, columns=9, theta=2)
+	scan.geometry.pixel_size_um, scan.geometry.ssd_cm = 0.65, 8.6
+	stages = [ZingerFilterStage(), PaganinFilterStage()]
+	dataset = pipeline.resolve_streaming_plan(stages, scan, pipeline.WindowConfig(rows=32))
+	window = next(window for window in dataset if window.pos.Y == 1024)
+	# Isolated high pixels expose every row zinger is allowed to replace.
+	values = np.ones(window.with_pad().shape.as_tuple(), np.float32)
+	values[:, :, 4] = 3
+	state = attach_source_geometry(pipeline.LocalArray(values, ProjOrder(*values.shape)), scan, Recon(pipeline=[]))
+	state.dataset, state.source_window = dataset, window
+	zero = ProjOrder(0, 0, 0)
+	for stage in stages:
+		future = stage.contract.required_pad.future_pad
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		if isinstance(stage, PaganinFilterStage):
+			values[:, :, 4] = 2
+		before = values.copy()
+		stage.run(state)
+		changed = np.flatnonzero(np.any(values != before, axis=(0, 2)))
+		np.testing.assert_array_equal(changed, list(writes.internal.int_iter("Y")))
+		assert state.source_window is window
+		if isinstance(stage, PaganinFilterStage):
+			expected = values.copy()
+			values[...] = before
+			values[:, (0, -1), :] = 100
+			stage.run(state)
+			np.testing.assert_array_equal(values[:, writes.internal.axis_slice("Y")],
+				expected[:, writes.internal.axis_slice("Y")])
 
 
 def test_affine_pad_x_shape_arithmetic_has_one_canonical_owner():

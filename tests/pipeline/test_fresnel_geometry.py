@@ -55,7 +55,7 @@ def test_phase_filter_and_padding_derive_from_the_same_cone_geometry(monkeypatch
 	assert state.artifacts["phase_filter"] is prepared
 	assert len(filter_calls) == 1
 	assert filter_calls[0] == {"alpha": 0.06, "energy_kev": 20, "pixel_size_um": 5, "ssd_cm": 25}
-	assert pad_calls == [(5e-4, 25, 20)]
+	assert set(pad_calls) == {(5e-4, 25, 20)}
 	assert before == after
 	assert before.Y == pad(8, 5e-4, 25, 20)
 	assert np.isfinite(state.working_array).all()

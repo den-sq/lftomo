@@ -112,7 +112,8 @@ def test_serial_phase_processes_only_assigned_projections_once():
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
-def test_zinger_strict_threshold_preserves_bright_edges_and_dark_pixels(layout):
+@pytest.mark.parametrize("padded", [False, True])
+def test_zinger_strict_threshold_preserves_bright_edges_and_dark_pixels(layout, padded):
 	projection = np.ones((1, 7, 9), dtype=np.float32)
 	projection[:, :, 5:] = 3
 	projection[0, 2, 2] = 1.5
@@ -126,6 +127,12 @@ def test_zinger_strict_threshold_preserves_bright_edges_and_dark_pixels(layout):
 	expected[0, 6, 8] = 3
 	working = projection if layout is ProjOrder else projection.transpose(1, 0, 2).copy()
 	current = state(working, layout)
+	if padded:
+		current.source_window = current.source_window.rescope(
+			pad=ProjOrder(0, 2, 0), pad_after=ProjOrder(0, 1, 0),
+		)
+		expected[0, 0, 0] = projection[0, 0, 0]
+		expected[0, 6, 8] = projection[0, 6, 8]
 
 	assert ZingerFilterStage().run(current) is current
 
