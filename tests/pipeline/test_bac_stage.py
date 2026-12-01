@@ -74,6 +74,7 @@ def test_bac_aliases_are_registered_and_process_each_projection(monkeypatch, hot
 	np.testing.assert_array_equal(working, -(before + 2))
 
 
+@pytest.mark.system
 def test_published_bac_kernel_matches_the_hotopy_constructor():
 	holo = pytest.importorskip("hotopy.holo")
 	config = StageConfig(kind="phase", algorithm="bac", params={"alpha": 0.3})
@@ -168,6 +169,7 @@ class _NonFiniteBAC(BronnikovAidedCorrectionFilterStage):
 		return result
 
 
+@pytest.mark.system
 @pytest.mark.parametrize("managed", [False, True])
 def test_bac_failure_keeps_all_window_counts_and_source_indices(managed):
 	config = StageConfig(kind="phase", algorithm="bac_correction", params={"alpha": 2})
