@@ -579,7 +579,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			# call per row made this serial step cost more than the counting.
 			finite = sum(
 				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
-				for start in range(0, state.working_array.shape.Y, _QC_ROWS)
+				for start in range(0, image.shape[0], _QC_ROWS)
 			)
 			projections.append({
 				"projection_index": source_index,

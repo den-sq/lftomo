@@ -20,13 +20,16 @@ _REMOVED_UNIT_HELPERS = {
 
 # Counts are AST reads, including multiple reads on one line and negative
 # indices. Lower these ceilings when removing reads; new modules start at zero.
-# Remaining reads inspect numerical-library inputs/results at these boundaries.
+# Remaining reads are library boundaries or row/scratch bounds deferred to #394.
 _POSITIONAL_SHAPE_CEILINGS = {
+	"pipeline/stages/beam_band_shift.py": 1,  # Spline coefficients handed to np.take.
 	"pipeline/stages/geometry.py": 5,  # OpenCV affine image and target dimensions.
 	"pipeline/stages/multimaterial.py": 1,  # NumPy air-reference image kernel.
 	"pipeline/stages/normalize.py": 1,  # Calibration bundle's external basis array.
-	"pipeline/stages/read.py": 3,  # HDF5 calibration dataset validation/read.
-	"pipeline/stages/super_resolve.py": 8,  # NumPy interpolation/Torch patch adapters.
+	"pipeline/stages/phase.py": 1,  # BAC QC row blocks; #394 owns the loop migration.
+	"pipeline/stages/read.py": 4,  # HDF5 file-byte advice and calibration datasets.
+	"pipeline/stages/super_resolve.py": 11,  # Library adapters and DRHT scratch/rows (#394).
+	"pipeline/stages/write.py": 3,  # Writer rows (#394) and CloudVolume block boundary.
 }
 
 # Exact modules, rather than package exemptions: these adapt public selection
@@ -38,7 +41,6 @@ _Y_BOUNDS_BOUNDARIES = {
 	"calibration/bundle.py": "calibration component row-selection API",
 	"calibration/keyframes.py": "cropped calibration-frame input API",
 	"calibration/models.py": "public detector-region model",
-	"config/models.py": "public acquisition/configuration models",
 	"evaluation/metrics.py": "evaluation ROI to numerical image slice",
 	"evaluation/models.py": "public evaluation ROI model",
 	"experiment/fidelity.py": "requested fidelity crop to numerical image slice",

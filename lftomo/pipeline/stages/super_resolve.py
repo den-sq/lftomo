@@ -235,7 +235,7 @@ class DRHTStage(Stage):
 		model = self._load_model(torch, device)
 		restored = np.empty_like(seed)
 		attention_volumes = {name: np.empty_like(seed) for name in ("l1", "kl_row", "kl_col")}
-		scratch_shape = state.working_array.shape.extract(YSlice)
+		scratch_shape = YSlice(Theta=seed.shape[0], X=seed.shape[2])
 		scratch_handles = []
 		scratch = {}
 		try:
@@ -248,7 +248,7 @@ class DRHTStage(Stage):
 					)
 					scratch_handles.append(handle)
 					scratch[name] = handle.array()
-			for index in range(state.working_array.shape.Y):
+			for index in range(seed.shape[1]):
 				restored[:, index], maps = self._infer(
 					model, seed[:, index], torch, device, scratch,
 				)

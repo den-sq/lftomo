@@ -83,8 +83,7 @@ class DataRef(object):
 
 	@property
 	def step_shape(self) -> DataShape:
-		ss = replace(self.shape, **self.step.as_dict())
-		return ss
+		return replace(self.shape, **self.step.as_dict())
 
 	@property
 	def stride(self) -> DataShape:
