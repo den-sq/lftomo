@@ -110,7 +110,7 @@ def test_clip_defaults_are_resolved_once_by_the_parameter_model():
 
 class _ObservedAffineStage(PaganinStage):
 	def run_projection(self, image, state):
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		index = held[next(state.work_indices("Theta"))]
 		state.artifacts[f"affine_worker_{index}"] = os.getpid()
 		envelope = state.artifacts["phase_envelope"]

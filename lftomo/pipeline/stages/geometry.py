@@ -78,7 +78,7 @@ def transform_affine_projection(
 	image = image[reads.internal.axis_slice("Y")]
 	row_count = reads.internal.shape.Y
 	if stage.params.movement_enabled and (stage.params.movement_y != 0 or stage.params.movement_x != 0):
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		fraction = held[local_projection] / state.dataset.physical_shape.Theta
 		image = shift(
 			image,
@@ -229,7 +229,7 @@ class MovementCorrectStage(Stage):
 		writes = self._window(state)
 		reads = self._window(state, read=True)
 		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		for projection in state.work_indices("Theta"):
 			fraction = held[projection] / state.dataset.physical_shape.Theta
 			image = data[layout.point_index(Theta=projection, Y=reads.internal.axis_slice("Y"))]

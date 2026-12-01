@@ -153,7 +153,7 @@ class WeightedNormalizeStage(Stage):
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
 		)
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_index in state.work_indices("Theta"):
 			image = working[layout.point_index(Theta=local_index)]
 			_weighted_normalize_projection(
@@ -272,7 +272,7 @@ class BeamTrackingNormalizeStage(Stage):
 		)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		projection_count = state.dataset.physical_shape.Theta
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		fit = getattr(self, "_dispatch_schedule_fit", None)
 		if fit is None and self.params.fit_schedule:
 			assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
@@ -356,7 +356,7 @@ class BeamKeyframesNormalizeStage(Stage):
 			self.params.dark_component, y_start=start, y_stop=stop,
 		)
 		maximum_seen_gap = 0.0
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_index in state.work_indices("Theta"):
 			time = (
 				float(held[local_index])
@@ -574,7 +574,7 @@ class ThetaSwitchNormalizeStage(Stage):
 		pre_gain, post_gain, pre_dark, post_dark = flats
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		total_count = state.dataset.physical_shape.Theta
-		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_projection in state.work_indices("Theta"):
 			projection = held[local_projection]
 			if self.params.gain_averaging:
@@ -627,7 +627,7 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 	)
 	data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 	projection_count = state.dataset.physical_shape.Theta
-	held = tuple(state.source_window.with_pad().int_iter("Theta"))
+	held = state.source_window.with_pad().int_iter("Theta")
 	assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
 	indices = assigned[np.unique(
 		np.linspace(0, len(assigned) - 1, stage.params.schedule_sample_count).astype(int),

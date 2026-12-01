@@ -327,6 +327,8 @@ def test_custom_iter_1d():
 	drange_mem_iter = Y.drange(1024, 1048, 1).get_iter(partial(MemAddressIter, offset=1024, stride=stride))
 	drange_contig_iter = Y.drange(1024, 1048, 1).get_iter(
 							partial(ContigMemIter, offset=1024, stride=stride, shape=win_shape, jump=["Theta"]))
+	with pytest.raises(TypeError, match="IntIter"):
+		drange_contig_iter[1]
 
 	int_iter_list = list(drange_int_iter)
 	slice_iter_list = list(drange_slice_iter)
@@ -379,7 +381,27 @@ def test_custom_iter_1d():
 
 
 def test_int_iter_supports_nonzero_start_and_stride():
-	assert list(Y.drange(5, 12, 3).get_iter(IntIter)) == [5, 8, 11]
+	positions = Y.drange(5, 12, 3).get_iter(IntIter)
+	assert positions[0] == 5
+	assert positions[-1] == 11
+	assert positions[np.int64(1)] == 8
+	assert type(positions[1]) is int
+	assert next(positions) == 5
+	assert positions[0] == 5
+	assert list(positions) == [8, 11]
+	assert positions[1] == 8
+	with pytest.raises(StopIteration):
+		next(positions)
+	for index in (3, -4):
+		with pytest.raises(IndexError):
+			positions[index]
+	for index in (1.0, slice(None)):
+		with pytest.raises(TypeError):
+			positions[index]
+	empty = Y.drange(0, 0, 1).get_iter(IntIter)
+	assert list(empty) == []
+	with pytest.raises(IndexError):
+		empty[0]
 
 
 def test_int_iter_rejects_multidimensional_steps():

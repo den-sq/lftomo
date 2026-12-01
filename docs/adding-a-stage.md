@@ -60,8 +60,8 @@ and a state retaining the full working buffer and held `source_window`.
 `state.work_range` assigns packed-buffer ordinals; `state.work_indices("Y")`
 iterates them. `window.with_pad().int_iter("Y")` gives the source positions
 corresponding to `window.internal.with_pad().int_iter("Y")`, including source
-stride and realized padding. Make `held = tuple(window.with_pad().int_iter("Y"))`
-once before the loop and use `held[index]` for each assigned ordinal.
+stride and realized padding. Make `held = window.with_pad().int_iter("Y")`
+once before the loop and use `held[index]` without advancing the iterator.
 The view may be strided. Mutate it and return `None`, or return a replacement
 array which the helper copies into that row. The helper returns the original
 parent state and creates no executor. `Pipeline` invokes the same kernel for

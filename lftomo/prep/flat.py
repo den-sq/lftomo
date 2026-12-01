@@ -81,7 +81,7 @@ def weighted_normalize(sino_mem: SharedNPArray, flats_mem: SharedNPArray, sino_r
 	"""
 
 	internal = window.internal
-	held = tuple(window.with_pad().int_iter("Theta"))
+	held = window.with_pad().int_iter("Theta")
 	index = SinoOrder.point_index(Y=internal.axis_slice("Y"), Theta=projection)
 	with sino_mem[index] as sino, sino_read[index] as sino_sm, flats_mem as flats:
 		_weighted_normalize_projection(

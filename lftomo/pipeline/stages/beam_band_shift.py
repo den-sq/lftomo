@@ -232,7 +232,7 @@ class BeamBandShiftNormalizeStage(Stage):
 			# np.take on a strided view copies the whole plane per row block.
 			columns = np.ascontiguousarray(buffer_view(prepared.buffers["spline"])[:, selection[1]])
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
-			held = tuple(state.source_window.with_pad().int_iter("Theta"))
+			held = state.source_window.with_pad().int_iter("Theta")
 			for index in state.work_indices("Theta"):
 				source_index = held[index]
 				projection = int(state.dataset.acquisition_indices[source_index])
