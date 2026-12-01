@@ -149,12 +149,69 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 			assert {work["role"]: work["per_worker"] for work in report["buffers"]} == {
 				"zinger_threshold": False, "zinger_mask": False, "zinger_median": True,
 			}
-			for role in ("zinger_threshold", "zinger_mask", "zinger_median"):
+			# Per-worker work is allocated under the shared per-worker role.
+			for role in ("zinger_threshold", "zinger_mask", "per_worker_scratch"):
 				events = [event for event in context.storage.allocation_events if event["role"] == role]
 				assert [event["action"] for event in events] == ["allocate", "retire"]
 	assert [buffer for buffer in reports[0]["buffers"] if not buffer["per_worker"]] == [
 		buffer for buffer in reports[1]["buffers"] if not buffer["per_worker"]
 	]
+
+
+class _PerWorkerRowStage(ProjectionStage):
+	"""A second Stage with its own per-worker request, smaller than zinger's plane."""
+
+	name = "test.per_worker_row"
+	contract = StageContract(mutates_input=True, accepts=(ProjOrder,))
+	dispatch = DispatchSpec(DispatchKind.PROCESS, "run_projection_kernel", per_projection=True)
+
+	def bounded_work_requests(self, input_spec):
+		columns = input_spec.shape.to(ProjOrder).X
+		return (BoundedWorkRequest(
+			"_test_row", BufferSpec(ProjOrder(1, 1, columns), np.float32), "test_row", per_worker=True,
+		),)
+
+	def run_projection(self, image, state):
+		work = state.artifacts["_test_row"].array()[0, 0]
+		work[...] = image[0]
+		image[1] += work
+
+
+def test_per_worker_requests_reuse_one_scratch_per_worker_between_stages():
+	"""Owner ruling on #401: each worker has an assigned scratch, re-used between Stages."""
+
+	from lftomo.pipeline.stages.filter import ZingerFilterStage
+
+	values = np.ones((3, 7, 11), dtype=np.float32)
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(ProjOrder(3, 7, 11), values.dtype)
+		buffer.array()[...] = values
+		state = PipelineState(
+			buffer, _scan(), _recon(), storage=context.storage, executor=context.executor,
+			domain=DataDomain.TRANSMISSION,
+		)
+		state = context.executor.run_stage(state, ZingerFilterStage())
+		state = context.executor.run_stage(state, _PerWorkerRowStage())
+		np.testing.assert_array_equal(np.asarray(state.working_array)[:, 1], 2)
+		scratch = [
+			event for event in context.storage.allocation_events if event["role"] == "per_worker_scratch"
+		]
+		assert [event["action"] for event in scratch] == ["allocate", "retire", "alias", "retire"]
+		assert len({event["name"] for event in scratch}) == 1
+
+
+def test_planner_sizes_the_per_worker_role_by_workers():
+	from lftomo.pipeline import validate_pipeline
+	from lftomo.pipeline.stages.filter import ZingerFilterStage
+
+	stages = [ZingerFilterStage()]
+	for workers in (1, 4):
+		plan = validate_pipeline(
+			stages, _scan(), initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+			initial_buffer=BufferSpec(ProjOrder(3, 7, 11), np.float32), workers=workers,
+		)
+		scratch = [event for event in plan.allocation_schedule if event.role == "per_worker_scratch"]
+		assert scratch and scratch[0].bytes == workers * 7 * 11 * 4
 
 
 class _UntypedBuffer(ManagedBuffer):

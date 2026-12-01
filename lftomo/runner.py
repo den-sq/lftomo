@@ -1017,6 +1017,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		# N-1 has already produced output.
 		dataset = segments[0].dataset
 		largest = max(dataset, key=lambda item: item.with_pad().frange.length.nbytes(dataset.dtype))
+		workers = concrete.process_workers or min(4, os.cpu_count() or 1)
 		complete_plan = validate_pipeline(
 			stages,
 			run_scan,
@@ -1027,6 +1028,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
 			dataset=dataset,
 			source_window=largest,
+			workers=workers,
 		)
 		buffer_plans = []
 		resolved_segments = []
@@ -1050,7 +1052,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 				initial_domain=None if previous is None else previous.output_domain,
 				enable_aliasing=concrete.buffer_aliasing,
 				enable_engine_aliasing=concrete.tomopy_input_aliasing,
-				dataset=dataset, source_window=largest,
+				dataset=dataset, source_window=largest, workers=workers,
 			)
 			previous = plan.steps[-1]
 			if segment.stop < len(stages):
@@ -1110,7 +1112,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		with _record_bac_failure(concrete.output_path), PipelineRunContext(
 			enable_aliasing=concrete.buffer_aliasing,
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
-			max_workers=concrete.process_workers or min(4, os.cpu_count() or 1),
+			max_workers=workers,
 			worker_timeout_seconds=concrete.worker_timeout_seconds,
 			intermediate_root=intermediate_root,
 			retain_intermediates=window_config.retain_intermediates,

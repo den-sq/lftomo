@@ -338,8 +338,15 @@ def build_allocation_schedule(
 	external_pins: tuple[str, ...] = (),
 	segments: tuple[PlanSegment, ...] = (),
 	initial_buffer: BufferSpec | None = None,
+	workers: int = 1,
 ) -> tuple[BufferScheduleEvent, ...]:
-	"""Build the named physical-buffer schedule required for execution."""
+	"""Build the named physical-buffer schedule required for execution.
+
+	Per-worker bounded work is one slot per worker under one shared role, so
+	the role is planned at its largest per-slot size times ``workers``.
+	"""
+
+	from lftomo.pipeline.execution import _PER_WORKER_ROLE
 
 	events: list[BufferScheduleEvent] = []
 	physical: dict[str, int] = {}
@@ -371,8 +378,8 @@ def build_allocation_schedule(
 
 	def prepare_work(index, work_requests):
 		for request in work_requests:
-			role = request.role
-			size = _nbytes(request.buffer_spec)
+			role = _PER_WORKER_ROLE if request.per_worker else request.role
+			size = _nbytes(request.buffer_spec) * (workers if request.per_worker else 1)
 			selected, _alias = select_buffer_alias(
 				size, retired, (role,) if enable_aliasing else (),
 				capacity=physical.__getitem__, pinned=lambda key: key in external_pins,
@@ -392,7 +399,7 @@ def build_allocation_schedule(
 
 	def retire_work(index, work_requests):
 		for request in work_requests:
-			role = request.role
+			role = _PER_WORKER_ROLE if request.per_worker else request.role
 			selected = live.pop(role)
 			retired.setdefault(role, []).append(selected)
 			publish(index, BufferAction.RETIRE, role, physical[selected], selected)

@@ -56,10 +56,7 @@ class _RowSpline:
 
 
 _PREPARED = "_beam_band_shift_prepared"
-_WARP = "_beam_band_shift_warp"
-_LINE = "_beam_band_shift_line"
-_SPLINE_ACC = "_beam_band_shift_spline_acc"
-_SPLINE_TAP = "_beam_band_shift_spline_tap"
+_WORK = "_beam_band_shift_work"
 
 
 @dataclass
@@ -93,19 +90,15 @@ class BeamBandShiftNormalizeStage(Stage):
 
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
 		# Each projection is warped and applied in row blocks, so a worker needs
-		# one block, not a detector-sized warp plane per projection.
+		# one block, not a detector-sized warp plane per projection. One float64
+		# request holds the two spline accumulators and, as float32, the warp and
+		# line blocks.
 		shape = input_spec.shape.to(ProjOrder)
-		block = replace(shape, Theta=1, Y=min(_ROW_BLOCK, shape.Y))
-		return tuple(
-			BoundedWorkRequest(
-				key, BufferSpec(block, dtype), f"beam_band_shift_{name}",
-				required_for_fallback=True, per_worker=True,
-			)
-			for key, name, dtype in (
-				(_WARP, "warp", np.float32), (_LINE, "line", np.float32),
-				(_SPLINE_ACC, "spline_acc", np.float64), (_SPLINE_TAP, "spline_tap", np.float64),
-			)
-		)
+		block = replace(shape, Theta=1, Y=3 * min(_ROW_BLOCK, shape.Y))
+		return (BoundedWorkRequest(
+			_WORK, BufferSpec(block, np.float64), "beam_band_shift_work",
+			required_for_fallback=True, per_worker=True,
+		),)
 
 	def prepare(self, state: PipelineState) -> None:
 		if state.backend.name != "numpy":
@@ -221,12 +214,13 @@ class BeamBandShiftNormalizeStage(Stage):
 			self.prepare(state)
 		requests = ()
 		try:
-			if _WARP not in state.artifacts:
+			if _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
 			# The executor hands each worker its own per-worker blocks.
-			warped, lines, acc, tap = (
-				buffer_view(state.artifacts[key])[0] for key in (_WARP, _LINE, _SPLINE_ACC, _SPLINE_TAP)
-			)
+			work = buffer_view(state.artifacts[_WORK])[0]
+			rows = work.shape[0] // 3
+			acc, tap = work[:rows], work[rows:2 * rows]
+			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, work.shape[1])
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift

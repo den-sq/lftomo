@@ -52,6 +52,11 @@ _WORKER_CPU_THREAD_LIMIT: int | None = None
 _WORKER_SLOT = 0
 # Artifact naming each prepared per-worker work key and its dispatched axis.
 _PER_WORKER_WORK = "_per_worker_work"
+# Every per-worker request shares one role, so each worker's scratch is the
+# same physical segment from Stage to Stage.
+_PER_WORKER_ROLE = "per_worker_scratch"
+# This worker's open mapping of each per-worker segment, by segment name.
+_WORKER_MAPPINGS: dict[str, ManagedBuffer] = {}
 
 
 def _worker_initializer(cpu_thread_limit: int, slot_counter=None, slots: int = 1) -> None:
@@ -98,11 +103,19 @@ def _worker_state(
 	buffer: ManagedBuffer, payload: _WorkerState, work_range: DataRange,
 ) -> PipelineState:
 	artifacts = dict(payload.artifacts)
-	# Hand this process its own slot of per-worker work.
+	# Hand this process its own slot of per-worker work, mapped once per segment:
+	# mapping it again for each task costs a page fault per page.
 	for key, axis in artifacts.get(_PER_WORKER_WORK, {}).items():
 		handle = artifacts[key]
 		axis_type = next(shape for shape in DataShape.__subclasses__() if shape.names == (axis,))
-		artifacts[key] = handle[axis_type.drange(_WORKER_SLOT, _WORKER_SLOT + 1, 1).slice_index(handle.shape)]
+		index = axis_type.drange(_WORKER_SLOT, _WORKER_SLOT + 1, 1).slice_index(handle.shape)
+		mapped = _WORKER_MAPPINGS.get(key)
+		if mapped is None or (mapped.name, mapped.shape, mapped.dtype) != (handle.name, handle[index].shape, handle.dtype):
+			if mapped is not None:
+				mapped.close()
+			mapped = _WORKER_MAPPINGS[key] = handle[index]
+			mapped.array()
+		artifacts[key] = mapped
 	return PipelineState(
 		working_array=buffer,
 		scan=payload.scan,
@@ -413,8 +426,9 @@ def _prepare_bounded_work(
 		for request in requests:
 			spec = request.buffer_spec
 			shape = replace(spec.shape, **{axis: slots}) if request.per_worker else spec.shape
+			role = _PER_WORKER_ROLE if request.per_worker else request.role
 			buffer, values = allocate_output(
-				state, shape, spec.dtype, role=request.role, reuse_from=(request.role,),
+				state, shape, spec.dtype, role=role, reuse_from=(role,),
 			)
 			state.artifacts[request.artifact_key] = buffer
 			if request.per_worker:
@@ -476,7 +490,7 @@ def _release_bounded_work(
 	for request in requests:
 		buffer = state.artifacts.pop(request.artifact_key)
 		if state.storage is not None and isinstance(buffer, ManagedBuffer):
-			state.storage.retire(buffer, role=request.role)
+			state.storage.retire(buffer, role=_PER_WORKER_ROLE if request.per_worker else request.role)
 	per_worker = {
 		key: axis for key, axis in state.artifacts.pop(_PER_WORKER_WORK, {}).items()
 		if key in state.artifacts
