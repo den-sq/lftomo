@@ -209,8 +209,6 @@ class MovementCorrectStage(Stage):
 		layout = state.layout
 		if not self.params.enabled or (self.params.y == 0 and self.params.x == 0):
 			return state
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		for projection in state.work_indices("Theta"):
 			fraction = state.source_window.source_index("Theta", projection) / state.dataset.physical_shape.Theta
 			image = data[layout.point_index(Theta=projection)]
@@ -313,8 +311,6 @@ class AffineSkewMovementStage(Stage):
 			raise ValueError("fused affine transition requires a known tomography layout")
 		if input_layout is self.target_layout:
 			raise ValueError("fused affine transition must change layout")
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		source_shape = state.working_array.shape
 		row_count = source_shape.Y
 		shape = self.output_shape(source_shape)
@@ -331,8 +327,7 @@ class AffineSkewMovementStage(Stage):
 		result = commit_output(
 			state, output_buffer, retire_as=None,
 		)
-		if state.source_window is not None:
-			result.source_window = self.output_window(state.source_window)
+		result.source_window = self.output_window(state.source_window)
 		result.artifacts["fused_layout_transition"] = {
 			"from": input_layout.__name__, "to": self.target_layout.__name__,
 			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,

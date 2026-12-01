@@ -121,12 +121,9 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 			state.storage.retire(previous, role="phase_envelope")
 		return
 	window = state.source_window
-	if window is None:
-		selected = np.broadcast_to(value, state.working_array.shape.to(ProjOrder).as_tuple())
-	else:
-		physical = state.dataset.physical_shape if state.dataset is not None else state.scan.projection_shape()
-		full = np.broadcast_to(value, physical.as_tuple())
-		selected = full[tuple(window.with_pad().axis_slice(axis) for axis in ("Theta", "Y", "X"))]
+	physical = state.dataset.physical_shape
+	full = np.broadcast_to(value, physical.as_tuple())
+	selected = full[tuple(window.with_pad().axis_slice(axis) for axis in ("Theta", "Y", "X"))]
 	selected = selected.transpose(tuple(ProjOrder.axis_of(axis) for axis in state.working_array.shape.names))
 	if state.storage is None:
 		state.artifacts["phase_envelope"] = np.asarray(selected, dtype=np.float32)
@@ -568,12 +565,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		data = np.asarray(state.working_array)
 		projections = []
 		for local_index in state.work_indices("Theta"):
-			# Borrowed-array callers may omit acquisition geometry. Report their
-			# assigned buffer ordinals explicitly, never invent detector indices.
-			source_index = (
-				state.source_window.source_index("Theta", local_index)
-				if state.source_window is not None else local_index
-			)
+			source_index = state.source_window.source_index("Theta", local_index)
 			image = data[state.layout.point_index(Theta=local_index)]
 			# Count in row blocks: QC needs no detector-sized mask, and one
 			# call per row made this serial step cost more than the counting.
@@ -583,15 +575,12 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			)
 			projections.append({
 				"projection_index": source_index,
-				"acquisition_index": (
-					int(state.dataset.acquisition_indices[source_index])
-					if state.dataset is not None and state.source_window is not None else None
-				),
+				"acquisition_index": int(state.dataset.acquisition_indices[source_index]),
 				"nonfinite_count": int(image.size - finite),
 			})
 		qc = {
 			"stage": self.name, "projections": projections,
-			"index_space": "source" if state.source_window is not None else "buffer",
+			"index_space": "source",
 		}
 		state.artifacts["bac_qc"] = qc
 		if any(item["nonfinite_count"] for item in projections):

@@ -44,6 +44,9 @@ from lftomo.util.shapes import ProjOrder, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
+from tests.sample_data import attach_source_geometry
+
+
 class SourceStage(Stage):
 	name = "test.source"
 	contract = StageContract(
@@ -226,11 +229,17 @@ def scan():
 	)
 
 
-def state(configs=()):
+def state(configs, values):
+	physical = ProjOrder(*values.shape)
+	dataset = TomoDataSet.from_range(
+		CTFov(physical.Theta, 180, 1), physical, Y(physical.Y),
+		dtype=values.dtype, angles=np.linspace(0, np.pi, physical.Theta, endpoint=False),
+	)
 	return PipelineState(
 		working_array=np.empty((0,), dtype=np.float32),
 		scan=scan(),
 		recon=Recon(pipeline=list(configs)),
+		dataset=dataset, source_window=TomoWindow.from_bounds(physical, dtype=values.dtype),
 	)
 
 
@@ -303,7 +312,7 @@ def _crashing_cached_trial(connection, scratch):
 	policy, candidates, plan = planned_pair(scratch, values=values)
 	executor = PrefixCachingPipelineExecutor(policy)
 	with PipelineRunContext(max_workers=1) as context:
-		initial = state(candidates[0].configs)
+		initial = state(candidates[0].configs, values)
 		initial.storage = context.storage
 		initial.executor = context.executor
 		working = context.storage.allocate(
@@ -388,7 +397,7 @@ def test_cached_forks_are_concurrent_deeply_isolated_and_failure_safe(tmp_path):
 
 	def run(candidate_id, factor, failure=None, **callbacks):
 		configs = (shared, config("tail", "multiply", factor=factor))
-		initial = state(configs)
+		initial = state(configs, values)
 		initial.dataset, initial.source_window = dataset, source_window
 		return executor.execute(
 			decisions[candidate_id],
@@ -455,7 +464,7 @@ def test_nonmutating_suffix_uses_read_only_map_and_unknown_identity_bypasses(tmp
 
 	result, event = executor.execute(
 		decision,
-		state(configs),
+		state(configs, values),
 		(SourceStage(values), ReadOnlyTailStage()),
 		configs,
 		runtime_identity={"dataset": "read-only"},
@@ -464,7 +473,7 @@ def test_nonmutating_suffix_uses_read_only_map_and_unknown_identity_bypasses(tmp
 	assert not np.asarray(result.working_array).flags.writeable
 	assert result.artifacts["nested"]["history"] == ["source", "read-only"]
 
-	unsafe_state = state(configs)
+	unsafe_state = state(configs, values)
 	unsafe_state.artifacts["uncontracted"] = object()
 	timeline = []
 	result, event = executor.execute(
@@ -497,7 +506,7 @@ def test_cache_fork_is_manager_issued_and_identity_ignores_buffer_name(tmp_path)
 
 	with PipelineRunContext(max_workers=1) as context:
 		def execute(role):
-			initial = state(configs)
+			initial = state(configs, values)
 			initial.storage = context.storage
 			initial.executor = context.executor
 			working = context.storage.allocate(
@@ -550,7 +559,7 @@ def test_declared_large_artifact_uses_mutability_aware_managed_handles(tmp_path)
 	with PipelineRunContext(max_workers=1) as context:
 		results = []
 		for candidate, decision in zip(candidates, plan.decisions, strict=True):
-			initial = state(candidate.configs)
+			initial = state(candidate.configs, values)
 			initial.storage = context.storage
 			initial.executor = context.executor
 			result, event = executor.execute(
@@ -628,7 +637,7 @@ def test_declared_artifacts_are_cached_and_declared_but_absent_ones_skipped(tmp_
 	with PipelineRunContext(max_workers=1) as context:
 		events = []
 		for shift, candidate, decision in zip((1, 2), candidates, plan.decisions, strict=True):
-			initial = state(candidate.configs)
+			initial = state(candidate.configs, values)
 			initial.working_array = LocalArray(values.copy(), ProjOrder(*values.shape))
 			initial.domain = DataDomain.TRANSMISSION
 			initial.storage = context.storage
@@ -666,7 +675,7 @@ def test_cache_pin_blocks_alias_while_prefix_operation_retains_source(tmp_path):
 	with PipelineRunContext(max_workers=1) as context:
 		raw = context.storage.allocate(ProjOrder(*values.shape), values.dtype, role="raw_staging")
 		raw.array()[...] = values
-		initial = state(candidates[0].configs)
+		initial = state(candidates[0].configs, values)
 		initial.storage = context.storage
 		initial.executor = context.executor
 		initial = initial.with_array(raw)
@@ -739,8 +748,8 @@ def test_initial_working_array_content_is_part_of_cache_identity(tmp_path):
 	executor = PrefixCachingPipelineExecutor(policy)
 
 	def execute(values):
-		initial = state(candidates[0].configs)
 		working = np.asarray(values, dtype=np.float32).reshape(1, 1, -1)
+		initial = state(candidates[0].configs, working)
 		initial = initial.with_array(LocalArray(working, ProjOrder(*working.shape)))
 		return executor.execute(
 			decision,
@@ -781,7 +790,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 			))
 		result = executor.execute(
 			decision,
-			state(configs),
+			state(configs, values),
 			(SourceStage(values, calls), MutatingTailStage(2)),
 			configs,
 			runtime_identity={"dataset": {"content_hash": content_hash}},
@@ -841,7 +850,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 
 
 def _independent(stages, configs):
-	return Pipeline(list(stages)).run(state(configs))
+	return Pipeline(list(stages)).run(state(configs, stages[0].values))
 
 
 def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_path):
@@ -872,7 +881,7 @@ def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_p
 	executor = PrefixCachingPipelineExecutor(policy)
 	for candidate, decision in zip(candidates, plan.decisions):
 		cached, _event = executor.execute(
-			decision, state(candidate.configs), candidate.stages, candidate.configs,
+			decision, state(candidate.configs, candidate.stages[0].values), candidate.stages, candidate.configs,
 			runtime_identity=candidate.share_identity,
 		)
 		fresh_stages = (
@@ -905,7 +914,7 @@ def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_p
 	phase_executor = PrefixCachingPipelineExecutor(phase_policy)
 	for candidate, decision in zip(phase_candidates, phase_plan.decisions):
 		cached, _event = phase_executor.execute(
-			decision, state(candidate.configs), candidate.stages, candidate.configs,
+			decision, state(candidate.configs, candidate.stages[0].values), candidate.stages, candidate.configs,
 			runtime_identity=candidate.share_identity,
 		)
 		fresh = _independent((
@@ -975,7 +984,7 @@ class FullRunnerCachedExecutor:
 		configs = tuple(identity.resolved_recon.pipeline)
 		stages = tuple(create_stage(item) for item in configs)
 		working = self.source.copy()
-		initial = PipelineState(
+		initial = attach_source_geometry(
 			working_array=LocalArray(working, ProjOrder(*working.shape)),
 			scan=scan(), recon=identity.resolved_recon,
 			domain=DataDomain.TRANSMISSION,
@@ -1015,7 +1024,7 @@ class FullRunnerIndependentExecutor:
 		configs = tuple(identity.resolved_recon.pipeline)
 		stages = tuple(create_stage(item) for item in configs)
 		working = self.source.copy()
-		result = Pipeline(list(stages)).run(PipelineState(
+		result = Pipeline(list(stages)).run(attach_source_geometry(
 			working_array=LocalArray(working, ProjOrder(*working.shape)),
 			scan=scan(), recon=identity.resolved_recon,
 			domain=DataDomain.TRANSMISSION,

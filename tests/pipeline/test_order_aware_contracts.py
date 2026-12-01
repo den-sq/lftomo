@@ -21,6 +21,9 @@ from lftomo.pipeline.stages import LayoutConvertStage, create_stage
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def scan_config():
 	return Scan(
 		energy_keV=24,
@@ -82,7 +85,7 @@ def test_layout_contract_resolves_canonical_declarations():
 
 def test_with_array_binds_new_buffer_and_preserves_domain():
 	array = np.zeros((3, 2, 4))
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(), recon=recon_config(),
 		domain=DataDomain.TRANSMISSION,
 	)
@@ -108,7 +111,7 @@ def test_layout_convert_is_explicit_contiguous_and_visible_in_plan():
 		initial_domain=DataDomain.TRANSMISSION,
 	)
 	array = np.arange(24).reshape(3, 2, 4)
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(),
 		recon=recon_config(),
 		domain=DataDomain.TRANSMISSION,

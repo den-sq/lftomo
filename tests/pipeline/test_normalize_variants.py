@@ -13,7 +13,7 @@ from tests.sample_data import attach_source_geometry
 
 
 def _state(array, config, flats):
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -26,7 +26,7 @@ def _state(array, config, flats):
 			metadata={"flat_fields": flats},
 		),
 		recon=Recon(pipeline=[config]),
-	))
+	)
 
 
 def _flats():

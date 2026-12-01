@@ -42,6 +42,9 @@ from lftomo.util.window import TomoWindow
 HASHES = [f"{index:064x}" for index in range(1, 10)]
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def experiment_config():
 	return ExperimentConfig.model_validate({
 		"name": "hermetic-known-winner",
@@ -135,7 +138,7 @@ def run_fragment(recon, source):
 	assert [stage.name for stage in stages] == [
 		"stripe.vo_sort", "stripe.vo_large", "phase.paganin_filter", "phase.negative_log",
 	]
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(source.copy(), ProjOrder(*source.shape)),
 		scan=scan(),
 		recon=recon,

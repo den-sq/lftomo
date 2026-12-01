@@ -33,6 +33,7 @@ from lftomo.pipeline.stages import (
 )
 from lftomo.storage import ManagedBuffer
 from lftomo.util.shapes import Proj, ProjOrder, ReconOrder, SinoOrder, Theta, X, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry
 
 
@@ -124,7 +125,7 @@ def test_projection_lifecycle_prepares_and_summarizes_the_whole_assignment(manag
 		if managed:
 			buffer = context.storage.allocate(ProjOrder(*values.shape), np.float32)
 			buffer.array()[...] = values
-		state = PipelineState(buffer, _scan(theta=3), _recon())
+		state = attach_source_geometry(buffer, _scan(theta=3), _recon())
 		stage = _PreparedProjectionStage()
 		result = context.executor.run_stage(state, stage) if managed else stage.run(state)
 		np.testing.assert_array_equal(np.asarray(result.working_array), values + values.mean())
@@ -199,7 +200,7 @@ def test_completed_kernel_error_does_not_discard_healthy_pool():
 
 
 def test_ndarray_bounded_segment_checks_cancellation_before_each_kernel():
-	state = PipelineState(
+	state = attach_source_geometry(
 		LocalArray(np.ones((2, 3, 4), dtype=np.float32), ProjOrder(2, 3, 4)),
 		_scan(theta=2, rows=3, columns=4), _recon(),
 		domain=DataDomain.ATTENUATION,
@@ -224,7 +225,7 @@ def test_engine_internal_core_budget_is_scoped_to_the_call(monkeypatch):
 		return state
 
 	monkeypatch.setattr(stage, "run", capture)
-	state = PipelineState(
+	state = attach_source_geometry(
 		LocalArray(np.ones((4, 2, 8), dtype=np.float32), ProjOrder(4, 2, 8)), _scan(theta=4), _recon(),
 		domain=DataDomain.TRANSMISSION,
 	)
@@ -243,10 +244,10 @@ def test_process_normalization_receives_only_handles_and_matches_serial(monkeypa
 	with PipelineRunContext(max_workers=2) as context:
 		raw = context.storage.allocate(shape, np.uint16, role="raw_staging")
 		raw.array()[...] = 10
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			raw, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.RAW, work_range=assignment,
-		), theta_start=1, theta_stride=2, physical_theta=12)
+		theta_start=1, theta_stride=2, physical_theta=12)
 		captured = []
 		original = context.executor.submit_all
 
@@ -284,7 +285,7 @@ def test_beta_scale_processes_only_assigned_projections_once(layout, managed):
 		values = values.transpose(1, 0, 2).copy()
 	scan = _scan(theta=4, rows=3, columns=5)
 	scaled = values.copy()
-	BetaScaleStage().run(PipelineState(
+	BetaScaleStage().run(attach_source_geometry(
 		LocalArray(scaled, shape), scan, _recon(),
 		domain=DataDomain.ATTENUATION,
 	))
@@ -298,7 +299,7 @@ def test_beta_scale_processes_only_assigned_projections_once(layout, managed):
 		)
 		if managed:
 			working.array()[...] = values
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, scan, _recon(),
 			storage=context.storage if managed else None,
 			executor=context.executor if managed else None,
@@ -317,7 +318,7 @@ def test_process_phase_chain_matches_intentionally_coupled_stage():
 	values[:, :, 3:5] = 0.4
 	scan = _scan(theta=4)
 	expected = values.copy()
-	PaganinStage(alpha=0.06).run(PipelineState(
+	PaganinStage(alpha=0.06).run(attach_source_geometry(
 		LocalArray(expected, ProjOrder(*expected.shape)), scan, _recon(),
 		domain=DataDomain.TRANSMISSION,
 	))
@@ -326,7 +327,7 @@ def test_process_phase_chain_matches_intentionally_coupled_stage():
 			ProjOrder(Theta=4, Y=2, X=8), np.float32, role="normalized",
 		)
 		working.array()[...] = values
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION,
 		)
@@ -351,10 +352,10 @@ def test_real_bac_process_threads_follow_worker_budget_without_raising_user_limi
 	scan = _scan(theta=4, rows=8, columns=8)
 	expected = values.copy()
 	BronnikovAidedCorrectionStage(alpha=2, gamma=1.25, device="cpu").run(
-		attach_source_geometry(PipelineState(
+		attach_source_geometry(
 			LocalArray(expected, ProjOrder(*expected.shape)), scan, _recon(),
 			domain=DataDomain.TRANSMISSION,
-		)),
+		),
 	)
 	assert torch.get_num_threads() == parent_threads
 
@@ -366,10 +367,10 @@ def test_real_bac_process_threads_follow_worker_budget_without_raising_user_limi
 		working = context.storage.allocate(ProjOrder(4, 8, 8), np.float32, role="normalized")
 		for _repeat in range(2):
 			working.array()[...] = values
-			state = attach_source_geometry(PipelineState(
+			state = attach_source_geometry(
 				working, scan, _recon(), storage=context.storage, executor=context.executor,
 				domain=DataDomain.TRANSMISSION,
-			))
+			)
 			result = context.executor.run_stage(
 				state, _ObservedBACStage(alpha=2, gamma=1.25, device="cpu"),
 			)
@@ -409,14 +410,14 @@ class BronnikovAidedCorrection:
 	values[:, 2:6, 2:6] = 0.4
 	scan = _scan(theta=4, rows=8, columns=8)
 	expected = values.copy()
-	BronnikovAidedCorrectionStage(alpha=2, gamma=1.25).run(PipelineState(
+	BronnikovAidedCorrectionStage(alpha=2, gamma=1.25).run(attach_source_geometry(
 		LocalArray(expected, ProjOrder(*expected.shape)), scan, _recon(),
 		domain=DataDomain.TRANSMISSION,
 	))
 	with PipelineRunContext(max_workers=2) as context:
 		working = context.storage.allocate(ProjOrder(4, 8, 8), np.float32, role="normalized")
 		working.array()[...] = values
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION,
 		)
@@ -436,18 +437,18 @@ def test_process_beam_tracking_matches_serial_and_merges_qc():
 	values = np.full((6, 64, 64), 10, dtype=np.uint16)
 	params = {"schedule": {"kind": "linear", "alpha": 0, "beta": 1}}
 	expected = values.copy()
-	expected_input = attach_source_geometry(PipelineState(
+	expected_input = attach_source_geometry(
 		LocalArray(expected, ProjOrder(*expected.shape)), scan, _recon(),
 		domain=DataDomain.RAW,
-	))
+	)
 	expected_state = BeamTrackingNormalizeStage(**params).run(expected_input)
 	with PipelineRunContext(max_workers=2) as context:
 		working = context.storage.allocate(ProjOrder(6, 64, 64), np.uint16, role="raw_staging")
 		working.array()[...] = values
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			working, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.RAW,
-		))
+		)
 		result = context.executor.run_stage(state, BeamTrackingNormalizeStage(**params))
 		np.testing.assert_allclose(
 			np.asarray(result.working_array), np.asarray(expected_state.working_array),
@@ -470,18 +471,18 @@ def test_out_of_place_process_fills_match_serial_and_use_handles(stage, monkeypa
 	values = np.arange(4 * 6 * 8, dtype=np.float32).reshape(4, 6, 8)
 	scan = _scan(theta=4, rows=6, columns=8)
 	expected_values = values.copy()
-	expected_input = attach_source_geometry(PipelineState(
+	expected_input = attach_source_geometry(
 		LocalArray(expected_values, ProjOrder(*expected_values.shape)), scan, _recon(),
 		domain=DataDomain.TRANSMISSION,
-	))
+	)
 	expected = stage.run(expected_input)
 	with PipelineRunContext(max_workers=2) as context:
 		working = context.storage.allocate(ProjOrder(4, 6, 8), np.float32, role="normalized")
 		working.array()[...] = values
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			working, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION,
-		))
+		)
 		captured = []
 		original = context.executor.submit_all
 
@@ -511,7 +512,7 @@ def test_bounded_process_child_mutation_is_visible_in_parent(assignment):
 	with PipelineRunContext(max_workers=2) as context:
 		working = context.storage.allocate(ProjOrder(4, 3, 5), np.float32, role="normalized")
 		working.array().fill(2)
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, _scan(theta=4, rows=3, columns=5), _recon(),
 			storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION, work_range=assignment,
@@ -534,6 +535,11 @@ def test_tiff_process_dispatch_passes_handles_not_slices(tmp_path, monkeypatch):
 			working, _scan(theta=2, rows=2, columns=4), _recon(tmp_path),
 			storage=context.storage, executor=context.executor,
 			domain=DataDomain.RECON,
+			dataset=TomoDataSet.from_range(
+				CTFov(2, 180, 1), ProjOrder(2, 2, 4), Y(2),
+				dtype=np.float32, angles=np.array([0, np.pi / 2]),
+			),
+			source_window=TomoWindow.from_bounds(ProjOrder(2, 2, 4), dtype=np.float32),
 		)
 		captured = []
 

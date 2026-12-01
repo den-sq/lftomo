@@ -106,8 +106,6 @@ class HelicalIndexRemapStage(Stage):
 		source_shape = state.working_array.shape
 		count = source_shape.Theta
 		y_size = source_shape.Y
-		if state.source_window is None:
-			raise RuntimeError("helical remap requires PipelineState.source_window")
 		shape, shifts, start, stop = self.output_geometry(
 			source_shape, self._pitch(state), state.source_window,
 		)

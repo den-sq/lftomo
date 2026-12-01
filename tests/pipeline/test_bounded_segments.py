@@ -19,6 +19,9 @@ from lftomo.pipeline.execution import run_bounded_sinogram_segment
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def scan_config(theta=12):
 	return Scan(
 		energy_keV=20, pixel_size_um=1, n_projections=theta, degrees_per_fov=180,
@@ -29,7 +32,7 @@ def scan_config(theta=12):
 
 
 def state(array, layout):
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
 		scan=scan_config(array.shape[0] if layout is ProjOrder else array.shape[1]),
 		recon=Recon(pipeline=[StageConfig(kind="test")]),

@@ -48,18 +48,7 @@ def _sinograms(state: PipelineState) -> tuple[np.ndarray, type]:
 
 
 def _angles(state: PipelineState, theta_count: int) -> np.ndarray:
-	angles = None
-	if state.dataset is not None and state.source_window is not None:
-		angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
-	if angles is None:
-		acquisition = state.scan.acquisition
-		angles = np.linspace(
-			np.deg2rad(acquisition.rotation_start_deg),
-			np.deg2rad(acquisition.rotation_end_deg),
-			theta_count,
-			endpoint=False,
-			dtype=np.float32,
-		)
+	angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
 	angles = np.asarray(angles, dtype=np.float32)
 	if angles.ndim != 1 or len(angles) != theta_count:
 		raise ValueError(f"center Stage requires {theta_count} one-dimensional projection angles")
@@ -123,8 +112,6 @@ class ManualCenterStage(Stage):
 			raise ValueError("center.manual expects a three-dimensional tomography array")
 		if self.params.tilt == 0:
 			return _store_center(state, self.params.value_px)
-		if state.source_window is None:
-			raise RuntimeError("center.manual tilt requires PipelineState.source_window")
 		rows = np.asarray([
 			state.source_window.source_index("Y", index)
 			for index in state.work_indices("Y")
@@ -200,8 +187,6 @@ class EntropyLocalCenterStage(Stage):
 		index = row_count // 2 if self.params.slice_index is None else self.params.slice_index
 		if not 0 <= index < row_count:
 			raise ValueError("center.entropy_local slice_index is outside the sinogram window")
-		if state.source_window is None:
-			raise RuntimeError("center.entropy_local requires PipelineState.source_window")
 		current_start = data.shape[layout.axis_of("X")] / 2 if self.params.start is None else self.params.start
 		angles = _angles(state, data.shape[layout.axis_of("Theta")])
 		window = state.source_window.with_pad()
@@ -401,8 +386,6 @@ class VoCenterStage(Stage):
 		local_rows = np.unique(np.linspace(0, row_count - 1, count).round().astype(int))
 		if len(local_rows) <= self.params.fit_degree:
 			raise ValueError("center.vo needs more sampled rows than the polynomial degree")
-		if state.source_window is None:
-			raise RuntimeError("center.vo tilt fit requires PipelineState.source_window")
 		window = state.source_window.with_pad()
 		source_rows = window.pos.Y + local_rows * window.step.Y
 		centers = np.asarray([
@@ -462,8 +445,6 @@ class VoCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		if state.source_window is None:
-			raise RuntimeError("center.vo requires PipelineState.source_window")
 		row_count = data.shape[layout.axis_of("Y")]
 		try:
 			if self.params.tilt_fit == "polynomial":

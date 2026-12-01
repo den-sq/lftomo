@@ -139,11 +139,11 @@ def test_stage_preserves_both_layouts_and_reports_coefficients_and_qc(tmp_path):
 		(ProjOrder, projections.copy()),
 		(SinoOrder, projections.transpose(1, 0, 2).copy()),
 	):
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			LocalArray(values, layout(*values.shape)), _scan(40, 52, 3), Recon.model_validate({"pipeline": []}),
 			artifacts={"calibration_bundle": ref}, backend=NumpyBackend(),
 			domain=DataDomain.RAW,
-		))
+		)
 		BeamBasisFitNormalizeStage(maximum_out_of_basis=1.1).run(state)
 		corrected = values if layout is ProjOrder else values.transpose(1, 0, 2)
 		assert np.quantile(np.abs(corrected - 1), 0.6) < 0.01
@@ -168,18 +168,18 @@ def test_gross_mask_contamination_is_caught_by_stage_qc(tmp_path):
 		"calibration_bundle": ref,
 		"air_mask": np.ones_like(beam, dtype=bool),
 	}
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		LocalArray(projection.copy(), ProjOrder(*projection.shape)), _scan(40, 52, 1), Recon.model_validate({"pipeline": []}),
 		artifacts=artifacts.copy(), backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	with pytest.raises(ValueError, match="failed QC"):
 		BeamBasisFitNormalizeStage().run(state)
-	diagnostic = attach_source_geometry(PipelineState(
+	diagnostic = attach_source_geometry(
 		LocalArray(projection.copy(), ProjOrder(*projection.shape)), _scan(40, 52, 1), Recon.model_validate({"pipeline": []}),
 		artifacts=artifacts.copy(), backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	BeamBasisFitNormalizeStage(fail_on_qc=False).run(diagnostic)
 	qc = diagnostic.artifacts["beam_basis_qc"]
 	assert qc["violating_projection_count"] == 1

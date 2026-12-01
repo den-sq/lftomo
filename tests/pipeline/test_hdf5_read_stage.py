@@ -22,19 +22,21 @@ from lftomo.util.mem import SharedNPArray
 from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, Y
 
 
-def _state(path, count, size, config):
+def _state(path, count, size, config, *, acquisition=None):
+	scan = Scan(
+		energy_keV=20,
+		pixel_size_um=1.0,
+		n_projections=count,
+		degrees_per_fov=180,
+		detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
+		acquisition=acquisition or Acquisition(n_projections=count, rotation_end_deg=180),
+		projections=HDF5DxchangeProjections(format="hdf5_dxchange", path=path),
+	)
+	dataset = resolve_streaming_plan([create_stage(config)], scan)
 	return PipelineState(
-		working_array=np.empty(0),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1.0,
-			n_projections=count,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
-			acquisition=Acquisition(n_projections=count, rotation_end_deg=180),
-			projections=HDF5DxchangeProjections(format="hdf5_dxchange", path=path),
-		),
+		working_array=np.empty(0), scan=scan,
 		recon=Recon(pipeline=[config]),
+		dataset=dataset, source_window=next(iter(dataset)),
 	)
 
 
@@ -47,9 +49,6 @@ def _write(path, data, calibration=True, **dataset_kwargs):
 
 
 def _run(state, *stages):
-	if state.dataset is None:
-		state.dataset = resolve_streaming_plan(stages, state.scan)
-		state.source_window = next(iter(state.dataset))
 	with PipelineRunContext() as context:
 		state.storage = context.storage
 		result = Pipeline(list(stages), backend=NumpyBackend()).run(state)
@@ -130,11 +129,10 @@ def test_raw_noise_uses_acquisition_slots_after_dropped_projections(tmp_path):
 	_write(dropped_path, data[indices])
 	config = StageConfig(kind="read", algorithm="hdf5_dxchange", params={"noise": {"seed": 48}})
 	full = _run(_state(full_path, count, size, config), create_stage(config))
-	state = _state(dropped_path, len(indices), size, config)
-	state.scan.acquisition = Acquisition(
+	state = _state(dropped_path, len(indices), size, config, acquisition=Acquisition(
 		n_projections=count, rotation_end_deg=180,
 		angle_source=ExplicitAngleSource(acquisition_indices=indices),
-	)
+	))
 	dropped = _run(state, create_stage(config))
 	np.testing.assert_array_equal(dropped.working_array, np.asarray(full.working_array)[indices])
 
@@ -251,7 +249,7 @@ def test_plan_time_probe_rejects_detector_header_mismatch(tmp_path):
 	config = StageConfig(kind="read", algorithm="hdf5_dxchange")
 
 	with pytest.raises(ValueError, match="declares projection shape.*source header"):
-		resolve_streaming_plan([create_stage(config)], _state(path, 2, 3, config).scan)
+		_state(path, 2, 3, config)
 
 
 def test_plan_time_probe_opens_the_source_once(tmp_path, monkeypatch):
@@ -266,9 +264,7 @@ def test_plan_time_probe_opens_the_source_once(tmp_path, monkeypatch):
 		return original_file(*args, **kwargs)
 
 	monkeypatch.setattr(h5py, "File", counted_file)
-	dataset = resolve_streaming_plan(
-		[create_stage(config)], _state(path, 2, 3, config).scan,
-	)
+	dataset = _state(path, 2, 3, config).dataset
 
 	assert len(opens) == 1
 	assert dataset.dtype == np.dtype(np.uint16)
@@ -316,12 +312,11 @@ def test_hdf5_stage_imports_explicit_angles_and_derives_indices(tmp_path):
 	with h5py.File(path, "a") as handle:
 		handle.create_dataset("exchange/theta", data=[0, 36, 108, 144])
 	config = StageConfig(kind="read", algorithm="hdf5_dxchange")
-	state = _state(path, count, size, config)
-	state.scan.acquisition = Acquisition(
+	state = _state(path, count, size, config, acquisition=Acquisition(
 		n_projections=5,
 		rotation_end_deg=180,
 		angle_source=HDF5AngleSource(),
-	)
+	))
 
 	result = _run(state, create_stage(config))
 

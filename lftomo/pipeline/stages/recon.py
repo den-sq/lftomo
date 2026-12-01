@@ -80,18 +80,7 @@ class GridrecStage(Stage):
 		)
 
 	def _angles(self, state: PipelineState, theta_count: int) -> np.ndarray:
-		angles = None
-		if state.dataset is not None and state.source_window is not None:
-			angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
-		if angles is None:
-			acquisition = state.scan.acquisition
-			angles = np.linspace(
-				np.deg2rad(acquisition.rotation_start_deg),
-				np.deg2rad(acquisition.rotation_end_deg),
-				theta_count,
-				endpoint=getattr(self.params, "angle_endpoint", False),
-				dtype=np.float32,
-			)
+		angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
 		angles = np.asarray(angles, dtype=np.float32)
 		if angles.ndim != 1 or len(angles) != theta_count:
 			raise ValueError(f"gridrec requires {theta_count} one-dimensional projection angles")
@@ -116,23 +105,16 @@ class GridrecStage(Stage):
 	def _input_view(
 		self, state: PipelineState, data: np.ndarray, layout, input_x: slice,
 	) -> tuple[np.ndarray, slice]:
-		input_y = (
-			slice(None) if state.source_window is None
-			else state.source_window.internal.axis_slice("Y")
-		)
+		input_y = state.source_window.internal.axis_slice("Y")
 		return data[layout.point_index(Y=input_y, X=input_x)], input_y
 
 	def output_geometry(
 		self, source_shape: ProjOrder | SinoOrder,
-		source_window: TomoWindow | None = None,
+		source_window: TomoWindow,
 	) -> tuple[ReconOrder, ReconOrder, slice, slice]:
 		"""Return allocation/output shapes and their input/output X views."""
 
-		if source_window is None:
-			width, input_offset = source_shape.X, 0
-		else:
-			width = source_window.recon_shape().X
-			input_offset = source_window.internal.axis_slice("X").start
+		width = source_window.recon_shape().X
 		edge_buffer_input = getattr(self.params, "edge_buffer_input", False)
 		edge_stop = width - self.params.edge_buffer_right
 		if self.params.edge_buffer_left >= edge_stop:
@@ -150,23 +132,15 @@ class GridrecStage(Stage):
 			output_start += (output_stop - output_start - self.params.output_width) // 2
 			output_stop = output_start + self.params.output_width
 
-		if source_window is None:
-			allocation = ReconOrder.of(
-				source_shape - X(input_start + width - input_stop)
-			)
-			output = allocation - X(allocation.X - output_stop + output_start)
-		else:
-			input_window = source_window.with_crop(
-				X(input_start), X(width - input_stop),
-			)
-			allocation = input_window.recon_shape()
-			output_window = input_window.with_crop(
-				X(output_start), X(input_window.shape.X - output_stop),
-			)
-			output = allocation - X(allocation.X - output_window.shape.X)
-		input_offset = (
-			0 if source_window is None else source_window.internal.axis_slice("X").start
+		input_window = source_window.with_crop(
+			X(input_start), X(width - input_stop),
 		)
+		allocation = input_window.recon_shape()
+		output_window = input_window.with_crop(
+			X(output_start), X(input_window.shape.X - output_stop),
+		)
+		output = allocation - X(allocation.X - output_window.shape.X)
+		input_offset = source_window.internal.axis_slice("X").start
 		return (
 			allocation, output,
 			slice(input_offset + input_start, input_offset + input_stop),

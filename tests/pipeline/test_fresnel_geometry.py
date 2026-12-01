@@ -17,7 +17,7 @@ from tests.sample_data import attach_source_geometry
 
 def _state():
 	data = np.full((3, 8, 8), 0.8, dtype=np.float32)
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(data, ProjOrder(*data.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -29,7 +29,7 @@ def _state():
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[]),
-	))
+	)
 
 
 def test_phase_filter_and_padding_derive_from_the_same_cone_geometry(monkeypatch):

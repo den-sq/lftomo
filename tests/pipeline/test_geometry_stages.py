@@ -17,7 +17,7 @@ from tests.sample_data import attach_source_geometry
 
 def _state(array, config, layout=SinoOrder):
 	shape = layout(*array.shape)
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, shape),
 		scan=Scan(
 			energy_keV=20,
@@ -29,7 +29,7 @@ def _state(array, config, layout=SinoOrder):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
-	))
+	)
 
 
 def test_skew_stage_rotates_each_projection(monkeypatch):

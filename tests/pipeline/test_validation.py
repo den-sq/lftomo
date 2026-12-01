@@ -22,6 +22,9 @@ from lftomo.pipeline import (
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def scan_config():
 	return Scan(
 		energy_keV=24,
@@ -50,7 +53,7 @@ class ContractStage(Stage):
 
 
 def state_for(backend=None):
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(np.zeros((3, 4, 5), dtype=np.float32), ProjOrder(3, 4, 5)),
 		scan=scan_config(),
 		recon=recon_config(),

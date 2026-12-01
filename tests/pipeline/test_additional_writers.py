@@ -14,7 +14,14 @@ from lftomo.util.shapes import ProjOrder, ReconOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
-def _state(array, config, output):
+def _state(array, config, output, *, dataset=None, source_window=None):
+	if dataset is None:
+		physical = ProjOrder(Theta=3, Y=array.shape[0], X=array.shape[2])
+		dataset = TomoDataSet.from_range(
+			CTFov(3, 180, 1), physical, Y(physical.Y), dtype=array.dtype,
+			angles=np.linspace(0, np.pi, 3, endpoint=False),
+		)
+		source_window = next(iter(dataset))
 	return PipelineState(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
 		scan=Scan(
@@ -27,20 +34,20 @@ def _state(array, config, output):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config], output_path=output),
+		dataset=dataset, source_window=source_window,
 	)
 
 
 def _streaming_state(array, config, output, *, start, total_rows):
-	state = _state(array, config, output)
 	physical = ProjOrder(Theta=1, Y=total_rows, X=array.shape[2])
-	state.dataset = TomoDataSet.from_range(
+	dataset = TomoDataSet.from_range(
 		CTFov(1, 180, 1), physical, Y.drange(0, total_rows, array.shape[0]),
 		dtype=array.dtype, angles=np.array([0], dtype=np.float32),
 	)
-	state.source_window = TomoWindow.from_bounds(
+	source_window = TomoWindow.from_bounds(
 		physical, y=(start, start + array.shape[0]), dtype=array.dtype,
 	)
-	return state
+	return _state(array, config, output, dataset=dataset, source_window=source_window)
 
 
 def test_hdf5_writer_writes_volume_and_records_output(tmp_path):
@@ -108,8 +115,7 @@ def test_npy_writer_streams_selected_rows_and_overwrites_only_when_requested(tmp
 	expected = np.arange(5 * 3 * 4, dtype=np.float32).reshape(5, 3, 4)
 	for window in dataset:
 		rows = dataset.full_window().packed_index(window, Y)[0]
-		state = _state(expected[rows], config, tmp_path)
-		state.dataset, state.source_window = dataset, window
+		state = _state(expected[rows], config, tmp_path, dataset=dataset, source_window=window)
 		stage.run(state)
 	path = tmp_path / "reconstruction.npy"
 	np.testing.assert_array_equal(np.load(path), expected)

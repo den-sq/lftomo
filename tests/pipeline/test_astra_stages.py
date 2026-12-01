@@ -20,8 +20,11 @@ ALGORITHMS = {
 }
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def _state(array, config, backend=None, layout=ProjOrder):
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
 		scan=Scan(
 			energy_keV=20,

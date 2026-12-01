@@ -67,19 +67,8 @@ def _dense_inputs(state: PipelineState) -> tuple[np.ndarray, np.ndarray, np.ndar
 		mask = np.broadcast_to(mask[:, None, None], volume.shape)
 	else:
 		mask = np.broadcast_to(mask, volume.shape)
-	angles = None
-	if state.dataset is not None and state.source_window is not None:
-		angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
-	if angles is None:
-		angles = np.linspace(
-			state.scan.acquisition.rotation_start_deg,
-			state.scan.acquisition.rotation_end_deg,
-			state.working_array.shape.Theta,
-			endpoint=False,
-			dtype=np.float32,
-		)
-	else:
-		angles = np.rad2deg(angles) if np.max(np.abs(angles)) <= 2 * np.pi + 0.1 else angles
+	angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
+	angles = np.rad2deg(angles) if np.max(np.abs(angles)) <= 2 * np.pi + 0.1 else angles
 	angles = np.asarray(angles, dtype=np.float32)
 	if angles.shape != (state.working_array.shape.Theta,):
 		raise ValueError("super-resolution angles must match the projection count")

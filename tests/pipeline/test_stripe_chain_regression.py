@@ -50,14 +50,15 @@ def _fixture(theta: int = 32, rows: int = 6, columns: int = 32) -> np.ndarray:
 	return data
 
 
-def _state(array: np.ndarray, layout: type) -> PipelineState:
+def _state(array: np.ndarray, layout: type, **geometry) -> PipelineState:
 	theta = array.shape[0] if layout is ProjOrder else array.shape[1]
 	rows = array.shape[1] if layout is ProjOrder else array.shape[0]
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
 		scan=_scan(theta, rows, array.shape[2]),
 		recon=Recon(pipeline=[StageConfig(kind="test")]),
 		domain=DataDomain.ATTENUATION,
+		**geometry,
 	)
 
 
@@ -220,13 +221,13 @@ def _managed_vo_chain(workers: int, *, source_geometry: bool = True):
 			ProjOrder(*projection.shape), np.float32, role="normalized",
 		)
 		working.array()[...] = projection
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, scan, _state(projection, ProjOrder).recon,
 			storage=context.storage, executor=context.executor,
 			domain=DataDomain.ATTENUATION,
+			y_start=7 if source_geometry else 0,
+			physical_y=11 if source_geometry else None,
 		)
-		if source_geometry:
-			attach_source_geometry(state, y_start=7, physical_y=11)
 		result = Pipeline(
 			stages, scan=scan, initial_layout=ProjOrder,
 			initial_domain=DataDomain.ATTENUATION, bounded_workers=workers,
@@ -252,7 +253,7 @@ def test_managed_vo_chain_allocates_row_indexed_work_once_and_matches_ndarray(so
 	actual, report, events, artifacts = _managed_vo_chain(2, source_geometry=source_geometry)
 	np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 	assert report == {
-		"scope": "window" if source_geometry else "whole_volume", "unit_axis": "Y", "units": 4,
+		"scope": "window", "unit_axis": "Y", "units": 4,
 		"buffers": [
 			{
 				"artifact_key": "_vo_float_work", "role": "vo_float_work",
@@ -313,10 +314,10 @@ def test_managed_theta_mirror_chain_matches_direct_arrays(layout):
 		working = context.storage.allocate(layout(*data.shape), data.dtype, role="normalized")
 		working.array()[...] = data
 		source = _state(data, layout)
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			working, source.scan, source.recon, storage=context.storage,
 			executor=context.executor, domain=DataDomain.ATTENUATION,
-		), y_start=7, physical_y=11)
+		y_start=7, physical_y=11)
 		result = _pipeline(stages, layout, workers=2).run(state)
 		np.testing.assert_array_equal(np.asarray(result.working_array), expected)
 

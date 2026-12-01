@@ -22,6 +22,9 @@ from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def _scan(theta=6, rows=3, columns=8):
 	return Scan(
 		energy_keV=20,
@@ -41,7 +44,7 @@ def _recon():
 
 def _state(array, *, storage=None, executor=None):
 	shape = np.asarray(array).shape
-	return PipelineState(
+	return attach_source_geometry(
 		array if isinstance(array, TypedBuffer) else LocalArray(array, ProjOrder(*shape)),
 		_scan(theta=shape[0], rows=shape[1], columns=shape[2]),
 		_recon(),

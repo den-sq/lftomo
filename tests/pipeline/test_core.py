@@ -8,6 +8,8 @@ from lftomo.pipeline import (
 	DaskArrayStub, DaskStubBackend, LocalArray, NumpyBackend, Pipeline, PipelineState, Stage, StageContract,
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+from tests.sample_data import attach_source_geometry
 
 
 def scan_config():
@@ -38,7 +40,7 @@ class EchoStage(Stage):
 
 
 def test_numpy_backend_runs_echo_pipeline():
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(np.zeros((3, 4, 5), dtype=np.float32), ProjOrder(3, 4, 5)),
 		scan=scan_config(),
 		recon=recon_config(),
@@ -59,7 +61,7 @@ def test_dask_stub_backend_wraps_without_distributed_or_materializing(monkeypatc
 		raise AssertionError("the echo pipeline must leave its lazy input unmaterialized")
 
 	monkeypatch.setattr(type(wrapped), "__array__", forbidden_materialization)
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(wrapped, ProjOrder(*array.shape)),
 		scan=scan_config(), recon=recon_config(), backend=backend,
 	)
@@ -74,7 +76,7 @@ def test_dask_stub_backend_wraps_without_distributed_or_materializing(monkeypatc
 
 def test_work_assignment_addresses_only_its_rows_and_survives_layout_change():
 	array = np.zeros((3, 5, 4), dtype=np.float32)
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(), recon=recon_config(),
 		work_range=Y.drange(1, 5, 2),
 	)
@@ -95,7 +97,7 @@ def test_work_assignment_addresses_only_its_rows_and_survives_layout_change():
 
 def test_unassigned_state_addresses_the_whole_buffer():
 	array = np.zeros((3, 5, 4), dtype=np.float32)
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(), recon=recon_config(),
 	)
 
@@ -111,7 +113,7 @@ def test_unassigned_state_addresses_the_whole_buffer():
 def test_work_assignment_rejects_ranges_that_cannot_safely_index_the_buffer(assignment):
 	array = np.zeros((3, 5, 4), dtype=np.float32)
 	with pytest.raises(ValueError, match="work_range"):
-		PipelineState(
+		attach_source_geometry(
 			working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(), recon=recon_config(),
 			work_range=assignment,
 		)
@@ -141,7 +143,36 @@ def test_local_buffer_rejects_a_shape_that_does_not_match_the_borrowed_array():
 
 
 def test_pipeline_state_requires_a_typed_nonempty_buffer_but_accepts_the_read_placeholder():
+	shape = ProjOrder(3, 5, 4)
+	dataset = TomoDataSet.from_range(
+		CTFov(3, 180, 1), shape, Y(5), dtype=np.float32,
+		angles=np.linspace(0, np.pi, 3, endpoint=False),
+	)
+	window = TomoWindow.from_bounds(shape, dtype=np.float32)
 	with pytest.raises(TypeError, match="TypedBuffer"):
-		PipelineState(np.zeros((3, 5, 4), dtype=np.float32), scan_config(), recon_config())
-	state = PipelineState(np.empty(0, dtype=np.float32), scan_config(), recon_config())
+		PipelineState(
+			np.zeros((3, 5, 4), dtype=np.float32), scan_config(), recon_config(),
+			dataset=dataset, source_window=window,
+		)
+	state = PipelineState(
+		np.empty(0, dtype=np.float32), scan_config(), recon_config(),
+		dataset=dataset, source_window=window,
+	)
 	assert state.layout is None
+
+
+@pytest.mark.parametrize("missing", ["dataset", "source_window", "both"])
+def test_pipeline_state_requires_dataset_and_source_window(missing):
+	shape = ProjOrder(3, 5, 4)
+	dataset = TomoDataSet.from_range(
+		CTFov(3, 180, 1), shape, Y(5), dtype=np.float32,
+		angles=np.linspace(0, np.pi, 3, endpoint=False),
+	)
+	window = TomoWindow.from_bounds(shape, dtype=np.float32)
+	with pytest.raises(TypeError, match="dataset and source_window"):
+		PipelineState(
+			LocalArray(np.zeros(shape.as_tuple(), dtype=np.float32), shape),
+			scan_config(), recon_config(),
+			dataset=None if missing in ("dataset", "both") else dataset,
+			source_window=None if missing in ("source_window", "both") else window,
+		)

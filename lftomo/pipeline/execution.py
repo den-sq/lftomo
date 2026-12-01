@@ -43,7 +43,7 @@ class _WorkerState:
 	artifacts: dict[str, Any]
 	backend: Any
 	dataset: Any
-	source_window: TomoWindow | None
+	source_window: TomoWindow
 	domain: Any
 
 
@@ -267,8 +267,6 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 		raise TypeError("phase.multimaterial requires NumPy tomography data")
 	if not np.issubdtype(state.working_array.dtype, np.floating):
 		raise TypeError("phase.multimaterial requires floating-point transmission")
-	if state.dataset is None or state.source_window is None:
-		raise ValueError("phase.multimaterial requires canonical source angles and window geometry")
 	angles = np.rad2deg(state.dataset.angles[state.source_window.axis_slice("Theta")])
 	if len(angles) != state.working_array.shape.Theta:
 		raise ValueError("phase.multimaterial projection count disagrees with source angles")
@@ -472,7 +470,7 @@ def _bounded_work_report(
 			"per_worker": request.per_worker,
 		})
 	return {
-		"scope": "window" if state.source_window is not None else "whole_volume",
+		"scope": "window",
 		"unit_axis": axis,
 		"units": getattr(state.working_array.shape, axis) if axis is not None else None,
 		"buffers": buffers,
@@ -821,8 +819,7 @@ class PipelineExecutor:
 			result = commit_output(
 				state, output, retire_as=None,
 			)
-			if state.source_window is not None:
-				result.source_window = stage.output_window(state.source_window)
+			result.source_window = stage.output_window(state.source_window)
 			result.artifacts["fused_layout_transition"] = {
 				"from": input_layout.__name__, "to": stage.target_layout.__name__,
 				"pad_x": stage.params.pad_x, "skew_degrees": stage.params.skew_degrees,
@@ -833,8 +830,6 @@ class PipelineExecutor:
 			if not stage.params.enabled:
 				return state
 			source_shape = state.working_array.shape
-			if state.source_window is None:
-				raise RuntimeError("helical remap requires PipelineState.source_window")
 			shape, shifts, start, stop = stage.output_geometry(
 				source_shape, stage._pitch(state), state.source_window,
 			)

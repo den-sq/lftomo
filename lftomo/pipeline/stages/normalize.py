@@ -38,8 +38,6 @@ def _normalization_output(state: PipelineState) -> tuple[object, np.ndarray]:
 	"""Return a work-dtype output while the raw input remains live."""
 
 	source = np.asarray(state.working_array)
-	if state.source_window is None:
-		raise RuntimeError("normalization requires PipelineState.source_window")
 	work_dtype = np.dtype(state.source_window.internal.dtype)
 	if state.storage is None and source.dtype == work_dtype:
 		return state.working_array, source
@@ -71,8 +69,6 @@ def _managed_flat_fields(state: PipelineState) -> np.ndarray:
 	# detector interval is explicit, infer one of the historical origins
 	# from Y extent so this consumer can derive the current padded-window view.
 	# Binding the array to a DataRef would remove this inference and offset code.
-	if state.source_window is None or state.dataset is None:
-		raise RuntimeError("flat-field slicing requires canonical source geometry")
 	source = state.source_window.with_pad(["Y"])
 	selection = state.dataset.full_window().with_pad(["Y"]).interval("Y")
 	if field_buffer.shape.Y == selection.length.Y:
@@ -156,8 +152,6 @@ class WeightedNormalizeStage(Stage):
 				"flat_fields must have shape (4, Y, X) matching the working array"
 			)
 
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		scope = TomoWindow.from_bounds(
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
@@ -211,8 +205,6 @@ def _tracking_fields(
 	ref = state.artifacts.get("calibration_bundle")
 	if isinstance(ref, CalibrationBundleRef):
 		bundle = CalibrationBundle.open(ref.manifest_path)
-		if state.source_window is None:
-			raise RuntimeError("calibration reads require PipelineState.source_window")
 		source_window = state.source_window.with_pad(["Y"])
 		start = source_window.pos.Y
 		stop = start + source_window.shape.Y
@@ -278,8 +270,6 @@ class BeamTrackingNormalizeStage(Stage):
 		pre_gain, post_gain, pre_dark, post_dark = _tracking_fields(
 			state, y_size, self.params.component_names,
 		)
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		projection_count = state.dataset.physical_shape.Theta
 		schedule = self.params.schedule
 		fit = None
@@ -349,8 +339,6 @@ class BeamKeyframesNormalizeStage(Stage):
 		output, data = _normalization_output(state)
 		layout = state.layout
 		y_size = data.shape[layout.axis_of("Y")]
-		if state.source_window is None:
-			raise RuntimeError(f"{self.name} requires PipelineState.source_window")
 		source_window = state.source_window.with_pad(["Y"])
 		start = source_window.pos.Y
 		stop = start + source_window.shape.Y
@@ -467,8 +455,6 @@ class BeamBasisFitNormalizeStage(Stage):
 		if descriptor.kind != "beam_basis" or descriptor.coordinate_frame != "beam":
 			raise ValueError("beam-basis component must have kind='beam_basis' in beam coordinates")
 		y_size = data.shape[layout.axis_of("Y")]
-		if state.source_window is None:
-			raise RuntimeError(f"{self.name} requires PipelineState.source_window")
 		source_window = state.source_window.with_pad(["Y"])
 		start = source_window.pos.Y
 		stop = start + source_window.shape.Y
@@ -592,8 +578,6 @@ class ThetaSwitchNormalizeStage(Stage):
 			raise ValueError("normalize.theta_switch expects a three-dimensional tomography array")
 		flats = _flat_fields(state, data, layout)
 		pre_gain, post_gain, pre_dark, post_dark = flats
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		total_count = state.dataset.physical_shape.Theta
 		for local_projection in state.work_indices("Theta"):
 			projection = state.source_window.source_index("Theta", local_projection)
@@ -643,8 +627,6 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 	pre_gain, post_gain, _pre_dark, _post_dark = _tracking_fields(
 		state, y_size, stage.params.component_names,
 	)
-	if state.source_window is None or state.dataset is None:
-		raise RuntimeError(f"{stage.name} requires canonical source geometry")
 	projection_count = state.dataset.physical_shape.Theta
 	assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
 	indices = assigned[np.unique(

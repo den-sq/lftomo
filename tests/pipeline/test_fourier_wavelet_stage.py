@@ -7,6 +7,9 @@ from lftomo.pipeline.stages import FourierWaveletStripeStage, STAGE_REGISTRY, cr
 from lftomo.util.shapes import SinoOrder
 
 
+from tests.sample_data import attach_source_geometry
+
+
 def test_registered_fourier_wavelet_stage_filters_tier1_striped_sinogram():
 	theta = np.linspace(0.8, 1.2, 32, dtype=np.float32)
 	x = np.linspace(0.9, 1.1, 32, dtype=np.float32)
@@ -16,7 +19,7 @@ def test_registered_fourier_wavelet_stage_filters_tier1_striped_sinogram():
 	config = StageConfig(kind="stripe", algorithm="fw", params={
 		"level": 2, "wname": "db2", "sigma": 2.0,
 	})
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(working, SinoOrder(*working.shape)),
 		scan=Scan(
 			energy_keV=20, pixel_size_um=1, n_projections=32, degrees_per_fov=180,

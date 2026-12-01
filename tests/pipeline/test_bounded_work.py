@@ -38,9 +38,10 @@ def test_segment_failure_removes_and_retires_every_allocated_request(monkeypatch
 	with PipelineRunContext(max_workers=1) as context:
 		shape = ProjOrder(4, 2, 6)
 		working = context.storage.allocate(shape, np.float32, role="input")
-		state = _state(np.zeros(shape.as_tuple(), np.float32), ProjOrder).with_array(working)
+		state = _state(
+			np.zeros(shape.as_tuple(), np.float32), ProjOrder, y_start=7, physical_y=9,
+		).with_array(working)
 		state.storage = context.storage
-		attach_source_geometry(state, y_start=7, physical_y=9)
 		stage = _RequestedWorkStage(fail=not fail_allocation)
 		if fail_allocation:
 			request, = stage.bounded_work_requests(BufferSpec.from_buffer(state.working_array))

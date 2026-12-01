@@ -18,7 +18,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import FileBackedNPArray, ManagedBuffer
-from lftomo.util.shapes import IntIter, ReconOrder, ReverseReconOrder, Y
+from lftomo.util.shapes import ReconOrder, ReverseReconOrder, Y
 
 
 _CLOUDVOLUME_RUNTIME_REQUIREMENT = RuntimeRequirement(
@@ -57,8 +57,6 @@ def _volume_output_region(state: PipelineState) -> tuple[ReconOrder, slice]:
 	"""Derive packed volume rows at the output-format boundary."""
 
 	shape = state.working_array.shape
-	if state.dataset is None or state.source_window is None:
-		return shape, slice(0, shape.Y)
 	full = state.dataset.full_window()
 	# Projection/canvas axes may change during reconstruction; only Y places
 	# reconstructed slices within the selected output volume.
@@ -115,10 +113,7 @@ class TIFFSlicesWriteStage(Stage):
 		output.mkdir(parents=True, exist_ok=True)
 		sample_id = self._sample_id(state)
 
-		rows = list(
-			state.source_window.int_iter("Y") if state.source_window is not None
-			else Y.drange(0, working.shape[0], 1).get_iter(IntIter)
-		)
+		rows = list(state.source_window.int_iter("Y"))
 		paths = []
 		for source_row in rows:
 			slice_index = self.params.slice_start + source_row
@@ -189,34 +184,22 @@ class HDF5VolumeWriteStage(Stage):
 			raise ValueError("write.hdf5_volume expects a (Y, Z, X) reconstruction array")
 		path = self._path(state)
 		path.parent.mkdir(parents=True, exist_ok=True)
-		if state.dataset is None or state.source_window is None:
-			if path.exists() and not self.params.overwrite:
-				raise FileExistsError(f"HDF5 output already exists: {path}")
-			with h5py.File(path, "w") as handle:
+		shape, rows = _volume_output_region(state)
+		first = rows.start == 0
+		if first and path.exists() and not self.params.overwrite:
+			raise FileExistsError(f"HDF5 output already exists: {path}")
+		mode = "w" if first else "r+"
+		with h5py.File(path, mode) as handle:
+			if first:
 				handle.create_dataset(
 					self.params.dataset,
-					data=data,
+					shape=shape.as_tuple(),
+					dtype=data.dtype,
 					compression=self.params.compression,
 					compression_opts=self.params.compression_opts if self.params.compression else None,
 					chunks=self.params.chunks,
 				)
-		else:
-			shape, rows = _volume_output_region(state)
-			first = rows.start == 0
-			if first and path.exists() and not self.params.overwrite:
-				raise FileExistsError(f"HDF5 output already exists: {path}")
-			mode = "w" if first else "r+"
-			with h5py.File(path, mode) as handle:
-				if first:
-					handle.create_dataset(
-						self.params.dataset,
-						shape=shape.as_tuple(),
-						dtype=data.dtype,
-						compression=self.params.compression,
-						compression_opts=self.params.compression_opts if self.params.compression else None,
-						chunks=self.params.chunks,
-					)
-				handle[self.params.dataset][rows] = data
+			handle[self.params.dataset][rows] = data
 		_record_outputs(state, [path])
 		return state
 

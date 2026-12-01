@@ -6,11 +6,18 @@ from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFS
 from lftomo.pipeline import LocalArray, NumpyBackend, Pipeline, PipelineState
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.util.io import np_convert
-from lftomo.util.shapes import ProjOrder, ReconOrder
-from lftomo.util.window import TomoWindow
+from lftomo.util.shapes import ProjOrder, ReconOrder, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
-def _state(array, output, config, sample_id="sample-a"):
+def _state(array, output, config, sample_id="sample-a", *, dataset=None, source_window=None):
+	if dataset is None:
+		physical = ProjOrder(Theta=3, Y=array.shape[0], X=array.shape[2])
+		dataset = TomoDataSet.from_range(
+			CTFov(3, 180, 1), physical, Y(physical.Y), dtype=array.dtype,
+			angles=np.linspace(0, np.pi, 3, endpoint=False),
+		)
+		source_window = next(iter(dataset))
 	return PipelineState(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
 		scan=Scan(
@@ -23,6 +30,7 @@ def _state(array, output, config, sample_id="sample-a"):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config], output_path=output, metadata={"sample_id": sample_id}),
+		dataset=dataset, source_window=source_window,
 	)
 
 
@@ -79,8 +87,7 @@ def test_tiff_write_stage_supports_integer_template_and_multiprocessing(tmp_path
 def test_tiff_writer_uses_global_source_window_y_position(tmp_path):
 	array = np.ones((2, 4, 5), dtype=np.float32)
 	config = StageConfig(kind="write", algorithm="tiff_slices")
-	state = _state(array, tmp_path, config)
-	state.source_window = TomoWindow(
+	window = TomoWindow(
 		ProjOrder(Theta=3, Y=4, X=5),
 		ProjOrder(Theta=0, Y=1, X=0),
 		ProjOrder(Theta=0, Y=11, X=0),
@@ -89,6 +96,12 @@ def test_tiff_writer_uses_global_source_window_y_position(tmp_path):
 		np.float32,
 		pad_after=ProjOrder(Theta=0, Y=1, X=0),
 	)
+	dataset = TomoDataSet.from_range(
+		CTFov(3, 180, 1), ProjOrder(Theta=3, Y=16, X=5), Y.drange(11, 15, 4),
+		dtype=np.uint16, angles=np.linspace(0, np.pi, 3, endpoint=False),
+		sample_step=ProjOrder(Theta=1, Y=2, X=1),
+	)
+	state = _state(array, tmp_path, config, dataset=dataset, source_window=window)
 
 	result = Pipeline([create_stage(config)]).run(state)
 

@@ -282,12 +282,14 @@ def validate_pipeline(
 				hidden=True,
 			))
 
-		output_buffer = stage_output_spec(
-			stage, input_buffer, scan, dataset=dataset, source_window=current_window,
-		)
-		allocation_buffer = stage_allocation_spec(
-			stage, input_buffer, output_buffer, source_window=current_window,
-		)
+		output_buffer = allocation_buffer = None
+		if dataset is not None and current_window is not None:
+			output_buffer = stage_output_spec(
+				stage, input_buffer, scan, dataset=dataset, source_window=current_window,
+			)
+			allocation_buffer = stage_allocation_spec(
+				stage, input_buffer, output_buffer, source_window=current_window,
+			)
 		output_role, retires_role = _transition_role(stage)
 		steps.append(PlanStep(
 			index=index, stage_name=stage.name,

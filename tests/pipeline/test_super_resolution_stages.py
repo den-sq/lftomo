@@ -7,14 +7,15 @@ import pytest
 
 import lftomo.pipeline.stages.super_resolve as super_resolve_module
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineRunContext, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline, PipelineRunContext
 from lftomo.pipeline.stages import DRHTStage, LDMStage, STAGE_REGISTRY, create_stage
 from lftomo.pipeline.stages.super_resolve import _DRHT_SCRATCH_NAMES
 from lftomo.util.shapes import SinoOrder
+from tests.sample_data import attach_source_geometry
 
 
 def _state(array, config, mask):
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,

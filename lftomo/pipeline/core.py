@@ -373,12 +373,14 @@ class PipelineState:
 	backend: Backend = field(default_factory=NumpyBackend)
 	storage: StorageBackend | None = None
 	executor: PipelineExecutor | None = None
-	dataset: TomoDataSet | None = None
-	source_window: TomoWindow | None = None
+	dataset: TomoDataSet = None
+	source_window: TomoWindow = None
 	domain: DataDomain | None = None
 	work_range: DataRange | None = None
 
 	def __post_init__(self):
+		if self.dataset is None or self.source_window is None:
+			raise TypeError("PipelineState requires dataset and source_window")
 		if not isinstance(self.working_array, TypedBuffer):
 			if np.asarray(self.working_array).size:
 				raise TypeError("non-empty working arrays require a TypedBuffer; wrap borrowed arrays in LocalArray")

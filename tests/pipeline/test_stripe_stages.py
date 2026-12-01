@@ -9,8 +9,8 @@ from lftomo.util.shapes import ProjOrder, SinoOrder
 from tests.sample_data import attach_source_geometry
 
 
-def _state(array, layout, config):
-	return PipelineState(
+def _state(array, layout, config, **geometry):
+	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
 		scan=Scan(
 			energy_keV=20, pixel_size_um=1,
@@ -22,6 +22,7 @@ def _state(array, layout, config):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
+		**geometry,
 	)
 
 
@@ -91,10 +92,9 @@ def test_public_sinogram_helper_copies_returned_values_into_managed_buffer(
 			ProjOrder(*values.shape), values.dtype, role="normalized",
 		)
 		working.array()[...] = values
-		state = _state(values, ProjOrder, config)
+		state = _state(values, ProjOrder, config, y_start=7, physical_y=10)
 		state.working_array = working
 		state.storage = context.storage
-		state = attach_source_geometry(state, y_start=7, physical_y=10)
 		events_before = context.storage.allocation_events
 		kernel = stage.run_sinogram
 

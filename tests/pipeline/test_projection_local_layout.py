@@ -39,15 +39,16 @@ def scan_config(n_projections=3, rows=2, columns=4):
 	)
 
 
-def state(array, layout, config=None):
+def state(array, layout, config=None, **geometry):
 	config = config or StageConfig(kind="test")
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
 		scan=scan_config(array.shape[0] if layout is ProjOrder else array.shape[1],
 			array.shape[1] if layout is ProjOrder else array.shape[0], array.shape[2]),
 		recon=Recon(pipeline=[config]),
 		domain=DataDomain.TRANSMISSION,
-	))
+		**geometry,
+	)
 
 
 @pytest.mark.parametrize("stage", [
@@ -100,9 +101,8 @@ def test_state_layout_drives_paganin_without_constructor_order():
 
 def test_serial_phase_processes_only_assigned_projections_once():
 	working = np.full((4, 2, 3), 0.5, dtype=np.float32)
-	current = state(working, ProjOrder)
-	attach_source_geometry(
-		current, theta_start=1, theta_stride=2, physical_theta=8,
+	current = state(
+		working, ProjOrder, theta_start=1, theta_stride=2, physical_theta=8,
 	)
 	current.work_range = Theta.drange(1, 4, 2)
 	expected = working.copy()
@@ -159,8 +159,7 @@ def test_zinger_respects_strided_assigned_projections_and_disabled_state(layout,
 	if enabled:
 		expected[1:4:2, 2, 3] = expected[1:4:2, 2, 2]
 	working = projection if layout is ProjOrder else projection.transpose(1, 0, 2).copy()
-	current = state(working, layout)
-	attach_source_geometry(current, theta_start=1, theta_stride=2, physical_theta=8)
+	current = state(working, layout, theta_start=1, theta_stride=2, physical_theta=8)
 	current.work_range = Theta.drange(1, 4, 2)
 
 	assert ZingerFilterStage(enabled=enabled).run(current) is current

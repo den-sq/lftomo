@@ -22,7 +22,8 @@ from lftomo.pipeline import BufferSpec, DataDomain, Pipeline, PipelineRunContext
 from lftomo.pipeline.stages import VoDeadStripeStage, VoLargeStripeStage, VoSortStripeStage
 from lftomo.pipeline.stages.stripe import VO_MEDIAN_PAD_WORK_ARTIFACT, _vo_work_planes
 from lftomo.prep.stripe import _remove_large_array, _remove_sort_array
-from lftomo.util.shapes import ProjOrder
+from lftomo.util.shapes import ProjOrder, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
 @dataclass(frozen=True)
@@ -213,6 +214,11 @@ def run(
 		state = PipelineState(
 			working, scan, recon, storage=context.storage, executor=context.executor,
 			domain=DataDomain.ATTENUATION,
+			dataset=TomoDataSet.from_range(
+				CTFov(scan.n_projections, 180, 1), working.shape, Y(working.shape.Y),
+				dtype=working.dtype, angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
+			),
+			source_window=TomoWindow.from_bounds(working.shape, dtype=working.dtype),
 		)
 		pipeline = Pipeline(
 			stages, scan=scan,
