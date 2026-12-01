@@ -67,6 +67,7 @@ class PadRequirement:
 	``fixed`` the before-side requirement and sets the after side explicitly.
 	``full_source_axes`` requests the complete physical source extent along those axes;
 	canonical windows clip the resulting padding at the source boundaries.
+	``future_pad`` holds the context required by later Stages in this segment.
 	"""
 
 	fixed: DataShape = field(default_factory=lambda: ProjOrder(0, 0, 0))
@@ -74,6 +75,9 @@ class PadRequirement:
 	phase_fft_y: bool = False
 	phase_fft_passes: int = 1
 	full_source_axes: tuple[str, ...] = ()
+	future_pad: tuple[ProjOrder, ProjOrder] = field(default_factory=lambda: (
+		ProjOrder(0, 0, 0), ProjOrder(0, 0, 0),
+	))
 
 	def __post_init__(self):
 		_canonical_pad(self.fixed)
@@ -92,7 +96,7 @@ class PadRequirement:
 		if self.phase_fft_y:
 			from lftomo.prep.phase import _phase_pad
 
-			dimension = int(getattr(input_shape, "Y"))
+			dimension = int(getattr(input_shape, "Y")) + self.future_pad[0].Y + self.future_pad[1].Y
 			phase_y = int(_phase_pad(
 				dimension,
 				float(scan.pixel_size_um) * 1e-4,

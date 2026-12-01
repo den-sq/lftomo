@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
@@ -234,14 +234,13 @@ def aligned_producer_window(selected: list[int] | tuple[int, ...], row_count: in
 
 
 def _run_phase_contrast_projection_order(
-		scan, recon, dataset: TomoDataSet,
+		scan, recon, dataset: TomoDataSet, stages,
 		selected: list[int], theta_batch_size: int,
 ) -> np.ndarray:
 	"""Execute AAA523 in bounded Theta batches backed by a projection-order memmap."""
 	if theta_batch_size < 1:
 		raise ValueError("Theta batch size must be positive")
 	configs = [config for config in recon.pipeline if config.kind != "write"]
-	stages = [create_stage(config) for config in configs]
 	source_window = dataset.full_window()
 	validate_pipeline(
 		stages, scan, NumpyBackend(),
@@ -381,16 +380,25 @@ def run_reference_archive(root: str | Path, producer: str,
 	)
 	source_window = dataset.full_window()
 	_resolve_flat_fields(scan, recon, source_window)
+	for stage, config in zip(
+		planning_stages, (config for config in recon.pipeline if config.kind != "write"), strict=True,
+	):
+		if config.kind == "read":
+			# Calibration resolution disables embedded fields after planning.
+			stage.params = stage.Params.model_validate(config.params)
+			stage.contract = replace(
+				type(stage).contract_for(stage.params), required_pad=stage.contract.required_pad,
+			)
 
 	if producer == "phase_contrast":
 		batch_size = theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))
 		generated = _run_phase_contrast_projection_order(
-			scan, recon, dataset, selected, batch_size,
+			scan, recon, dataset, planning_stages, selected, batch_size,
 		)
 		layout = "projection"
 	else:
 		configs = [config for config in recon.pipeline if config.kind != "write"]
-		stages = [create_stage(config) for config in configs]
+		stages = planning_stages
 		validate_pipeline(
 			stages, scan, NumpyBackend(),
 			dataset=dataset, source_window=source_window,

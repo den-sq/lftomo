@@ -2,6 +2,8 @@ import os
 import sys
 import time
 from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -215,12 +217,15 @@ def test_ndarray_bounded_segment_checks_cancellation_before_each_kernel():
 
 def test_engine_internal_core_budget_is_scoped_to_the_call(monkeypatch):
 	stage = VoCenterStage(ncore=7)
+	stage.contract = replace(stage.contract, required_pad=replace(
+		stage.contract.required_pad, future_pad=(ProjOrder(0, 1, 0), ProjOrder(0, 2, 0)),
+	))
 	original_params = stage.params
 	original_contract = stage.contract
 	seen = []
 
 	def capture(state):
-		seen.append(stage.params.ncore)
+		seen.append((stage.params.ncore, stage.contract.required_pad))
 		return state
 
 	monkeypatch.setattr(stage, "run", capture)
@@ -229,7 +234,9 @@ def test_engine_internal_core_budget_is_scoped_to_the_call(monkeypatch):
 		domain=DataDomain.TRANSMISSION,
 	)
 	PipelineExecutor(2).run_stage(state, stage)
-	assert seen == [2]
+	assert len(seen) == 1
+	assert seen[0][0] == 2
+	assert seen[0][1] is original_contract.required_pad
 	assert stage.params is original_params
 	assert stage.contract is original_contract
 	assert stage.params.ncore == 7
@@ -455,33 +462,87 @@ def test_process_beam_tracking_matches_serial_and_merges_qc():
 		assert "projection_count" not in result.artifacts["beam_tracking_qc"]
 
 
-@pytest.mark.parametrize("stage", [
-	LayoutConvertStage(target="sinogram", reason="dispatch parity"),
-	AffineSkewMovementStage(
+@pytest.mark.parametrize("stage, scoped", [
+	(LayoutConvertStage(target="sinogram", reason="dispatch parity"), False),
+	(AffineSkewMovementStage(
 		transition_to="sinogram", pad_x=1, skew_degrees=1.5,
 		movement_enabled=True, movement_x=0.25,
-	),
-	HelicalIndexRemapStage(
+	), False),
+	(AffineSkewMovementStage(
+		transition_to="sinogram", skew_degrees=1.5,
+		movement_enabled=True, movement_y=0.75, movement_x=0.25,
+	), True),
+	(HelicalIndexRemapStage(
 		pitch_px_per_projection=0.25, crop_valid=True,
-	),
+	), False),
 ])
 @pytest.mark.system
-def test_out_of_place_process_fills_match_serial_and_use_handles(stage, monkeypatch):
+def test_out_of_place_process_fills_match_serial_and_use_handles(stage, scoped, monkeypatch):
 	values = np.arange(4 * 6 * 8, dtype=np.float32).reshape(4, 6, 8)
 	scan = _scan(theta=4, rows=6, columns=8)
+	if scoped:
+		# Exact Fresnel propagation of translated Gaussian thickness maps.
+		with np.load(Path(__file__).parents[1] / "fixtures" / "phase_affine_reference.npz") as record:
+			values = record["transmission"].copy()
+		scan = _scan(theta=11, rows=200, columns=12)
 	expected_values = values.copy()
 	expected_input = attach_source_geometry(
 		LocalArray(expected_values, ProjOrder(*expected_values.shape)), scan, _recon(),
 		domain=DataDomain.TRANSMISSION,
+		theta_start=2 if scoped else 0, y_start=100 if scoped else 0,
+		physical_y=200 if scoped else 6,
 	)
+	if scoped:
+		import cv2
+		from scipy.ndimage import shift
+
+		window = expected_input.source_window.rescope(
+			pad=ProjOrder(0, 3, 0), pad_after=ProjOrder(0, 4, 0),
+		)
+		expected_input.source_window = window
+		future = (ProjOrder(0, 1, 0), ProjOrder(0, 2, 0))
+		stage.contract = replace(stage.contract, required_pad=replace(
+			stage.contract.required_pad, future_pad=future,
+		))
+		own = stage.contract.required_pad.resolve(
+			scan, expected_input.dataset.step_shape,
+			physical_shape=expected_input.dataset.physical_shape,
+		)
+		zero = ProjOrder(0, 0, 0)
+		writes = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
+		)
+		reads = writes.rescope(
+			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		)
+		# The reference transforms only the declared input, then publishes only
+		# its output rows; a serial/process parity check alone misses a shared bug.
+		reference = values.transpose(1, 0, 2).copy()
+		for projection, source_projection in enumerate(window.with_pad().int_iter("Theta")):
+			image = values[projection, reads.internal.axis_slice("Y"), :]
+			fraction = source_projection / expected_input.dataset.physical_shape.Theta
+			image = shift(image, (0.75 * fraction, 0.25 * fraction),
+				order=3, mode="constant", cval=0.0)
+			matrix = cv2.getRotationMatrix2D((reads.shape.X / 2, reads.shape.Y / 2), 1.5, 1.0)
+			image = cv2.warpAffine(image, matrix, (reads.shape.X, reads.shape.Y), flags=cv2.INTER_CUBIC)
+			reference[writes.internal.axis_slice("Y"), projection] = image[
+				writes.pos.Y - reads.pos.Y:writes.pos.Y - reads.pos.Y + writes.shape.Y,
+			]
 	expected = stage.run(expected_input)
+	if scoped:
+		np.testing.assert_array_equal(np.asarray(expected.working_array), reference)
 	with PipelineRunContext(max_workers=2) as context:
-		working = context.storage.allocate(ProjOrder(4, 6, 8), np.float32, role="normalized")
+		working = context.storage.allocate(ProjOrder(*values.shape), np.float32, role="normalized")
 		working.array()[...] = values
 		state = attach_source_geometry(
 			working, scan, _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION,
 		)
+		if scoped:
+			state.dataset = expected_input.dataset
+			state.source_window = window
 		captured = []
 		original = context.executor.submit_all
 
@@ -493,6 +554,7 @@ def test_out_of_place_process_fills_match_serial_and_use_handles(stage, monkeypa
 		monkeypatch.setattr(context.executor, "submit_all", inspect)
 		result = context.executor.run_stage(state, stage)
 		assert isinstance(result.working_array, ManagedBuffer)
+		assert captured
 		assert all(isinstance(task[0], ManagedBuffer) for task in captured)
 		assert all(isinstance(task[1], ManagedBuffer) for task in captured)
 		if isinstance(stage, (LayoutConvertStage, HelicalIndexRemapStage)):
@@ -501,6 +563,8 @@ def test_out_of_place_process_fills_match_serial_and_use_handles(stage, monkeypa
 		np.testing.assert_allclose(
 			np.asarray(result.working_array), np.asarray(expected.working_array),
 		)
+		if scoped:
+			np.testing.assert_array_equal(np.asarray(result.working_array), reference)
 		assert result.source_window.pos == expected.source_window.pos
 		assert result.source_window.shape == expected.source_window.shape
 

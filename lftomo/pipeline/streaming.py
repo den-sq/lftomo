@@ -145,7 +145,7 @@ def _dataset_for_axis(
 	multiple = window_samples < getattr(selected_samples, axis)
 	sensitive = []
 	seen_sensitive = set()
-	for stage in stages:
+	for stage in reversed(stages):
 		if not whole_direction_preferences and stage.contract.required_window_axis not in (None, axis):
 			raise WindowPlanError(
 				f"{stage.name} requires window axis {stage.contract.required_window_axis}, "
@@ -153,7 +153,8 @@ def _dataset_for_axis(
 			)
 		if multiple and stage.contract.window_axes and axis not in stage.contract.window_axes:
 			raise WindowPlanError(f"{stage.name} does not support {axis} windows")
-		requirement = stage.contract.required_pad
+		requirement = replace(stage.contract.required_pad, future_pad=(pad_before, pad_after))
+		stage.contract = replace(stage.contract, required_pad=requirement)
 		# A selected detector interval remains an ROI even when it is not split
 		# in Y. Its phase context must come from real neighboring detector rows.
 		stage_before, stage_after = requirement.resolve(
@@ -178,6 +179,7 @@ def _dataset_for_axis(
 	pad_before = ProjOrder.param_max(pad_before, extra, _canonical_pad(selected.pad_before))
 	pad_after = ProjOrder.param_max(pad_after, extra_after, _canonical_pad(selected.pad_after))
 	if sensitive:
+		sensitive.reverse()
 		message = (
 			"Extent-sensitive windowed Stages use fixed window+padding parity, "
 			"not whole-volume equivalence: " + ", ".join(sensitive)

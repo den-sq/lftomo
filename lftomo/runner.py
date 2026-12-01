@@ -976,11 +976,11 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 				),
 			),)
 		planned.append((
-			run, concrete, resolved_document, run_scan, segments,
+			run, concrete, resolved_document, run_scan, segments, planning_stages,
 		))
 	estimates = [
 		_estimated_output_bytes(concrete, segments[-1].dataset)
-		for _run, concrete, _document, _scan, segments in planned
+		for _run, concrete, _document, _scan, segments, _stages in planned
 	]
 	total_output = sum(estimates)
 	limit = recon.candidate_limits.max_estimated_output_bytes
@@ -992,7 +992,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		)
 	prepared = []
 	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
-	for run, concrete, resolved_document, run_scan, segments in planned:
+	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
@@ -1010,6 +1010,8 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		if resolution.compatibility is not None:
 			initial_artifacts["calibration_compatibility"] = resolution.compatibility
 		stages = [create_stage(config) for config in concrete.pipeline]
+		for stage, planned_stage in zip(stages, planning_stages, strict=True):
+			stage.contract = replace(stage.contract, required_pad=planned_stage.contract.required_pad)
 		# Validate every selected complete structure before the first projection
 		# Stage runs. Candidate N cannot fail contract validation after candidate
 		# N-1 has already produced output.

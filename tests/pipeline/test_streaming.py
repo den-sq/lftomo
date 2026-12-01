@@ -80,6 +80,11 @@ def test_stage_and_operator_padding_compose_into_the_canonical_dataset():
 	assert dataset.step == Y(3)
 	assert dataset.pad_before == ProjOrder(Theta=0, Y=7, X=4)
 	assert dataset.pad_after == ProjOrder(Theta=0, Y=7, X=4)
+	assert [stage.contract.required_pad.future_pad for stage in stages] == [
+		(ProjOrder(0, 5, 2), ProjOrder(0, 5, 2)),
+		(ProjOrder(0, 3, 0), ProjOrder(0, 3, 0)),
+		(ProjOrder(0, 0, 0), ProjOrder(0, 0, 0)),
+	]
 
 	user_dataset = resolve_streaming_plan(
 		stages, _scan(), WindowConfig(rows=3, extra_pad=Y(10)),
@@ -126,13 +131,16 @@ def test_supplied_selection_preserves_sampling_and_realized_padding(segmented):
 	assert all(item.pad_before.Y == 2 and item.pad_after.Y == 4 for item in windows)
 
 
-def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog):
+@pytest.mark.parametrize("future", [0, 10])
+def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog, future):
 	scan = _scan(rows=32)
+	stages = [PaganinFilterStage(), MovementCorrectStage(y=future), NegativeLogStage()]
 	dataset = resolve_streaming_plan(
-		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=8),
+		stages, scan, WindowConfig(rows=8),
 	)
-	assert dataset.pad_before.Y == _phase_pad(8, 1e-4, 10, 20)
-	assert dataset.pad_after.Y == _phase_pad(8, 1e-4, 10, 20)
+	assert stages[0].contract.required_pad.future_pad == (ProjOrder(0, future, 0),) * 2
+	assert dataset.pad_before.Y == future + _phase_pad(8 + 2 * future, 1e-4, 10, 20)
+	assert dataset.pad_after.Y == future + _phase_pad(8 + 2 * future, 1e-4, 10, 20)
 	assert "phase.paganin_filter" in caplog.text
 	assert "whole-volume equivalence" in caplog.text
 

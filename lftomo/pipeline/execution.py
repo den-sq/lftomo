@@ -533,11 +533,10 @@ def run_affine_fill_kernel(
 
 	source_values = source.array()
 	target_values = target.array()
-	row_count = source.shape.Y
 	for projection in work_range.get_iter(IntIter):
 		image = source_values[type(source.shape).point_index(Theta=projection)]
 		transform_affine_projection(
-			stage, image, payload.source_window, projection, payload.dataset.physical_shape, row_count,
+			stage, image, payload.source_window, projection, payload.dataset.physical_shape,
 			target=target_values[type(target.shape).point_index(Theta=projection)],
 		)
 
@@ -873,7 +872,9 @@ class PipelineExecutor:
 			stage.params = original_params.model_copy(update={
 				"ncore": min(self.max_workers, original_params.ncore or budget),
 			})
-			stage.contract = type(stage).contract_for(stage.params)
+			stage.contract = replace(
+				type(stage).contract_for(stage.params), required_pad=original_contract.required_pad,
+			)
 		try:
 			return stage.run(state)
 		finally:
