@@ -31,6 +31,7 @@ from lftomo.pipeline import (
 	Stage,
 	StageObserver,
 )
+from lftomo.pipeline.core import RUN_ARTIFACTS
 from lftomo.pipeline.domains import DataDomain
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, TypedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
@@ -875,10 +876,23 @@ class PrefixCacheStore:
 				artifact_files[name] = relative
 				artifact_sha256[name] = _sha256_file(path)
 				artifact_bytes[name] = path.stat().st_size
+			# Run artifacts are derived inputs that their building Stage reads and
+			# rebuilds from its signature; undeclared ones are not snapshot state.
+			dropped = {
+				name for name in state.artifacts.get(RUN_ARTIFACTS, ())
+				if name not in artifact_files
+			}
+			dropped |= {f"{name}_signature" for name in dropped}
 			ordinary_artifacts = {
 				key: value for key, value in state.artifacts.items()
-				if key not in artifact_files
+				if key not in artifact_files and key not in dropped
 			}
+			if RUN_ARTIFACTS in ordinary_artifacts:
+				kept = tuple(name for name in ordinary_artifacts[RUN_ARTIFACTS] if name in artifact_files)
+				if kept:
+					ordinary_artifacts[RUN_ARTIFACTS] = kept
+				else:
+					del ordinary_artifacts[RUN_ARTIFACTS]
 			uncontracted = _managed_buffers(ordinary_artifacts)
 			if uncontracted:
 				raise PrefixCacheError(

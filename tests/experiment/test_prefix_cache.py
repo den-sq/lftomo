@@ -575,6 +575,72 @@ def test_declared_large_artifact_uses_mutability_aware_managed_handles(tmp_path)
 		manifest["artifact_files"]["large_mask"]).is_file()
 
 
+class RunArtifactStage(Stage):
+	name = "test.run_artifact"
+	contract = StageContract(
+		accepts=(ProjOrder,), produces=PRESERVE, accepts_domain=(DataDomain.TRANSMISSION,),
+		produces_domain=PRESERVE, mutates_input=True, cacheable_prefix=True,
+	)
+
+	def run(self, state):
+		from lftomo.pipeline.core import run_artifact
+
+		data = np.asarray(state.working_array)
+		kernel = run_artifact(
+			state, "test_kernel", ("test", data.shape), ProjOrder(*data.shape), np.float32,
+			lambda out: out.fill(2),
+		)
+		data *= kernel
+		return state
+
+
+class ShiftTailStage(Stage):
+	name = "test.shift_tail"
+	contract = StageContract(
+		accepts=(ProjOrder,), produces=PRESERVE, accepts_domain=(DataDomain.TRANSMISSION,),
+		produces_domain=PRESERVE, mutates_input=True, cacheable_prefix=True,
+	)
+
+	def __init__(self, shift):
+		self.shift = shift
+
+	def run(self, state):
+		np.asarray(state.working_array)[:] += self.shift
+		return state
+
+
+def test_run_artifacts_are_left_out_of_snapshots_so_the_prefix_is_cached(tmp_path):
+	values = np.arange(24, dtype=np.float32).reshape(2, 3, 4) + 1
+	shared = config("kernel", "run-artifact")
+	candidates = tuple(PrefixPlanningCandidate(
+		candidate_id=name, configs=(shared, config("tail", name)),
+		stages=(RunArtifactStage(), ShiftTailStage(shift)),
+		share_identity={"dataset": "run-artifact"}, estimated_snapshot_bytes=values.nbytes,
+	) for name, shift in (("first", 1), ("second", 2)))
+	policy = enabled_policy(tmp_path)
+	plan = plan_common_prefixes(candidates, policy)
+	executor = PrefixCachingPipelineExecutor(policy)
+
+	with PipelineRunContext(max_workers=1) as context:
+		events = []
+		for shift, candidate, decision in zip((1, 2), candidates, plan.decisions, strict=True):
+			initial = state(candidate.configs)
+			initial.working_array = LocalArray(values.copy(), ProjOrder(*values.shape))
+			initial.domain = DataDomain.TRANSMISSION
+			initial.storage = context.storage
+			initial.executor = context.executor
+			result, event = executor.execute(
+				decision, initial, candidate.stages, candidate.configs,
+				runtime_identity=candidate.share_identity,
+			)
+			events.append(event.status)
+			np.testing.assert_array_equal(np.asarray(result.working_array), values * 2 + shift)
+
+	assert events == ["miss", "hit"]
+	manifest = json.loads(next((policy.scratch / "entries").glob("*/*/manifest.json")).read_text())
+	assert manifest["artifact_files"] == {}
+
+
 def test_cache_pin_blocks_alias_while_prefix_operation_retains_source(tmp_path):
 	values = np.arange(128, dtype=np.uint16).reshape(2, 8, 8)
 	entered = threading.Event()
