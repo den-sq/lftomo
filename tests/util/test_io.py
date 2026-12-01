@@ -257,14 +257,15 @@ def test_file_loader():
 	fl.close()
 
 
-def test_npy_selection_reads_and_writes_match_numpy_indexing(tmp_path):
+@pytest.mark.parametrize(("y_pad", "x_pad"), [(0, 0), (2, 0), (0, 2), (2, 2)])
+def test_npy_selection_reads_and_writes_match_numpy_indexing(tmp_path, y_pad, x_pad):
 	from lftomo.storage import FileBackedNPArray
 	from lftomo.util.io import distribute_npy_read, distribute_npy_write
 
 	values = np.arange(5 * 6 * 7, dtype=np.float32).reshape(5, 6, 7)
 	intermediate = FileBackedNPArray.create(tmp_path / "intermediate.npy", ProjOrder(5, 6, 7), np.float32)
 	window = SharedNPArray("NpySelectionWindow", ProjOrder(5, 4, 7), np.float32, allocate=True)
-	gathered = SharedNPArray("NpySelectionGather", ProjOrder(5, 3, 7), np.float32, allocate=True)
+	gathered = SharedNPArray("NpySelectionGather", ProjOrder(5, 3 + 2 * y_pad, 7 + 2 * x_pad), np.float32, allocate=True)
 	try:
 		window.array()[...] = values[:, 1:5]
 		# Publish the window's core rows 1..3 into file rows 2..4, then gather them back.
@@ -274,8 +275,12 @@ def test_npy_selection_reads_and_writes_match_numpy_indexing(tmp_path):
 		expected = np.zeros_like(values)
 		expected[:, 2:5] = values[:, 2:5]
 		np.testing.assert_array_equal(np.load(intermediate.path), expected)
-		assert distribute_npy_read(intermediate, file_index, gathered) == runs
-		np.testing.assert_array_equal(gathered.array(), expected[:, 2:5])
+		gathered.array().fill(-1)
+		target_index = ProjOrder.point_index(Y=slice(y_pad, y_pad + 3), X=slice(x_pad, x_pad + 7))
+		assert distribute_npy_read(intermediate, file_index, gathered, target_index) == runs
+		expected_gathered = np.full(gathered.shape.as_tuple(), -1, dtype=np.float32)
+		expected_gathered[target_index] = expected[:, 2:5]
+		np.testing.assert_array_equal(gathered.array(), expected_gathered)
 
 		# Partial columns are not one run per projection; they go through the mapping.
 		partial = (slice(0, 5, 1), slice(0, 2, 1), slice(0, 6, 1))

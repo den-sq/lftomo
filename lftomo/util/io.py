@@ -141,6 +141,7 @@ def bytewrite_helper(source: memoryview, image: PathLike, source_offset: int, ta
 
 def selection_runs(
 	index: tuple[slice, ...], *, shape: DataShape, dtype: np.dtype, offset: int = 0,
+	split_rows: bool = False,
 ) -> list[tuple[int, int]] | None:
 	"""Return ``(address, bytes)`` for each outermost-axis sample of a basic selection.
 
@@ -149,32 +150,44 @@ def selection_runs(
 	selection keeps the innermost axis whole and steps the middle axis by one,
 	as a row window of a Theta-major intermediate does. Otherwise, as with
 	partial columns, strided rows or Theta in the middle, this returns None.
+	``split_rows`` instead returns each contiguous inner-axis segment separately,
+	for scattering into a padded destination without changing source eligibility.
 	"""
 
 	names = shape.names
 	outer, middle, inner = (
 		range(*part.indices(getattr(shape, name))) for part, name in zip(index, names, strict=True)
 	)
-	if inner != range(getattr(shape, names[2])) or middle.step != 1:
+	if middle.step != 1 or (not split_rows and inner != range(getattr(shape, names[2]))):
+		return None
+	if split_rows and inner.step != 1:
 		return None
 	stride = shape.stride(np.dtype(dtype))
 	axis = {name: next(s for s in DataShape.__subclasses__() if s.names == (name,)) for name in names[:2]}
 	rows = axis[names[1]].drange(middle.start, middle.stop, 1)
 	base = _address(axis[names[0]].drange(outer.start, outer.start + 1, 1), offset=offset, stride=stride)
+	step = outer.step * getattr(stride, names[0])
+	if split_rows:
+		first = _address(rows, offset=base, stride=stride) + inner.start * getattr(stride, names[2])
+		size = len(inner) * getattr(stride, names[2])
+		return [
+			(first + sample * step + row * getattr(stride, names[1]), size)
+			for sample in range(len(outer)) for row in range(len(middle))
+		]
 	first, size = _contiguous_address(rows, offset=base, shape=shape, stride=stride)
 	# _contiguous_address breaks runs at Theta, so a Theta-middle layout yields single rows.
 	if size != len(middle) * getattr(stride, names[1]):
 		return None
 	# Building iterators per sample costs 40 ms for 1969 projections; samples
 	# are evenly spaced, so the rest follow from the first.
-	step = outer.step * getattr(stride, names[0])
 	return [(first + index * step, size) for index in range(len(outer))]
 
 
 def distribute_npy_read(
-	intermediate: FileBackedNPArray, index: tuple[slice, ...], target, thread_max: int = 8,
+	intermediate: FileBackedNPArray, index: tuple[slice, ...], target, target_index: tuple[slice, ...],
+	thread_max: int = 8,
 ) -> list[tuple[int, int]] | None:
-	"""Read a selection of an NPY-backed buffer into a whole target with positioned reads.
+	"""Read an NPY selection into a selection of a contiguous target with positioned reads.
 
 	Faulting a strided window of a large file through a mapping reads one page
 	at a time: a 16-row window of the Theta-major B10 intermediate took 16 to
@@ -184,22 +197,33 @@ def distribute_npy_read(
 	"""
 
 	runs = selection_runs(index, shape=intermediate.shape, dtype=intermediate.dtype, offset=intermediate.data_offset)
-	if runs is None:
+	targets = selection_runs(target_index, shape=target.shape, dtype=target.dtype)
+	if runs is not None and targets is None:
+		targets = selection_runs(target_index, shape=target.shape, dtype=target.dtype, split_rows=True)
+	if runs is None or targets is None:
 		view = intermediate[index]
 		try:
-			buffer_view(target)[...] = view.array()
+			buffer_view(target)[target_index] = view.array()
 		finally:
 			view.close()
 		return None
-	targets = selection_runs(
-		tuple(slice(None) for _ in target.shape.names), shape=target.shape, dtype=target.dtype,
-	)
+	if len(targets) < len(runs) or len(targets) % len(runs):
+		raise ValueError("NPY source and target selections have incompatible run counts")
+	rows_per_run = len(targets) // len(runs)
 	buffer = byte_buffer(target)
+	calls = []
+	for sample, (address, size) in enumerate(runs):
+		destinations = targets[sample * rows_per_run:(sample + 1) * rows_per_run]
+		row_size = destinations[0][1]
+		if size != rows_per_run * row_size:
+			raise ValueError("NPY source and target selections have incompatible run sizes")
+		calls.append((
+			buffer, intermediate.path, address,
+			destinations[0][0] if rows_per_run == 1 else [destination for destination, _ in destinations],
+			row_size,
+		))
 	with ThreadPool(min(thread_max, len(runs))) as pool:
-		pool.starmap(byteread_helper, [
-			(buffer, intermediate.path, address, destination, size)
-			for (address, size), (destination, _size) in zip(runs, targets, strict=True)
-		])
+		pool.starmap(byteread_helper, calls)
 	return runs
 
 
@@ -265,7 +289,7 @@ def _tiff_read_geometry(
 		raise ValueError("TIFF dtype changed after the plan-time metadata probe")
 	if window.pos + window.shape > physical_shape:
 		raise ValueError("TIFF source shape changed after the plan-time metadata probe")
-	expected = window.frange.length.to(layout)
+	expected = window.with_pad().frange.length.to(layout)
 	if target_mem.shape != expected or target_mem.dtype != dtype:
 		raise ValueError(
 			f"target must have shape {expected} and dtype {dtype}, "
@@ -275,7 +299,8 @@ def _tiff_read_geometry(
 	target_stride = expected.stride(dtype)
 	y = window.axis_slice("Y")
 	source_rows = Y.drange(y.start, y.stop, y.step)
-	target_rows = Y.drange(0, expected.Y, 1)
+	y = window.internal.axis_slice("Y")
+	target_rows = Y.drange(y.start, y.stop, y.step)
 	return sources, source_stride, target_stride, source_rows, target_rows
 
 

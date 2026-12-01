@@ -389,7 +389,7 @@ def test_dataset_keeps_physical_shape_separate_from_output_range():
 	]
 
 
-def test_dataset_clips_padding_only_at_physical_boundaries():
+def test_dataset_retains_y_padding_at_physical_boundaries():
 	dataset = TomoDataSet.from_range(
 		CTFov(4, 180, 1), ProjOrder(Theta=4, Y=1000, X=6),
 		Y.drange(0, 1000, 400), dtype=np.uint16, work_dtype=np.float32,
@@ -400,21 +400,26 @@ def test_dataset_clips_padding_only_at_physical_boundaries():
 	first, middle, final = windows
 
 	assert (first.pos.Y, first.shape.Y) == (0, 400)
-	assert (first.pad_before.Y, first.pad_after.Y) == (0, 10)
-	assert first.with_pad(["Y"]).index[1] == slice(0, 410, 1)
-	assert first.internal.index[1] == slice(0, 400, 1)
+	assert (first.pad_before.Y, first.pad_after.Y) == (10, 10)
+	assert first.with_pad(["Y"]).index[1] == slice(-10, 410, 1)
+	assert first.internal.index[1] == slice(10, 410, 1)
 
 	assert (middle.pos.Y, middle.shape.Y) == (400, 400)
 	assert (middle.pad_before.Y, middle.pad_after.Y) == (10, 10)
 	assert middle.with_pad(["Y"]).index[1] == slice(390, 810, 1)
 
 	assert (final.pos.Y, final.shape.Y) == (800, 200)
-	assert (final.pad_before.Y, final.pad_after.Y) == (10, 0)
-	assert final.with_pad(["Y"]).index[1] == slice(790, 1000, 1)
+	assert (final.pad_before.Y, final.pad_after.Y) == (10, 10)
+	assert final.with_pad(["Y"]).index[1] == slice(790, 1010, 1)
 	assert final.internal.index[1] == slice(10, 210, 1)
+	first = next(dataset.iter_with(wsize=Y(24), pad=Y(12)))
+	assert first.index[1] == slice(0, 24, 1)
+	assert first.internal.index[1] == slice(12, 36, 1)
+	assert first.with_pad().index[1] == slice(-12, 36, 1)
+	assert first.internal.with_pad().index[1] == slice(0, 48, 1)
 
 
-def test_nondivisible_selected_edge_keeps_short_output_when_padding_clips():
+def test_nondivisible_selected_edge_keeps_short_output_with_retained_padding():
 	dataset = TomoDataSet.from_range(
 		CTFov(4, 180, 1), ProjOrder(Theta=4, Y=1000, X=6),
 		Y.drange(100, 1000, 400), dtype=np.uint16, work_dtype=np.float32,
@@ -424,9 +429,9 @@ def test_nondivisible_selected_edge_keeps_short_output_when_padding_clips():
 	final = list(dataset.iter_with(wsize=Y(400), pad=Y(10)))[-1]
 
 	assert (final.pos.Y, final.shape.Y) == (900, 100)
-	assert (final.pad_before.Y, final.pad_after.Y) == (10, 0)
+	assert (final.pad_before.Y, final.pad_after.Y) == (10, 10)
 	assert final.index[1] == slice(900, 1000, 1)
-	assert final.with_pad(["Y"]).index[1] == slice(890, 1000, 1)
+	assert final.with_pad(["Y"]).index[1] == slice(890, 1010, 1)
 	assert final.internal.index[1] == slice(10, 110, 1)
 
 

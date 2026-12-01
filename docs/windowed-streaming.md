@@ -29,12 +29,14 @@ Enabled slope `phase.paganin` / `phase.paganin_filter` and BAC / BAC correction
 prefer `Theta`. Thus read → normalize → slope Paganin (or BAC) → stripe → recon
 runs as Y → Theta → Y sweeps. Theta windows contain the complete selected
 detector height and width plus the phase filter's real source context. A row
-selection is an output region of interest: phase reads real neighboring rows
-up to its declared padding, clipped at physical detector edges. Paganin uses
-the larger of the Fresnel geometry count and three material-decay lengths on
-each side; BAC uses three decay lengths on each side. The total transformed
-length is rounded up with `next_fast_len`, with an odd extra sample placed
-after the window. Internal numerical FFT padding remains separate.
+selection is an output region of interest: phase reads neighboring rows up to
+its declared padding. Paganin uses the larger of the Fresnel geometry count and
+three material-decay lengths on each side; BAC uses three decay lengths on each
+side. The total transformed length is rounded up with `next_fast_len`, with an
+odd extra sample placed after the window. Each emitted window retains its
+requested Y context at physical detector edges; the read copies the nearest
+detector row into rows outside the scan. X context is still clipped, and
+internal numerical FFT padding remains separate.
 
 Narrowing a slope/affine Paganin or BAC output row selection can therefore
 reduce its phase input height. Theta batch size still bounds the number of
@@ -101,28 +103,31 @@ For example, filters requiring two and three Y rows require five rows when
 chained; `max(2, 3)` is insufficient because the second filter consumes the
 first filter's neighborhood-dependent output. The requested padding stored on
 `TomoDataSet` is the componentwise maximum of each composed side and the
-padding on a supplied source window. The dataset realizes that request against physical
-source bounds when it emits each window; the resolver does not calculate or
-carry a second "effective" value. The dataset's serialized document in
+padding on a supplied source window. Emitted windows retain the requested Y padding and
+clip other axes against physical source bounds. The read fills Y rows outside
+the scan from the nearest edge; the resolver does not calculate or carry a
+second "effective" value. The dataset's serialized document in
 `recon_run.yaml` records the selection, sampling stride, window schedule, and
 padding request as the single replayable streaming geometry for each segment.
 Downstream halo coverage propagates backward: an earlier segment materializes
 the complete source interval needed by the next segment, including real
-neighbors outside the requested output selection. It never replaces missing
-intermediate neighbors with edge filling. Parity comparisons must use the same
-resulting phase extent.
+neighbors outside the requested output selection. Those physical neighbors
+must exist in the intermediate; only rows outside the detector are generated
+when reading it. Parity comparisons must use the same resulting phase extent.
 
 Source-context padding and generated output padding are distinct. Source
-padding is carried as `TomoWindow.pad_before` / `pad_after`, and is realized
-against the physical source bounds by `TomoDataSet`. The fused affine stage's
+padding is carried as `TomoWindow.pad_before` / `pad_after`. Emitted windows
+retain Y padding outside the scan; `full_window()` and `from_bounds()` still
+describe only physical source coverage. The fused affine stage's
 `pad_x` creates a wider published canvas instead; `with_output_padding()`
 derives that canvas without pretending it can read pixels outside the source.
 
 `TomoDataSet` is itself the reiterable window plan. Its global `pos`/`shape`
 own the selected source bounds, `step` owns the directional window schedule, and
 `sample_step` owns sampling within each emitted `TomoWindow`. There is no
-parallel selection window or adapter iterator. Every iteration reads
-`window.with_pad()` from the physical source or preceding intermediate and runs the normal managed
+parallel selection window or adapter iterator. Every iteration populates
+`window.with_pad()` from the physical source or preceding intermediate, copies
+the nearest edge into Y rows outside the scan, and runs the normal managed
 Pipeline. TIFF
 names use global detector Y; HDF5 and Neuroglancer writers place each interior
 block at its output-row offset. Shared storage reserves the largest planned

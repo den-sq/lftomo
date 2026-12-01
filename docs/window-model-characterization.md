@@ -62,16 +62,17 @@ single `pad` property remains available when both sides are equal and rejects
 an asymmetric window so a caller cannot silently ignore one side.
 
 `TomoDataSet.iter_with()` accepts requested `pad` and optional `pad_after`
-values. Its iterator resolves each side against `physical_shape`, then creates
-the canonical `TomoWindow` with the realized values. `with_pad()` expands by
+values. Its iterator retains requested Y padding and clips other axes against
+`physical_shape` when creating the canonical `TomoWindow`. `with_pad()` expands by
 `pad_before + pad_after`, while `internal` starts at `pad_before` and retains
 the unpadded output shape.
 
 Consequently, padding 10 around selected output `100:900` over physical rows
 `0:1000` reads through `90:910`. For a non-divisible selection `100:1000`
 with rows 400, the final output remains `900:1000`; its source read is
-`890:1000`, with before-padding 10 and after-padding 0. Only the physical edge
-clips padding, and clipping never shifts or shortens the requested output.
+`890:1000`, while its held extent is `890:1010`, with padding 10 on both sides.
+The read generates rows `1000:1010` by copying detector row 999. Physical run
+selections from `full_window()` and `from_bounds()` still clip their padding.
 
 A directly constructed `DataRef`, `TomoWindow`, or `TomoWindowIter` without a
 physical source record trusts the padding supplied by its caller. It does not

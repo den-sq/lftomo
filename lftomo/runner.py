@@ -645,7 +645,9 @@ def _run_streaming_pipeline(
 					reuse_from=("raw_staging", "normalized", "reconstruction"),
 				)
 				# Each intermediate region is read once.
-				advise_runs(incoming.path, distribute_npy_read(incoming, index, working), "dontneed")
+				advise_runs(incoming.path, distribute_npy_read(
+					incoming, index, working, layout.point_index(),
+				), "dontneed")
 				if following is not None:
 					# The next window's gather then copies from the page cache.
 					advise_runs(incoming.path, selection_runs(

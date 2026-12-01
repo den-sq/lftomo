@@ -237,7 +237,17 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 
 
 def _read_window(state: PipelineState) -> TomoWindow:
-	return state.source_window.with_pad()
+	held = state.source_window
+	scan = state.dataset.physical_shape
+	zero = scan.make_with(0)
+	start, before, after = (
+		replace(zero, **part.as_dict())
+		for part in (held.pos, held.pad_before, held.pad_after)
+	)
+	return held.rescope(
+		pad=ProjOrder.param_max(before - start, zero).extract(held.pad_before),
+		pad_after=ProjOrder.param_max(start + held.shape + after - scan, zero).extract(held.pad_after),
+	)
 
 
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
@@ -255,7 +265,7 @@ def _bind_source_state(
 	read_window: TomoWindow,
 	stage: Stage,
 ) -> PipelineState:
-	shape = read_window.frange.length.to(type(working.shape))
+	shape = read_window.with_pad().frange.length.to(type(working.shape))
 	if working.shape != shape or np.dtype(working.dtype) != read_output_dtype(stage, read_window):
 		raise ValueError("read allocation disagrees with the planned source window")
 	result = state.with_array(working, domain=DataDomain.RAW)
@@ -322,16 +332,14 @@ class HDF5DxchangeReadStage(Stage):
 			samples = state.artifacts["_noise_samples"].array()
 			fields = state.artifacts["dark_fields"].array()
 			working = np.asarray(state.working_array)
-			rows = window.with_pad().int_iter("Y")
-			projections = window.with_pad().int_iter("Theta")
-			for row in range(state.working_array.shape.Y):
+			for row, source_row in zip(window.internal.int_iter("Y"), window.int_iter("Y")):
 				# NumPy median owns an unavoidable dark-frame-by-X temporary;
 				# preserve the calibration input artifact for downstream consumers.
 				np.median(fields[:, row, :], axis=0, out=dark)
-				source_row = rows[row]
-				for projection in range(state.working_array.shape.Theta):
+				for projection, source_projection in zip(
+					window.internal.int_iter("Theta"), window.int_iter("Theta"),
+				):
 					image = working[state.layout.point_index(Theta=projection, Y=row)]
-					source_projection = projections[projection]
 					acquisition = int(state.dataset.acquisition_indices[source_projection])
 					rng = np.random.Generator(np.random.PCG64(
 						np.random.SeedSequence([noise.seed, acquisition, source_row]),
@@ -358,7 +366,7 @@ class HDF5DxchangeReadStage(Stage):
 		read_window = _read_window(state)
 		dataset = state.dataset
 		layout = self.contract.produces
-		shape = read_window.frange.length.to(layout)
+		shape = read_window.with_pad().frange.length.to(layout)
 
 		with h5py.File(source.path, "r") as handle:
 			if source.data_path not in handle:
@@ -381,7 +389,7 @@ class HDF5DxchangeReadStage(Stage):
 			target = memory.array()
 			selection = read_window.index
 			if layout is ProjOrder and data.chunks is None and data.compression is None:
-				data.read_direct(target, source_sel=selection)
+				data.read_direct(target, source_sel=selection, dest_sel=read_window.internal.index)
 				read_strategy = "direct"
 				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
 			else:
@@ -395,16 +403,18 @@ class HDF5DxchangeReadStage(Stage):
 					start = theta_slice.start + offset * theta_slice.step
 					stop = start + count * theta_slice.step
 					scratch = np.empty(
-						(count, shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
+						(count, read_window.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
 					)
 					data.read_direct(
 						scratch,
 						source_sel=np.s_[start:stop:theta_slice.step, y_slice, :],
 					)
 					if layout is ProjOrder:
-						target[offset:offset + count] = scratch
+						target[offset:offset + count, read_window.internal.axis_slice("Y"), :] = scratch
 					else:
-						target[:, offset:offset + count, :] = np.transpose(scratch, (1, 0, 2))
+						target[read_window.internal.axis_slice("Y"), offset:offset + count, :] = np.transpose(
+							scratch, (1, 0, 2),
+						)
 
 			artifacts = dict(state.artifacts)
 			artifacts["hdf5_read_strategy"] = read_strategy
@@ -440,16 +450,25 @@ class HDF5DxchangeReadStage(Stage):
 				)
 				calibration.read_direct(
 					artifact.array(), source_sel=np.s_[:, read_window.axis_slice("Y"), :],
+					dest_sel=np.s_[:, read_window.internal.axis_slice("Y"), :],
 				)
 				artifacts[artifact_name] = artifact
 		result = _bind_source_state(state, memory, read_window, self)
 		result.artifacts = artifacts
-		if self.params.noise is not None:
-			try:
+		try:
+			if self.params.noise is not None:
 				self._add_noise(result)
-			finally:
-				if noise_dark_only:
-					_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
+			kept = read_window.internal.axis_slice("Y")
+			rows = np.moveaxis(target, layout.axis_of("Y"), 0)
+			rows[:kept.start] = rows[kept.start]
+			rows[kept.stop:] = rows[kept.stop - 1]
+			for artifact_name, _path in calibration_inputs:
+				rows = np.moveaxis(result.artifacts[artifact_name].array(), 1, 0)
+				rows[:kept.start] = rows[kept.start]
+				rows[kept.stop:] = rows[kept.stop - 1]
+		finally:
+			if noise_dark_only:
+				_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
 		return result
 
 
@@ -507,7 +526,7 @@ class TIFFStackReadStage(Stage):
 		read_window = _read_window(state)
 		dataset = state.dataset
 		layout = self.contract.produces
-		shape = read_window.frange.length.to(layout)
+		shape = read_window.with_pad().frange.length.to(layout)
 		memory = _storage(state).allocate(
 			shape, dataset.dtype, role="raw_staging",
 			reuse_from=("raw_staging", "reconstruction"),
@@ -517,4 +536,8 @@ class TIFFStackReadStage(Stage):
 			distribute_tiff_read(files, memory, read_window, **kwargs)
 		else:
 			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
+		kept = read_window.internal.axis_slice("Y")
+		rows = np.moveaxis(memory.array(), layout.axis_of("Y"), 0)
+		rows[:kept.start] = rows[kept.start]
+		rows[kept.stop:] = rows[kept.stop - 1]
 		return _bind_source_state(state, memory, read_window, self)
