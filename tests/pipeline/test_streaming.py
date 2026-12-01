@@ -300,13 +300,13 @@ def _selected_source(tmp_path, *, rows=12, theta=10, **selection):
 	BronnikovAidedCorrectionFilterStage(alpha=2),
 ])
 @pytest.mark.parametrize("config", [WindowConfig(), WindowConfig(rows=3, theta=2)])
-def test_directional_phase_context_retains_requested_y_padding(stage, config, caplog):
+def test_directional_phase_context_retains_requested_padding(stage, config, caplog):
 	segments = resolve_streaming_segments([stage], _scan(), config)
 	assert len(segments) == 1
 	assert segments[0].axis == ("Y" if config.rows is None else "Theta")
 	dataset = segments[0].dataset
 	assert all(window.shape.Y == 12 for window in dataset)
-	assert all(window.pad_before == window.pad_after == ProjOrder(0, dataset.pad_before.Y, 0)
+	assert all(window.pad_before == dataset.pad_before and window.pad_after == dataset.pad_after
 		for window in dataset)
 	assert "Extent-sensitive" not in caplog.text
 
