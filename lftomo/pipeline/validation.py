@@ -128,8 +128,12 @@ def validate_pipeline(
 	external_pins: tuple[str, ...] = (),
 	dataset: TomoDataSet | None = None,
 	source_window: TomoWindow | None = None,
+	workers: int = 1,
 ) -> PipelinePlan:
-	"""Validate a Stage sequence and return its resolved execution plan."""
+	"""Validate a Stage sequence and return its resolved execution plan.
+
+	``workers`` is the executor's process count, which sizes per-worker work.
+	"""
 
 	try:
 		mode = ValidationMode(mode)
@@ -370,6 +374,7 @@ def validate_pipeline(
 		external_pins=external_pins,
 		segments=resolved_segments,
 		initial_buffer=initial_buffer,
+		workers=workers,
 	)
 	return PipelinePlan(
 		steps=resolved_steps, segments=resolved_segments, warnings=tuple(warnings),

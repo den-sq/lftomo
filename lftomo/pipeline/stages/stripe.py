@@ -265,10 +265,13 @@ class FourierWaveletStripeStage(SinogramStage):
 			return ()
 		from lftomo.prep.stripe import _fw_theta_mirror_window
 
-		window = _fw_theta_mirror_window(input_spec.shape.to(SinoOrder))
+		# The mirror canvas is one row's work, so each worker reuses one canvas
+		# for its rows instead of the window holding one per row.
+		window = _fw_theta_mirror_window(replace(input_spec.shape.to(SinoOrder), Y=1))
 		return (BoundedWorkRequest(
 			FW_THETA_MIRROR_WORK_ARTIFACT,
 			BufferSpec(window.with_pad().shape, input_spec.dtype), "fw_theta_mirror_work",
+			per_worker=True,
 		),)
 
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
@@ -278,8 +281,7 @@ class FourierWaveletStripeStage(SinogramStage):
 		if self.params.theta_mirror and state is not None:
 			buffer = state.artifacts.get(FW_THETA_MIRROR_WORK_ARTIFACT)
 			if buffer is not None:
-				if state.assigned_range("Y").length.Y != 1 or buffer.shape.Y != 1:
-					raise ValueError("FW mirror work must be scoped to its assigned row")
+				# The executor hands each worker its own per-worker canvas.
 				mirror_work = buffer.array()[0]
 		level = self.params.level or int(np.ceil(np.log2(max(sinogram.shape))))
 		_remove_stripe_fw_array(

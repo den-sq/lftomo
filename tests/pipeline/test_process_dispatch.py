@@ -156,6 +156,22 @@ def test_registry_dispatch_is_mechanically_complete():
 		_build_stage_dispatch({**STAGE_REGISTRY, "test.unclassified": _AddSinogramStage})
 
 
+def _worker_slot():
+	from lftomo.pipeline import execution
+
+	# Hold each task long enough that the pool starts every worker.
+	time.sleep(0.2)
+	return execution._WORKER_SLOT
+
+
+def test_pool_workers_hold_distinct_per_worker_slots():
+	executor = PipelineExecutor(2, context="spawn")
+	try:
+		assert sorted(set(executor.submit_all(_worker_slot, [()] * 4))) == [0, 1]
+	finally:
+		executor.close()
+
+
 def test_pool_is_persistent_across_stage_submissions():
 	executor = PipelineExecutor(1, context="spawn")
 	try:

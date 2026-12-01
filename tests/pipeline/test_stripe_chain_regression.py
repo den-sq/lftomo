@@ -256,17 +256,17 @@ def test_managed_vo_chain_allocates_row_indexed_work_once_and_matches_ndarray(so
 			{
 				"artifact_key": "_vo_float_work", "role": "vo_float_work",
 				"shape": {"Y": 4, "Theta": 32, "X": 32},
-				"dtype": np.dtype(np.float32).str, "bytes": 4 * 32 * 32 * 4,
+				"dtype": np.dtype(np.float32).str, "bytes": 4 * 32 * 32 * 4, "per_worker": False,
 			},
 			{
 				"artifact_key": "_vo_index_work", "role": "vo_index_work",
 				"shape": {"Y": 4, "Theta": 32, "X": 32},
-				"dtype": np.dtype(np.uint32).str, "bytes": 4 * 32 * 32 * 4,
+				"dtype": np.dtype(np.uint32).str, "bytes": 4 * 32 * 32 * 4, "per_worker": False,
 			},
 			{
 				"artifact_key": "_vo_median_pad_work", "role": "vo_median_pad_work",
 				"shape": {"Y": 4, "Theta": 32, "X": 36},
-				"dtype": np.dtype(np.float32).str, "bytes": 4 * 32 * 36 * 4,
+				"dtype": np.dtype(np.float32).str, "bytes": 4 * 32 * 36 * 4, "per_worker": False,
 			},
 		],
 		"managed_bytes": 2 * 4 * 32 * 32 * 4 + 4 * 32 * 36 * 4,

@@ -314,6 +314,10 @@ class BoundedWorkRequest:
 	must agree. A request describes temporary work, not a published artifact.
 	``required_for_fallback`` retains algorithm-required work when execution
 	has no managed input/storage pair; optional work uses the numerical fallback.
+	``per_worker`` work is one unit on the dispatched axis; the segment
+	allocates one such slot per executor worker, and the executor hands each
+	worker process its own slot instead of its assigned sample. A Stage reads
+	the first unit of the buffer it is given.
 	"""
 
 	artifact_key: str
@@ -322,6 +326,7 @@ class BoundedWorkRequest:
 	fill_value: float | int | None = None
 	grow_axes: tuple[str, ...] = ()
 	required_for_fallback: bool = False
+	per_worker: bool = False
 
 
 def collect_bounded_work(
@@ -342,6 +347,7 @@ def collect_bounded_work(
 				or previous.role != request.role or previous.fill_value != request.fill_value
 				or previous.grow_axes != request.grow_axes
 				or previous.required_for_fallback != request.required_for_fallback
+				or previous.per_worker != request.per_worker
 			):
 				raise ValueError(f"incompatible bounded work requests for {request.artifact_key!r}")
 			extents = {}
