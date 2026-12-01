@@ -481,6 +481,45 @@ def allocate_output(
 	return buffer, buffer_view(buffer)
 
 
+def run_artifact(
+	state: PipelineState,
+	key: str,
+	signature: Any,
+	shape: DataShape,
+	dtype: np.dtype,
+	build: Callable[[np.ndarray], None],
+	*,
+	matches: Callable[[Any, Any], bool] | None = None,
+) -> np.ndarray:
+	"""Create a declared persistent read-only artifact, or return the current one.
+
+	A Stage declares ``key`` in ``StageContract.managed_artifacts``. The array
+	depends only on ``signature``, so ``build`` fills it only when the signature
+	changes and the previous array is then retired. Every worker reads it; none
+	writes it. The streaming runner carries declared artifacts that have a
+	signature into the next window and retires them when the segment ends.
+	"""
+
+	previous_signature = state.artifacts.get(f"{key}_signature")
+	if key in state.artifacts and previous_signature is not None and (
+		matches(previous_signature, signature) if matches is not None
+		else previous_signature == signature
+	):
+		return buffer_view(state.artifacts[key])
+	previous = state.artifacts.get(key)
+	if state.storage is None:
+		values = np.empty(shape.as_tuple(), dtype=dtype)
+		buffer = values
+	else:
+		buffer, values = allocate_output(state, shape, dtype, role=key, reuse_from=(key,))
+	build(values)
+	state.artifacts[key] = buffer
+	state.artifacts[f"{key}_signature"] = signature
+	if state.storage is not None and isinstance(previous, ManagedBuffer):
+		state.storage.retire(previous, role=key)
+	return values
+
+
 def commit_output(
 	state: PipelineState,
 	output: TypedBuffer,

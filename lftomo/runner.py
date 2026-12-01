@@ -499,12 +499,24 @@ def _detached_artifact(value: Any) -> Any:
 	return deepcopy(value)
 
 
-def _retire_window_state(state: PipelineState) -> None:
+def _persistent_artifacts(state: PipelineState, declared: tuple[str, ...]) -> dict[str, Any]:
+	"""Return declared artifacts that have a signature, which outlive the window."""
+
+	persistent = {}
+	for key in declared:
+		if key in state.artifacts and f"{key}_signature" in state.artifacts:
+			persistent[key] = state.artifacts[key]
+			persistent[f"{key}_signature"] = state.artifacts[f"{key}_signature"]
+	return persistent
+
+
+def _retire_window_state(state: PipelineState, keep: dict[str, Any] | None = None) -> None:
 	if state.storage is None:
 		return
 	handles = [state.working_array]
 	handles.extend(state.artifacts.values())
-	seen = set()
+	# Persistent artifacts are retired when they are replaced or the segment ends.
+	seen = {value.name for value in (keep or {}).values() if isinstance(value, ManagedBuffer)}
 	for value in handles:
 		if not isinstance(value, ManagedBuffer) or value.name in seen:
 			continue
@@ -568,6 +580,13 @@ def _run_streaming_pipeline(
 	if reserve is not None:
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
+	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
+	# Persistent artifacts of the latest window, carried into the next one.
+	carried: dict[str, Any] = {}
+
+	def carry(state):
+		carried.update(_persistent_artifacts(state, declared))
+
 	for window in dataset:
 		def initial_state(artifacts):
 			state = PipelineState(
@@ -600,7 +619,7 @@ def _run_streaming_pipeline(
 			)
 
 		window_stages = list(stages)
-		window_initial = dict(initial_artifacts)
+		window_initial = {**initial_artifacts, **carried}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
@@ -614,7 +633,9 @@ def _run_streaming_pipeline(
 			)
 			prepass_state = prepass.run(prepass_state)
 			center_artifacts = _center_artifacts(prepass_state)
-			_retire_window_state(prepass_state)
+			carry(prepass_state)
+			_retire_window_state(prepass_state, carried)
+			window_initial.update(carried)
 			window_initial.update(center_artifacts)
 			window_stages = [
 				_ReplayCenterArtifactStage(stage)
@@ -641,6 +662,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = compute.run(state)
+			carry(state)
 		else:
 			prefix = _planned_pipeline(
 				compute_stages[:reconstruction_start], run_scan, backend,
@@ -650,6 +672,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = prefix.run(state)
+			carry(state)
 			reconstruction = _planned_pipeline(
 				compute_stages[reconstruction_start:], run_scan, backend,
 				state.artifacts, stage_observer, concrete,
@@ -684,7 +707,11 @@ def _run_streaming_pipeline(
 			"artifacts": window_artifacts,
 		})
 		aggregated.update(window_artifacts)
-		_retire_window_state(state)
+		_retire_window_state(state, carried)
+	for key in declared:
+		value = carried.get(key)
+		if run_context.storage is not None and isinstance(value, ManagedBuffer):
+			run_context.storage.retire(value, role=key)
 	aggregated["window_results"] = window_records
 	if output_files:
 		aggregated["output_files"] = output_files
