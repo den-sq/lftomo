@@ -107,6 +107,25 @@ This work is temporary segment scratch, not a `managed_artifacts` producer or
 prefix-cache output. Allocation reports are derived from the allocated buffers
 in `state.artifacts["bounded_work_allocations"]`.
 
+Set `per_worker=True` when the work is one unit that each worker reuses for
+every sample it processes, such as a canvas or a row block. The request is one
+unit on the dispatched axis; the segment allocates one slot per executor
+worker, and the executor hands each worker process its own slot, mapped once.
+The Stage reads the first unit of the buffer it is given. All per-worker
+requests share one role, so a worker's scratch is the same physical segment
+from Stage to Stage, and the planner sizes it by the worker count. Declare one
+per-worker request per Stage and divide it inside the Stage when it needs
+several blocks at once.
+
+A read-only array that every worker reads and that depends only on the scan
+and the Stage's parameters, such as a Fourier kernel or a calibration plane,
+is a persistent artifact. Declare its name in `managed_artifacts` (and
+`produces_artifacts`) and create it in `prepare` or `prepare_projections`
+with `run_artifact(state, key, signature, shape, dtype, build)`. `build` fills
+the array only when `signature` changes. The windowed runner keeps it across
+the windows of a segment, and the prefix cache snapshots it; a declared
+artifact the Stage did not create is skipped.
+
 Declare layouts and numerical domains separately: `ProjOrder` and `SinoOrder`
 describe memory axes; `RAW`, `TRANSMISSION`, `ATTENUATION`, and `RECON` describe
 the values. This example accepts attenuation and preserves both domain and

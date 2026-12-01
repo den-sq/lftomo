@@ -34,7 +34,7 @@ selected wavelet level still uses the original input dimensions. `zero_pad`
 continues to select the wavelet boundary mode independently.
 
 The mirror canvas and crop use `TomoWindow`. Managed pipeline execution requests
-one row-indexed `fw_theta_mirror_work` buffer through the existing bounded Stage
+one per-worker `fw_theta_mirror_work` buffer through the existing bounded Stage
 scratch lifecycle, shared across FW stages in the segment and retired afterward.
 Direct array-kernel calls allocate the mirror plane locally. PyWavelets
 coefficients and reconstruction results and NumPy FFT outputs remain
