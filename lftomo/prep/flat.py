@@ -44,8 +44,9 @@ def _weighted_normalize_projection(target: np.ndarray, source: np.ndarray, flats
 									projection: TomoWindow, scope: TomoWindow,
 									pre_sub: bool = False) -> None:
 	"""Weight a source projection relative to its source-coordinate scope."""
-	position = projection.interval("Theta").start - scope.interval("Theta").start
-	weights = [scope.shape.Theta - position.Theta, position.Theta]
+	position = (projection.interval("Theta").start - scope.interval("Theta").start).Theta
+	position /= getattr(scope.step, "Theta", 1)
+	weights = [scope.shape.Theta - position, position]
 	dark_map = np.average(
 		flats[FLAT.PREDARK.index:FLAT.POSTDARK.index + 1], axis=0, weights=weights
 	)
@@ -75,7 +76,7 @@ def weighted_normalize(sino_mem: SharedNPArray, flats_mem: SharedNPArray, sino_r
 		:param flats_mem: Shared memory metadata for flats (gains, darks).
 		:param sino_read: Shared memory metadata for input data.
 		:param window: Detector window in either ProjOrder or SinoOrder; buffers remain Y-first.
-		:param projection: Dense local projection coordinate to normalize, not a packed ordinal.
+		:param projection: Buffer projection ordinal to normalize.
 		:param pre_sub: Whether darks have already been subtracted from flats.
 	"""
 
@@ -87,7 +88,7 @@ def weighted_normalize(sino_mem: SharedNPArray, flats_mem: SharedNPArray, sino_r
 			sino_sm,
 			flats[:, window.axis_slice("Y"), :],
 			window.rescope(
-				pos=(window.interval("Theta").start + Theta(projection)).merge(window.pos),
+				pos=Theta(window.source_index("Theta", projection)).merge(window.pos),
 				shape=Theta(1),
 			),
 			window,

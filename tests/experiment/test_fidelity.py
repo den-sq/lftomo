@@ -337,6 +337,9 @@ def test_fidelity_window_configures_evaluation_and_finalist_writer(monkeypatch):
 		scan.projection_shape(), projection_stride=4, projection_limit=10,
 		work_dtype=np.float64,
 	)
+	def unexpected_rebuild(*_args, **_kwargs):
+		raise AssertionError("execution must consume the evaluated canonical window")
+	monkeypatch.setattr(TomoWindow, "from_bounds", unexpected_rebuild)
 	base = dict(
 		resolved_recon=recon,
 		fidelity=SimpleNamespace(
