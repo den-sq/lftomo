@@ -76,7 +76,10 @@ Large process-shared artifact arrays use the same policy only when their produci
 `StageContract` names them in `managed_artifacts` (which must be a subset of
 `produces_artifacts`). Each is streamed from its buffer view to an integrity-hashed
 `.npy` payload, then restored as a manager-issued writable fork or a read-only
-file-backed handle. Flat/dark fields and shared phase filters declare this contract.
+file-backed handle. Flat/dark fields, shared phase filters, the BAC kernels and the
+band-shift calibration planes declare this contract. A declared artifact that the
+Stage did not create, such as the band-shift residual when the bundle has none, is
+skipped.
 Angles, centers, paths, QC dictionaries, metric records, and other ordinary artifacts
 remain ordinary deep-copied state; no size threshold changes their representation.
 

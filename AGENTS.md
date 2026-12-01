@@ -65,8 +65,9 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   A Stage declares segment workspace through `Stage.bounded_work_requests`
   using `BufferSpec`. "Bounded" describes lifetime, not extent: the generic
   execution lifecycle merges requests across the segment, allocates each once
-  per segment execution, gives each worker a view for its assigned `DataRange`,
-  and retires it when the segment completes. A workspace's extent on the
+  per segment execution, gives each worker a view for its assigned `DataRange`
+  (or, for per-worker work, its own slot), and retires it when the segment
+  completes. A workspace's extent on the
   dispatched axis is the extent the Stage computes, taken from the canonical
   window as described under "Windows and padding", never from the bound
   buffer or `with_pad()` by default.
@@ -79,6 +80,12 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   through `TomoWindow`. The extent on the windowed axis comes from the window,
   not from the Stage or the executor. Temporary work is separate from published
   `managed_artifacts` and prefix-cache state.
+- Each stage may declare and create artifacts, persistent read-only
+  allocations: declare them in `StageContract.managed_artifacts` and create
+  them with `lftomo.pipeline.core.run_artifact`. A declared artifact with a
+  signature is kept across the windows of a segment and rebuilt only when its
+  signature changes. If the stage declares but does not create an artifact,
+  the prefix cache skips it. There is no separate registry.
 - Declare unavoidable output temporaries created by external numerical
   libraries. Do not promise zero allocation when the external API cannot
   provide it.
@@ -92,6 +99,11 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   `lftomo.pipeline.execution` and `lftomo.pipeline.dispatch`.
 - Do not create nested pools. Keep the work planes of the Vo-family stripe
   Stages indexed by source/window row and independent of worker count.
+- Other Stages may request per-worker scratch (`BoundedWorkRequest.per_worker`).
+  If any stage requests per-worker scratch, each worker has an assigned
+  scratch. Per-worker requests share one role, so the same scratch is reused
+  between stages for that same worker. The executor hands each worker process
+  its slot; a Stage reads the first unit of the buffer it is given.
 - This does not prohibit separately justified bounded concurrency for I/O or
   event persistence. For CPU-heavy work, explicitly account for the supported
   Python versions, the GIL, external-engine threading, and process ownership;

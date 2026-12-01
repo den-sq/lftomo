@@ -124,12 +124,15 @@ Theta, and no Stage asks for it.
 > Keep packed_index in those 3 places: that explanation is clear, the calculation is correct, and it's from the correct object.
 
 `full.packed_index(window)` answers one question: where this window's rows are
-in an array that holds the whole selection of a run. It has three places: the
-HDF5 writer, the write into the file a run keeps when it changes direction, and
-the read back out of that file. It does not index the window's own buffer. That
-is `internal`.
+in an array that holds the whole selection of a run. It has four places: the
+HDF5 writer, the write into the file a run keeps when it changes direction, the
+read back out of that file, and the prefetch of the next window's rows in that
+file, `incoming_window.packed_index(following.with_pad(), layout)`, which asks
+the kernel to read them while the current window computes. The owner approved
+the fourth place on #401. It does not index the window's own buffer. That is
+`internal`.
 
-The three places are on master. Master has one call more today: `publish` in
+The four places are on master. Master has one call more today: `publish` in
 `lftomo/runner.py` calls `window.with_pad().packed_index(window, ...)` to find
 the window's rows in its own buffer, in place of `internal`. That call goes when
 `internal` counts the rows read.

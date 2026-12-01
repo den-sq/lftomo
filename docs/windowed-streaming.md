@@ -125,7 +125,20 @@ allocations separately, including automatic-center prepasses.
 At a direction change, the preceding sweep writes its complete output to an
 NPY intermediate through `FileBackedNPArray`. `PipelineRunContext` owns these
 files and their mappings; the next sweep copies only its current padded window
-into managed shared storage. `TomoWindow.packed_index` translates global source
+into managed shared storage. Both directions use positioned byte runs, not the
+mapping: `lftomo.util.io.distribute_npy_write` publishes each window, starts
+writeback of its pages and drops the previous window's, and
+`distribute_npy_read` gathers each window and drops the runs it read. While a
+window computes, the runner asks the kernel to read the next window's runs
+(`advise_runs`). A selection that is not one run per projection falls back to
+the mapped copy. Through the mapping, a strided window of a large intermediate
+faults in one page at a time, and written pages stay dirty in the run's memory
+cgroup.
+
+In the final segment of a windowed run, a window's reconstruction and writers
+run in a thread while the next window gathers and filters its sinograms. The
+next reconstruction waits for the previous one, so at most one extra sinogram
+window is live. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
 segments share the same run-owned process executor.

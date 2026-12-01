@@ -188,10 +188,18 @@ segments remain allocated until run-context shutdown. This estimate excludes
 allocations absent from the schedule, worker-private scratch and external-engine
 temporaries.
 Flat/dark calibration arrays and detector-sized phase filters are also
-manager-issued artifacts declared by their producer contracts.
+manager-issued artifacts declared by their producer contracts, as are the BAC
+kernels (`bac_kernel`, `bac_hotopy_kernel`) and the band-shift calibration
+planes (`beam_band_shift_dark`, `_gain`, `_texture`, `_spline`, `_residual`).
+Those created with `run_artifact` carry a signature and persist across the
+windows of a segment. The buffer planner does not see persistent artifacts yet;
+it plans `phase_filter` and `phase_envelope` only.
 
 Bounded segment and composite scratch is declared by `Stage.bounded_work_requests` and
-resolved by `collect_bounded_work` before allocation. `BufferSpec` owns each
+resolved by `collect_bounded_work` before allocation. Per-worker requests
+(`BoundedWorkRequest.per_worker`) get one slot per executor worker under one
+shared role, which `validate_pipeline(..., workers=)` plans at the per-slot size
+times the worker count. `BufferSpec` owns each
 request's shape and dtype; same-key requests share one compatible allocation
 for the complete segment. Runtime collection derives its input descriptor with
 `BufferSpec.from_buffer` at this planning boundary and discards it after
