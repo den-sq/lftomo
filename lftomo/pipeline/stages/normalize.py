@@ -273,10 +273,7 @@ class BeamTrackingNormalizeStage(Stage):
 			raise ValueError("normalize.beam_tracking expects a three-dimensional array")
 		writes = self._window(state)
 		read_window = _read_window(state)
-		source = writes.rescope(
-			pad=ProjOrder.param_max(writes.pad_before, read_window.pad_before),
-			pad_after=ProjOrder.param_max(writes.pad_after, read_window.pad_after),
-		)
+		source = _read_window(state, writes)
 		rows = _calibration_rows(state, writes) - source.pos.Y
 		pre_gain, post_gain, pre_dark, post_dark = (
 			field[source.internal.rescope(
@@ -639,12 +636,8 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 		return
 	data = np.asarray(state.working_array)
 	layout = state.layout
-	writes = stage._window(state)
 	read_window = _read_window(state)
-	source = writes.rescope(
-		pad=ProjOrder.param_max(writes.pad_before, read_window.pad_before),
-		pad_after=ProjOrder.param_max(writes.pad_after, read_window.pad_after),
-	)
+	source = _read_window(state, stage._window(state))
 	pre_gain, post_gain, _pre_dark, _post_dark = (
 		field[source.internal.rescope(
 			pos=source.internal.pos - read_window.internal.pos,

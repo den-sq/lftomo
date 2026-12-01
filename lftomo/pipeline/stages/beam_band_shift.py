@@ -222,11 +222,7 @@ class BeamBandShiftNormalizeStage(Stage):
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
 			writes = self._window(state)
-			read_window = _read_window(state)
-			source = writes.rescope(
-				pad=ProjOrder.param_max(writes.pad_before, read_window.pad_before),
-				pad_after=ProjOrder.param_max(writes.pad_after, read_window.pad_after),
-			)
+			source = _read_window(state, writes)
 			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"))]
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]

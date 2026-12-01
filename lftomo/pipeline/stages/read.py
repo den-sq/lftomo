@@ -236,17 +236,14 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 		background=True)
 
 
-def _read_window(state: PipelineState) -> TomoWindow:
-	held = state.source_window
-	scan = state.dataset.physical_shape
-	zero = scan.make_with(0)
-	start, before, after = (
-		replace(zero, **part.as_dict())
-		for part in (held.pos, held.pad_before, held.pad_after)
-	)
-	return held.rescope(
-		pad=ProjOrder.param_max(before - start, zero).extract(held.pad_before),
-		pad_after=ProjOrder.param_max(start + held.shape + after - scan, zero).extract(held.pad_after),
+def _read_window(state: PipelineState, window: TomoWindow | None = None) -> TomoWindow:
+	"""Clip a scope to physical samples, retaining its held-buffer coordinates."""
+
+	window = state.source_window.with_pad() if window is None else window
+	zero = window.pad_before.make_with(0)
+	return window.rescope(
+		pad=window.pad_before + type(zero).param_max(-window.pos, zero),
+		pad_after=window.pad_after + type(zero).param_max(window.shape + window.pos - state.dataset.physical_shape, zero),
 	)
 
 
