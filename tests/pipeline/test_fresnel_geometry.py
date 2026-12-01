@@ -4,13 +4,12 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, ConeGeometry, Detector, Helical, Recon, Scan, TIFFStackProjections
-from lftomo.pipeline import BufferSpec
+from lftomo.pipeline import BufferSpec, WindowConfig, resolve_streaming_plan
 from lftomo.storage import LocalArray
-from lftomo.pipeline.core import PadRequirement
 from lftomo.pipeline.planning import stage_output_spec
 from lftomo.pipeline.stages import HelicalIndexRemapStage, PaganinFilterStage
 from lftomo.pipeline.stages import phase
-from lftomo.prep import phase as phase_prep
+from lftomo.pipeline.stages.filter import ZingerFilterStage
 from lftomo.util.shapes import ProjOrder
 from tests.sample_data import attach_source_geometry
 
@@ -34,20 +33,15 @@ def _state():
 
 def test_phase_filter_and_padding_derive_from_the_same_cone_geometry(monkeypatch):
 	state = _state()
-	filter_calls, pad_calls = [], []
-	transfer, pad = phase._paganin_transfer, phase_prep._phase_pad
+	filter_calls = []
+	transfer = phase._paganin_transfer
 
 	def record_transfer(shape, **parameters):
 		filter_calls.append(parameters)
 		return transfer(shape, **parameters)
 
-	def record_pad(dimension, pixel_size, distance, energy, **kwargs):
-		pad_calls.append((pixel_size, distance, energy))
-		return pad(dimension, pixel_size, distance, energy, **kwargs)
-
 	monkeypatch.setattr(phase, "_paganin_transfer", record_transfer)
-	monkeypatch.setattr(phase_prep, "_phase_pad", record_pad)
-	before, after = PadRequirement(phase_fft_y=True).resolve(state.scan, state.working_array.shape)
+	before, after = phase.PaganinPadRequirement().resolve(state.scan, state.working_array.shape)
 	stage = PaganinFilterStage(alpha=0.06)
 	phase.prepare_phase_filter(stage, state)
 	prepared = state.artifacts["phase_filter"]
@@ -55,10 +49,70 @@ def test_phase_filter_and_padding_derive_from_the_same_cone_geometry(monkeypatch
 	assert state.artifacts["phase_filter"] is prepared
 	assert len(filter_calls) == 1
 	assert filter_calls[0] == {"alpha": 0.06, "energy_kev": 20, "pixel_size_um": 5, "ssd_cm": 25}
-	assert set(pad_calls) == {(5e-4, 25, 20)}
-	assert before == after
-	assert before.Y == pad(8, 5e-4, 25, 20)
+	# Effective 5 um pixels at 25 cm require two added samples; 8 + 2 is fast.
+	assert before == after == ProjOrder(0, 1, 1)
 	assert np.isfinite(state.working_array).all()
+
+
+@pytest.fixture
+def owner_phase_scan():
+	return Scan(
+		energy_keV=20, pixel_size_um=0.65, ssd_cm=8.6,
+		n_projections=3, degrees_per_fov=180,
+		detector=Detector(pixel_size_um=0.65, rows=2160, columns=2560),
+		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
+		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
+	)
+
+
+@pytest.mark.parametrize(("requirement", "expected"), [
+	(phase.PaganinPadRequirement(alpha=0.06), ((20, 20), (20, 20), (20, 20), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=45), ((21, 22), (22, 22), (22, 23), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=50), ((22, 23), (22, 22), (22, 23), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=200), ((44, 44), (44, 45), (45, 45), (43, 43))),
+	(phase.BacPadRequirement(alpha=1.6), ((4, 4), (3, 3), (9, 9), (16, 16))),
+])
+def test_phase_padding_matches_owner_scan_table(owner_phase_scan, requirement, expected):
+	for length, (leading, trailing) in zip((32, 16, 2160, 2560), expected, strict=True):
+		before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, length, length))
+		assert before == ProjOrder(0, leading, leading)
+		assert after == ProjOrder(0, trailing, trailing)
+
+
+def test_slope_in_metres_has_the_same_padding_as_its_equivalent_alpha(owner_phase_scan):
+	# At 20 keV this slope in metres is alpha 50, including the cm-to-m conversion.
+	requirement = phase.PaganinPadRequirement(slope=2.466587147250488e-10)
+	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 32, 2560))
+	assert before == ProjOrder(0, 22, 32)
+	assert after == ProjOrder(0, 23, 33)
+	assert (before, after) == phase.PaganinPadRequirement(alpha=50).resolve(
+		owner_phase_scan, ProjOrder(3, 32, 2560),
+	)
+
+
+def test_phase_padding_uses_the_future_write_extent_on_both_axes(owner_phase_scan):
+	requirement = phase.PaganinPadRequirement(
+		alpha=0.06, future_pad=(ProjOrder(0, 10, 5), ProjOrder(0, 10, 15)),
+	)
+	# Both axes write 52 samples; geometry adds 40 and rounds the transform to 96.
+	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 32, 32))
+	assert before == after == ProjOrder(0, 22, 22)
+
+
+def test_multimaterial_passes_keep_the_odd_added_sample_after(owner_phase_scan):
+	# Geometry adds 40 to 11; rounding to 54 requires 21 before and 22 after.
+	requirement = phase.PaganinPadRequirement(phase_fft_passes=3)
+	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 11, 11))
+	assert before == ProjOrder(0, 63, 63)
+	assert after == ProjOrder(0, 66, 66)
+
+
+def test_zinger_then_paganin_keeps_the_owner_example_row_padding(owner_phase_scan):
+	dataset = resolve_streaming_plan(
+		[ZingerFilterStage(), PaganinFilterStage(alpha=0.06)],
+		owner_phase_scan, WindowConfig(rows=32),
+	)
+	assert dataset.pad_before.Y == dataset.pad_after.Y == 21
 
 
 def test_native_geometry_change_invalidates_the_prepared_phase_filter():

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable
 
 import numpy as np
 from pydantic import Field, model_validator
+from scipy.fft import next_fast_len
 
 from lftomo.pipeline.core import (
 	PadRequirement,
@@ -21,6 +22,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.prep.phase import (
+	_wavelength,
 	negative_log as _negative_log,
 	phase_fft_window,
 	phase_frequency_squared,
@@ -29,6 +31,55 @@ from lftomo.prep.phase import (
 )
 from lftomo.storage import buffer_view
 from lftomo.util.shapes import ImgSlice, IntIter, ProjOrder, Y
+
+
+@dataclass(frozen=True)
+class PaganinPadRequirement(PadRequirement):
+	"""Finite Fresnel and material-decay context on the transformed axes."""
+
+	alpha: float | None = None
+	slope: float | None = None
+	phase_fft_passes: int = 1
+
+	def __post_init__(self):
+		super().__post_init__()
+		if self.phase_fft_passes < 1:
+			raise ValueError("phase FFT passes must be positive")
+
+	def resolve(self, scan, input_shape, *, physical_shape=None):
+		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
+		wavelength = _wavelength(float(scan.energy_keV))
+		fresnel = np.pi * wavelength * float(scan.ssd_cm) / (float(scan.pixel_size_um) * 1e-4) ** 2
+		alpha = self.alpha if self.slope is None else 4 * np.pi * self.slope / (wavelength * 1e-2)
+		needed = int(np.ceil(fresnel))
+		if alpha is not None:
+			needed = max(needed, 2 * int(np.ceil(3 * np.sqrt(alpha * fresnel) / (2 * np.pi))))
+		length = input_shape + self.future_pad[0] + self.future_pad[1]
+		added = ProjOrder(0, *(
+			next_fast_len(getattr(length, axis) + needed) - getattr(length, axis)
+			for axis in ("Y", "X")
+		))
+		leading = added // added.make_with(2)
+		passes = added.make_with(self.phase_fft_passes)
+		return before + leading * passes, after + (added - leading) * passes
+
+
+@dataclass(frozen=True, kw_only=True)
+class BacPadRequirement(PadRequirement):
+	"""Three BAC decay lengths on each side, rounded to the FFT extent."""
+
+	alpha: float
+
+	def resolve(self, scan, input_shape, *, physical_shape=None):
+		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
+		needed = 2 * int(np.ceil(3 / np.sqrt(self.alpha)))
+		length = input_shape + self.future_pad[0] + self.future_pad[1]
+		added = ProjOrder(0, *(
+			next_fast_len(getattr(length, axis) + needed) - getattr(length, axis)
+			for axis in ("Y", "X")
+		))
+		leading = added // added.make_with(2)
+		return before + leading, after + added - leading
 
 
 def _managed_phase_filter(
@@ -277,7 +328,7 @@ class PaganinFilterStage(ProjectionStage):
 		produces_domain=PRESERVE,
 		produces_artifacts=("phase_filter",),
 		managed_artifacts=("phase_filter",),
-		required_pad=PadRequirement(phase_fft_y=True),
+		required_pad=PaganinPadRequirement(),
 	)
 
 	class Params(StageParams):
@@ -299,13 +350,9 @@ class PaganinFilterStage(ProjectionStage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		if params.enabled:
-			# The sampled FFT inverse has global support, including small
-			# oscillatory tails beyond its continuum exponential decay length.
-			# Retain physical detector rows so an ROI shares the full run's
-			# Fourier canvas and detector-edge treatment, also for affine terms.
 			required_pad = (
-				PadRequirement(full_source_axes=("Y",))
-				if params.slope is not None else cls.contract.required_pad
+				PaganinPadRequirement(slope=params.slope) if params.slope is not None
+				else PaganinPadRequirement(alpha=params.alpha)
 			)
 			if params.material_alpha != 0:
 				return replace(
@@ -480,6 +527,10 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 		alpha: float = Field(default=0.06, gt=0)
 		epsilon: float | None = 1e-8
 
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		return replace(cls.contract, required_pad=PaganinPadRequirement(alpha=params.alpha))
+
 	def prepare_projections(self, state: PipelineState) -> None:
 		prepare_phase_filter(self, state)
 
@@ -546,9 +597,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		if params.enabled:
 			return replace(
 				cls.contract, preferred_window_axis="Theta",
-				# The two-dimensional Fourier operator has global support. Keep
-				# real detector rows so a selected ROI shares the full-run canvas.
-				required_pad=PadRequirement(full_source_axes=("Y",)),
+				required_pad=BacPadRequirement(alpha=params.alpha),
 			)
 		return replace(
 			cls.contract,

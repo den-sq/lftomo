@@ -29,18 +29,18 @@ Enabled slope `phase.paganin` / `phase.paganin_filter` and BAC / BAC correction
 prefer `Theta`. Thus read → normalize → slope Paganin (or BAC) → stripe → recon
 runs as Y → Theta → Y sweeps. Theta windows contain the complete selected
 detector height and width plus the phase filter's real source context. A row
-selection is an output region of interest: slope/affine Paganin and BAC read the
-complete physical detector height instead of edge-filling at the selection
-boundary. Their sampled FFT kernel has global support; a finite halo based on
-the continuum exponential decay does not reproduce the full-detector result.
-The canonical window model clips source context at physical detector edges;
-internal numerical FFT padding remains separate.
+selection is an output region of interest: phase reads real neighboring rows
+up to its declared padding, clipped at physical detector edges. Paganin uses
+the larger of the Fresnel geometry count and three material-decay lengths on
+each side; BAC uses three decay lengths on each side. The total transformed
+length is rounded up with `next_fast_len`, with an odd extra sample placed
+after the window. Internal numerical FFT padding remains separate.
 
-For slope/affine Paganin and BAC, narrowing the output row selection therefore
-does not reduce the phase input height. Theta batch size still bounds the
-number of complete detector images held at once, and the preceding normalized
-intermediate includes all physical rows. Whole-selection runs with an output
-ROI likewise retain the complete detector height through phase retrieval.
+Narrowing a slope/affine Paganin or BAC output row selection can therefore
+reduce its phase input height. Theta batch size still bounds the number of
+images held at once, and earlier segments materialize the required context.
+These Fourier operators have global support, so a finite halo can change the
+result near a selected region's boundary compared with a full-detector run.
 
 BAC checks the completed held window before downstream processing. A
 non-finite result raises `BACNonFiniteError` with the affected source projection
@@ -84,9 +84,12 @@ callers; it does not segment a run.
 Two quantities remain separate in the resolved plan:
 
 1. Each Stage declares an algorithm requirement with
-   `StageContract.required_pad`. Slope and affine Paganin require all physical
-   Y source rows; legacy alpha Paganin uses the canonical `_phase_pad`
-   calculation. Bilateral filtering uses its kernel radius, and movement uses
+   `StageContract.required_pad`. `PaganinPadRequirement` owns the Fresnel and
+   alpha/slope decay calculation; `BacPadRequirement` owns BAC's decay count.
+   Both request Y and X context, rounding the extent that the Stage writes
+   plus its required context. Multimaterial uses the geometry-only Paganin
+   request, multiplied by its retrieval passes. Bilateral filtering uses its
+   kernel radius, and movement uses
    the ceiling of its maximum displacement. Requirements use semantic
    `DataShape` values; `fixed` is symmetric unless `fixed_after` is supplied.
 2. `WindowConfig.rows`, `theta`, and `columns` select core samples per window
@@ -196,8 +199,7 @@ compatible direction or fails before allocation with the Stage and axis named.
 Whole-volume mode remains valid. Prefetch remains separate work in #181.
 
 FFT-extent-sensitive Stages warn only when the plan partitions a declared
-sensitive axis. Legacy alpha Paganin in Y windows still uses fixed window and
-padding parity: first
+sensitive axis. Phase stages in Y windows use fixed window and padding parity: first
 `examples/b10_recon_current.py`, and then a frozen Tier-2 producer reference
 when that producer used the same extent. Windowed-vs-whole FFT equivalence is
 not claimed for that plan. Reference `metadata.yaml` should record window sizes, composed

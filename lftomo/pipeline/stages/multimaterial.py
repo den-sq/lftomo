@@ -9,10 +9,10 @@ from pydantic import Field, model_validator
 from scipy import ndimage
 
 from lftomo.pipeline.core import (
-	BoundedWorkRequest, BufferSpec, PadRequirement, PipelineState, Stage, StageContract, StageParams,
+	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.pipeline.stages.phase import slope_filter_shape
+from lftomo.pipeline.stages.phase import PaganinPadRequirement, slope_filter_shape
 from lftomo.prep.materials import fbp, fit_material_line, forward_project, predict_filter_error, segment_materials
 from lftomo.prep.phase import retrieve_single, wavelength_m
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
@@ -75,8 +75,8 @@ class MultimaterialStage(Stage):
 	def contract_for(cls, params):
 		from dataclasses import replace
 
-		return replace(cls.contract, required_pad=PadRequirement(
-			phase_fft_y=True, phase_fft_passes=params.n_iter + 1,
+		return replace(cls.contract, required_pad=PaganinPadRequirement(
+			phase_fft_passes=params.n_iter + 1,
 		))
 
 	def bounded_work_requests(self, input_spec):
