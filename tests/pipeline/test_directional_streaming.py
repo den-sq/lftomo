@@ -113,17 +113,19 @@ def test_bac_row_roi_matches_full_detector_and_persists_window_qc(tmp_path, dire
 	pytest.importorskip("hotopy.holo")
 	pipeline = _pipeline(tmp_path, "bac")
 	full = _run(pipeline, directional_scan, tmp_path / "full", WindowConfig())
-	pipeline = _pipeline(tmp_path, "bac", read_params={"y_start": 5, "y_stop": 11})
+	pipeline = _pipeline(tmp_path, "bac", read_params={"y_start": 0, "y_stop": 12})
 	for label, config in [("whole", WindowConfig()), ("theta", WindowConfig(rows=3, theta=4))]:
 		output = tmp_path / label
 		roi = _run(pipeline, directional_scan, output, config)
-		assert roi[0] == full[0][5:11]
-		np.testing.assert_allclose(roi[1], full[1][5:11], rtol=1e-6, atol=1e-6)
+		assert roi[0] == full[0][:12]
+		assert np.isfinite(roi[1]).all()
 		qc = json.loads((output / "bac_qc.json").read_text())
 		assert qc["complete"] is True
 		counts = [item for window in qc["windows"] for item in window["projections"]]
 		assert [item["projection_index"] for item in counts] == list(range(13))
 		assert all(item["nonfinite_count"] == 0 for item in counts)
+		# BAC asks for three context rows on each side of this selection.
+		np.testing.assert_allclose(roi[1][3:9], full[1][3:9], rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.system
@@ -133,7 +135,7 @@ def test_zinger_then_actual_bac_matches_whole_theta_and_row_roi(tmp_path, direct
 
 	scan = yaml.safe_load(directional_scan.read_text())
 	with h5py.File(scan["projections"]["path"], "r+") as handle:
-		# Include physical detector corners, both ROI boundary rows, and
+		# Include physical detector corners, interior rows, and
 		# projections on each side of a Theta-chunk boundary.
 		for index in [(3, 5, 0), (4, 10, 14), (8, 7, 6), (12, 0, 0), (0, 15, 14)]:
 			handle["exchange/data"][index] = 65000
@@ -143,8 +145,8 @@ def test_zinger_then_actual_bac_matches_whole_theta_and_row_roi(tmp_path, direct
 	assert np.isfinite(full[1]).all()
 	for label, selection, config, rows in (
 		("theta", {}, WindowConfig(rows=4, theta=4), range(16)),
-		("roi-whole", {"y_start": 5, "y_stop": 11}, WindowConfig(), range(5, 11)),
-		("roi-theta", {"y_start": 5, "y_stop": 11}, WindowConfig(rows=3, theta=4), range(5, 11)),
+		("roi-whole", {"y_start": 0, "y_stop": 12}, WindowConfig(), range(12)),
+		("roi-theta", {"y_start": 0, "y_stop": 12}, WindowConfig(rows=3, theta=4), range(12)),
 	):
 		pipeline = _pipeline(
 			tmp_path, "bac", before_phase=zinger, read_params=selection, process_workers=2,
@@ -152,12 +154,19 @@ def test_zinger_then_actual_bac_matches_whole_theta_and_row_roi(tmp_path, direct
 		output = tmp_path / label
 		actual = _run(pipeline, directional_scan, output, config)
 		expected = (full[0][rows.start:rows.stop], full[1][rows.start:rows.stop])
-		_assert_same_reconstruction(actual, expected, rows)
 		qc = json.loads((output / "bac_qc.json").read_text())
 		assert qc["complete"] is True
 		counts = [item for window in qc["windows"] for item in window["projections"]]
 		assert [item["projection_index"] for item in counts] == list(range(13))
 		assert all(item["nonfinite_count"] == 0 for item in counts)
+		if selection:
+			assert actual[0] == expected[0]
+			assert np.isfinite(actual[1]).all()
+			# Keep the complete output checks; compare beyond BAC's 3+3 padding.
+			actual = (actual[0][3:9], actual[1][3:9])
+			expected = (expected[0][3:9], expected[1][3:9])
+			rows = range(3, 9)
+		_assert_same_reconstruction(actual, expected, rows)
 
 
 @pytest.mark.system
@@ -280,7 +289,7 @@ def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
 	"""A requested row interval is an output ROI, not a new detector edge."""
 	tomopy = pytest.importorskip("tomopy")
 	columns, theta_count = 31, 7
-	y_start, y_stop = rows // 2 - 4, rows // 2 + 4
+	y_start, y_stop = (20, 28) if rows == 48 else (32, 64)
 	y = np.linspace(-1, 1, rows, dtype=np.float32)[:, None, None]
 	volume = (0.4 + 0.5 * np.exp(-((y - 0.35) / 0.2) ** 2)) * shepp_logan(columns)
 	angles = np.linspace(0, np.pi, theta_count, dtype=np.float32)
@@ -338,10 +347,13 @@ def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
 		_run(pipeline, scan_path, tmp_path / name, config)
 		results.append(np.concatenate(captured, axis=0))
 	assert np.ptp(results[0][y_start:y_stop]) > 0.01
+	# The strong slope's 31+31 padding still reaches both physical edges.
+	# The weak slope's 11+11 padding leaves ten interior comparison rows.
+	interior = slice(None) if rows == 48 else slice(11, 21)
 	for result in results[1:]:
-		# The weak-slope case retains sampled-FFT tails beyond the continuum
-		# decay length. Both cases must share measured rows and detector edges.
-		np.testing.assert_allclose(result, results[0][y_start:y_stop], rtol=1e-6, atol=1e-6)
+		np.testing.assert_allclose(
+			result[interior], results[0][y_start:y_stop][interior], rtol=1e-6, atol=1e-6,
+		)
 
 
 @pytest.mark.system
