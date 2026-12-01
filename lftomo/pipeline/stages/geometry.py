@@ -83,21 +83,10 @@ def transform_affine_projection(
 		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
 		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
 	)
+	source = image
 	destination = target
-	if destination is not None:
-		for rows in (
-			slice(None, writes.internal.axis_slice("Y").start),
-			slice(writes.internal.axis_slice("Y").stop, None),
-		):
-			if image[rows].size:
-				cv2.copyMakeBorder(
-					image[rows], 0, 0, stage.params.pad_x, stage.params.pad_x,
-					getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=destination[rows], value=0,
-				)
-		target = (
-			destination[writes.internal.axis_slice("Y")]
-			if reads.internal.axis_slice("Y") == writes.internal.axis_slice("Y") else None
-		)
+	if target is not None:
+		target = target[reads.internal.axis_slice("Y")]
 	image = image[reads.internal.axis_slice("Y")]
 	row_count = reads.internal.shape.Y
 	if stage.params.movement_enabled and (stage.params.movement_y != 0 or stage.params.movement_x != 0):
@@ -107,10 +96,7 @@ def transform_affine_projection(
 			(stage.params.movement_y * fraction, stage.params.movement_x * fraction),
 			order=3, mode="constant", cval=0.0,
 		)
-	if target is None:
-		width = stage.output_shape(ProjOrder(1, row_count, image.shape[1])).X
-		target = np.empty((row_count, width), dtype=image.dtype)
-	cv2.copyMakeBorder(
+	target = cv2.copyMakeBorder(
 		image, 0, 0, stage.params.pad_x, stage.params.pad_x,
 		getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=target, value=0,
 	)
@@ -135,13 +121,19 @@ def transform_affine_projection(
 		target[...] = cv2.warpAffine(
 			target, matrix, (width, row_count), flags=interpolation,
 		)
-	if destination is not None:
-		if reads.internal.axis_slice("Y") != writes.internal.axis_slice("Y"):
-			destination[writes.internal.axis_slice("Y")] = target[
-				writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos).axis_slice("Y")
-			]
-		return destination
-	return target
+	if destination is None:
+		return target
+	# The unpublished destination was the read canvas; restore its off-write rows.
+	for rows in (
+		slice(None, writes.internal.axis_slice("Y").start),
+		slice(writes.internal.axis_slice("Y").stop, None),
+	):
+		if source[rows].size:
+			cv2.copyMakeBorder(
+				source[rows], 0, 0, stage.params.pad_x, stage.params.pad_x,
+				getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=destination[rows], value=0,
+			)
+	return destination
 
 
 class SkewCorrectStage(Stage):
