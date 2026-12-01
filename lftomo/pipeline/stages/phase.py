@@ -68,16 +68,7 @@ def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 
 	if getattr(stage.params, "slope", None) is not None and not stage.params.enabled:
 		return
-	window = state.source_window
-	future = stage.contract.required_pad.future_pad
-	own = stage.contract.required_pad.resolve(
-		state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-	)
-	zero = ProjOrder(0, 0, 0)
-	reads = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
-		pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
-	)
+	reads = stage._window(state, read=True)
 	shape = (reads.internal.shape.Y, reads.internal.shape.X)
 	if getattr(stage.params, "slope", None) is None:
 		_resolved_phase_filter(state, shape, stage.params.alpha)
@@ -444,13 +435,7 @@ class BetaScaleStage(Stage):
 			raise ValueError("phase.beta_scale expects a three-dimensional tomography array")
 		if not self.params.enabled:
 			return state
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		data[state.work_index()][state.layout.point_index(
 			Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 		)] /= 4 * np.pi / _wavelength_cm(state.scan.energy_keV)
@@ -578,13 +563,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		if not self.params.enabled:
 			return state
 		data = np.asarray(state.working_array)
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		projections = []
 		for local_index in state.work_indices("Theta"):
 			source_index = state.source_window.source_index("Theta", local_index)
@@ -614,16 +593,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		own = self.contract.required_pad.resolve(
-			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-		)
-		zero = ProjOrder(0, 0, 0)
-		reads = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
-		)
+		reads = self._window(state, read=True)
 		_resolved_bac_kernel(
 			state, (reads.internal.shape.Y, reads.internal.shape.X),
 			self.params.alpha,
@@ -674,16 +644,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		own = self.contract.required_pad.resolve(
-			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-		)
-		zero = ProjOrder(0, 0, 0)
-		reads = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
-		)
+		reads = self._window(state, read=True)
 		shape = (reads.internal.shape.Y, reads.internal.shape.X)
 		alpha = float(self.params.alpha)
 

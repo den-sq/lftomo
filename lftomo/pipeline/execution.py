@@ -130,12 +130,16 @@ def _worker_state(
 	)
 
 
-def _work_ranges(state: PipelineState, axis: str) -> Iterator[DataRange]:
-	"""Assign one packed-buffer sample per task without deriving geometry."""
+def _work_ranges(state: PipelineState, axis: str, *, stage: Stage | None = None) -> Iterator[DataRange]:
+	"""Assign samples within the Stage's write window and worker assignment."""
 
 	assigned = state.assigned_range(axis)
 	axis_type = type(assigned.step)
-	for index in assigned.get_iter(IntIter):
+	indices = assigned.get_iter(IntIter)
+	if axis == "Y" and stage is not None:
+		rows = stage._write_rows(state)
+		indices = rows if state.work_range is None else (index for index in indices if index in rows)
+	for index in indices:
 		yield axis_type.drange(index, index + 1, 1)
 
 
@@ -144,24 +148,10 @@ def _work_states(
 ) -> Iterator[tuple[np.ndarray, PipelineState]]:
 	"""Derive numerical views while retaining the held window and full buffer."""
 
-	tasks = state
-	if axis == "Y":
-		window = state.source_window
-		future = stage.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		).internal
-		selected = writes.axis_slice("Y")
-		if state.work_range is None:
-			tasks = copy(state)
-			tasks.work_range = Y.drange(selected.start, selected.stop, selected.step)
+	writes = stage._window(state).internal if axis == "Y" else None
 	data = np.asarray(state.working_array)
-	for work_range in _work_ranges(tasks, axis):
+	for work_range in _work_ranges(state, axis, stage=stage):
 		index = getattr(work_range.start, axis)
-		if axis == "Y" and index not in range(selected.start, selected.stop, selected.step):
-			continue
 		row_state = copy(state)
 		row_state.work_range = work_range
 		scoped_envelope = axis == "Theta" and "phase_envelope" in state.artifacts
@@ -240,20 +230,8 @@ def _run_projection_views(stage: Stage, state: PipelineState) -> PipelineState:
 		raise TypeError(f"{stage.name} currently requires the NumPy backend")
 	if np.asarray(state.working_array).ndim != 3:
 		raise ValueError(f"{stage.name} expects a three-dimensional tomography array")
-	window = state.source_window
-	future = stage.contract.required_pad.future_pad
-	own = stage.contract.required_pad.resolve(
-		state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-	)
-	zero = ProjOrder(0, 0, 0)
-	writes = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-	)
-	reads = writes.rescope(
-		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
-	)
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
 	selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
 	for held, projection_state in _work_states(state, "Theta", stage=stage):
 		image = held[reads.internal.axis_slice("Y"), reads.internal.axis_slice("X")]
@@ -309,20 +287,8 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 		raise TypeError("phase.multimaterial requires NumPy tomography data")
 	if not np.issubdtype(state.working_array.dtype, np.floating):
 		raise TypeError("phase.multimaterial requires floating-point transmission")
-	window = state.source_window
-	future = stage.contract.required_pad.future_pad
-	own = stage.contract.required_pad.resolve(
-		state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-	)
-	zero = ProjOrder(0, 0, 0)
-	writes = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-	)
-	reads = writes.rescope(
-		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
-	)
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
 	source = state.working_array[state.layout.point_index(
 		Y=reads.internal.axis_slice("Y"), X=reads.internal.axis_slice("X"),
 	)]
@@ -437,14 +403,15 @@ def run_sinogram_chain_kernel(
 	timings = [0.0] * len(stages) if collect_timings else []
 	for working, row_state in _work_states(state, "Y", stage=stages[0], work_keys=work_keys):
 		for index, stage in enumerate(stages):
-			for _ in _work_states(row_state, "Y", stage=stage):
-				_limit_worker_cpu_threads(stage)
-				started = time.perf_counter() if collect_timings else None
-				result = stage.run_sinogram(working, row_state)
-				if started is not None:
-					timings[index] += time.perf_counter() - started
-				if result is not None and result is not working:
-					working[...] = result
+			if row_state.work_range.start.Y not in stage._write_rows(row_state):
+				continue
+			_limit_worker_cpu_threads(stage)
+			started = time.perf_counter() if collect_timings else None
+			result = stage.run_sinogram(working, row_state)
+			if started is not None:
+				timings[index] += time.perf_counter() - started
+			if result is not None and result is not working:
+				working[...] = result
 	return tuple(timings)
 
 
@@ -458,19 +425,7 @@ def _prepare_bounded_work(
 	no single dispatched axis to validate against every requested layout.
 	"""
 
-	window = state.source_window
-	requirement = stages[0].contract.required_pad
-	before, after = requirement.future_pad
-	if axis != "Y":
-		own = requirement.resolve(
-			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-		)
-		before, after = before + own[0], after + own[1]
-	zero = ProjOrder(0, 0, 0)
-	selected = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - before, zero),
-		pad_after=ProjOrder.param_max(window.pad_after - after, zero),
-	)
+	selected = stages[0]._window(state, read=axis != "Y")
 	input_spec = BufferSpec(
 		replace(selected.shape, **selected.frange.length.as_dict()).to(state.layout),
 		state.working_array.dtype,
@@ -606,12 +561,13 @@ def run_affine_fill_kernel(
 	_limit_worker_cpu_threads(stage)
 	from lftomo.pipeline.stages.geometry import transform_affine_projection
 
+	state = _worker_state(source, payload, work_range)
 	source_values = source.array()
 	target_values = target.array()
 	for projection in work_range.get_iter(IntIter):
 		image = source_values[type(source.shape).point_index(Theta=projection)]
 		transform_affine_projection(
-			stage, image, payload.source_window, projection, payload.dataset.physical_shape,
+			stage, image, state, projection,
 			target=target_values[type(target.shape).point_index(Theta=projection)],
 		)
 
@@ -997,10 +953,10 @@ def run_bounded_sinogram_segment(
 			try:
 				rows = executor.submit_all(run_sinogram_chain_kernel, (
 					(
-						state.working_array, tuple(stages), _payload(state), row_state.work_range,
+						state.working_array, tuple(stages), _payload(state), work_range,
 						timing_observer is not None, work_keys,
 					)
-					for _, row_state in _work_states(state, "Y", stage=stages[0])
+					for work_range in _work_ranges(state, "Y", stage=stages[0])
 				))
 			except BaseException as error:
 				if failure_observer is not None:
@@ -1016,15 +972,16 @@ def run_bounded_sinogram_segment(
 			# ndarray-only hermetic execution is deliberately serial.
 			for working, row_state in _work_states(state, "Y", stage=stages[0], work_keys=work_keys):
 				for member_index, stage in enumerate(stages):
-					for _ in _work_states(row_state, "Y", stage=stage):
-						if checkpoint is not None:
-							checkpoint()
-						started = time.perf_counter() if timing_observer is not None else None
-						result = stage.run_sinogram(working, row_state)
-						if started is not None:
-							member_samples[member_index].append(time.perf_counter() - started)
-						if result is not None and result is not working:
-							working[...] = result
+					if row_state.work_range.start.Y not in stage._write_rows(row_state):
+						continue
+					if checkpoint is not None:
+						checkpoint()
+					started = time.perf_counter() if timing_observer is not None else None
+					result = stage.run_sinogram(working, row_state)
+					if started is not None:
+						member_samples[member_index].append(time.perf_counter() - started)
+					if result is not None and result is not working:
+						working[...] = result
 	finally:
 		_release_bounded_work(state, requests)
 	if timing_observer is not None:

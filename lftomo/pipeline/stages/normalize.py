@@ -143,13 +143,7 @@ class WeightedNormalizeStage(Stage):
 
 		output, working = _normalization_output(state)
 		layout = state.layout
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		if working.ndim != 3:
 			raise ValueError("weighted-normalize expects a three-dimensional working array")
 		flats = _flat_fields(state, working, layout)[FlatFieldOrder.point_index(Y=writes.internal.axis_slice("Y"))]
@@ -269,16 +263,10 @@ class BeamTrackingNormalizeStage(Stage):
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.beam_tracking expects a three-dimensional array")
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		pre_gain, post_gain, pre_dark, post_dark = (
 			field[writes.internal.axis_slice("Y")] for field in _tracking_fields(
-				state, window.with_pad().shape.Y, self.params.component_names,
+				state, state.source_window.with_pad().shape.Y, self.params.component_names,
 			)
 		)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
@@ -345,13 +333,7 @@ class BeamKeyframesNormalizeStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		output, data = _normalization_output(state)
 		layout = state.layout
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		start, stop = writes.axis_slice("Y").start, writes.axis_slice("Y").stop
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		ref = state.artifacts.get("calibration_bundle")
@@ -464,13 +446,7 @@ class BeamBasisFitNormalizeStage(Stage):
 		descriptor = bundle.component(self.params.component)
 		if descriptor.kind != "beam_basis" or descriptor.coordinate_frame != "beam":
 			raise ValueError("beam-basis component must have kind='beam_basis' in beam coordinates")
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		start, stop = writes.axis_slice("Y").start, writes.axis_slice("Y").stop
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		basis = bundle.read_component(self.params.component, y_start=start, y_stop=stop)
@@ -492,7 +468,7 @@ class BeamBasisFitNormalizeStage(Stage):
 		qcs, coefficients, violations = [], [], []
 		for index in state.work_indices("Theta"):
 			image = data[layout.point_index(Theta=index)]
-			mask = self._mask(state, layout, index, window.with_pad().shape.extract(Proj).as_tuple())
+			mask = self._mask(state, layout, index, state.source_window.with_pad().shape.extract(Proj).as_tuple())
 			fit = fit_projection_beam(
 				image, basis, detector=detector,
 				air_mask=None if mask is None else mask[writes.internal.axis_slice("Y")],
@@ -590,13 +566,7 @@ class ThetaSwitchNormalizeStage(Stage):
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.theta_switch expects a three-dimensional tomography array")
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		flats = _flat_fields(state, data, layout)[
 			FlatFieldOrder.point_index(Y=writes.internal.axis_slice("Y"))
 		]
@@ -647,16 +617,10 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 		return
 	data = np.asarray(state.working_array)
 	layout = state.layout
-	window = state.source_window
-	future = stage.contract.required_pad.future_pad
-	zero = ProjOrder(0, 0, 0)
-	writes = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-	)
+	writes = stage._window(state)
 	pre_gain, post_gain, _pre_dark, _post_dark = (
 		field[writes.internal.axis_slice("Y")] for field in _tracking_fields(
-			state, window.with_pad().shape.Y, stage.params.component_names,
+			state, state.source_window.with_pad().shape.Y, stage.params.component_names,
 		)
 	)
 	data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]

@@ -220,13 +220,7 @@ class BeamBandShiftNormalizeStage(Stage):
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
-			window = state.source_window
-			future = self.contract.required_pad.future_pad
-			zero = ProjOrder(0, 0, 0)
-			writes = window.rescope(
-				pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-				pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-			)
+			writes = self._window(state)
 			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"))]
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]

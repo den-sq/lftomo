@@ -581,6 +581,27 @@ class Stage(ABC):
 
 		return source
 
+	def _window(self, state: PipelineState, *, read: bool = False) -> TomoWindow:
+		"""Derive this Stage's write extent, or its read extent including own padding."""
+
+		window = state.source_window
+		before, after = self.contract.required_pad.future_pad
+		if read:
+			own = self.contract.required_pad.resolve(
+				state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+			)
+			before, after = before + own[0], after + own[1]
+		return window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - before, ProjOrder(0, 0, 0)),
+			pad_after=ProjOrder.param_max(window.pad_after - after, ProjOrder(0, 0, 0)),
+		)
+
+	def _write_rows(self, state: PipelineState) -> range:
+		"""Buffer rows written by this Stage, with constant-time membership checks."""
+
+		rows = self._window(state).internal.axis_slice("Y")
+		return range(rows.start, rows.stop, rows.step)
+
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
 		"""Declare reusable segment work from the current window's buffer geometry."""
 

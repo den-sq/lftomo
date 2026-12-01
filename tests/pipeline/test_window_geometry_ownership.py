@@ -106,27 +106,20 @@ def test_stage_reads_and_writes_follow_the_planned_window():
 	values[:, :, 4] = 3
 	state = attach_source_geometry(pipeline.LocalArray(values, ProjOrder(*values.shape)), scan, Recon(pipeline=[]))
 	state.dataset, state.source_window = dataset, window
-	zero = ProjOrder(0, 0, 0)
-	for stage in stages:
-		future = stage.contract.required_pad.future_pad
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+	for stage, rows in zip(stages, (slice(1, 73), slice(21, 53))):
 		if isinstance(stage, PaganinFilterStage):
 			values[:, :, 4] = 2
 		before = values.copy()
 		stage.run(state)
 		changed = np.flatnonzero(np.any(values != before, axis=(0, 2)))
-		np.testing.assert_array_equal(changed, list(writes.internal.int_iter("Y")))
+		np.testing.assert_array_equal(changed, np.arange(rows.start, rows.stop))
 		assert state.source_window is window
 		if isinstance(stage, PaganinFilterStage):
 			expected = values.copy()
 			values[...] = before
 			values[:, (0, -1), :] = 100
 			stage.run(state)
-			np.testing.assert_array_equal(values[:, writes.internal.axis_slice("Y")],
-				expected[:, writes.internal.axis_slice("Y")])
+			np.testing.assert_array_equal(values[:, rows], expected[:, rows])
 
 
 def test_affine_pad_x_shape_arithmetic_has_one_canonical_owner():

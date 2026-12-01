@@ -112,19 +112,13 @@ class ManualCenterStage(Stage):
 			raise ValueError("center.manual expects a three-dimensional tomography array")
 		if self.params.tilt == 0:
 			return _store_center(state, self.params.value_px)
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		assigned = state.assigned_range("Y")
+		indices = range(assigned.start.Y, assigned.stop.Y, assigned.step.Y)
 		rows = np.asarray([
-			window.source_index("Y", index)
+			state.source_window.source_index("Y", index)
 			for index in writes.internal.int_iter("Y")
-			if assigned.start.Y <= index < assigned.stop.Y
-			and (index - assigned.start.Y) % assigned.step.Y == 0
+			if index in indices
 		], dtype=np.float32)
 		return _store_center(state, self.params.values_at_rows(rows))
 
@@ -193,13 +187,7 @@ class EntropyLocalCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		row_count = writes.internal.frange.length.Y
 		index = row_count // 2 if self.params.slice_index is None else self.params.slice_index
@@ -398,13 +386,7 @@ class VoCenterStage(Stage):
 		return coefficients, residuals, mask, iterations, clipping_limited
 
 	def _tilt_center(self, state: PipelineState, data: np.ndarray, layout: type) -> np.ndarray:
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		row_count = writes.internal.frange.length.Y
 		count = min(self.params.tilt_samples, row_count)
@@ -473,13 +455,7 @@ class VoCenterStage(Stage):
 			if self.params.tilt_fit == "polynomial":
 				center = self._tilt_center(state, data, layout)
 			else:
-				window = state.source_window
-				future = self.contract.required_pad.future_pad
-				zero = ProjOrder(0, 0, 0)
-				writes = window.rescope(
-					pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-					pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-				)
+				writes = self._window(state)
 				data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 				row_count = writes.internal.frange.length.Y
 				index = row_count // 2 if self.params.ind is None else self.params.ind
@@ -518,13 +494,7 @@ class PhaseCorrelationCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		projection_count = writes.internal.frange.length.Theta
 		if projection_count < 2:

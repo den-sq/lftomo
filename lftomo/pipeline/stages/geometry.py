@@ -61,28 +61,16 @@ _BORDER_MODE = {
 def transform_affine_projection(
 	stage: "AffineSkewMovementStage",
 	image: np.ndarray,
-	source_window: TomoWindow,
+	state: PipelineState,
 	local_projection: int,
-	physical_shape,
 	target: np.ndarray | None = None,
 ) -> np.ndarray:
 	"""Transform the Stage's read rows and publish only its write rows."""
 
 	import cv2
 
-	future = stage.contract.required_pad.future_pad
-	zero = ProjOrder(0, 0, 0)
-	writes = source_window.rescope(
-		pad=ProjOrder.param_max(source_window.pad_before - future[0], zero),
-		pad_after=ProjOrder.param_max(source_window.pad_after - future[1], zero),
-	)
-	# AffineSkewMovementStage declares only fixed padding, so resolving its
-	# requirement does not use scan metadata or the planning input extent.
-	own = stage.contract.required_pad.resolve(None, source_window.shape, physical_shape=physical_shape)
-	reads = writes.rescope(
-		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
-	)
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
 	source = image
 	destination = target
 	if target is not None:
@@ -90,7 +78,7 @@ def transform_affine_projection(
 	image = image[reads.internal.axis_slice("Y")]
 	row_count = reads.internal.shape.Y
 	if stage.params.movement_enabled and (stage.params.movement_y != 0 or stage.params.movement_x != 0):
-		fraction = source_window.source_index("Theta", local_projection) / physical_shape.Theta
+		fraction = state.source_window.source_index("Theta", local_projection) / state.dataset.physical_shape.Theta
 		image = shift(
 			image,
 			(stage.params.movement_y * fraction, stage.params.movement_x * fraction),
@@ -173,13 +161,7 @@ class SkewCorrectStage(Stage):
 			return state
 		import cv2
 
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
+		writes = self._window(state)
 		height = writes.internal.shape.Y
 		width = data.shape[layout.axis_of("X")]
 		center = (
@@ -243,20 +225,8 @@ class MovementCorrectStage(Stage):
 		layout = state.layout
 		if not self.params.enabled or (self.params.y == 0 and self.params.x == 0):
 			return state
-		window = state.source_window
-		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
-		own = self.contract.required_pad.resolve(
-			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-		)
-		reads = writes.rescope(
-			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
-		)
+		writes = self._window(state)
+		reads = self._window(state, read=True)
 		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
 		for projection in state.work_indices("Theta"):
 			fraction = state.source_window.source_index("Theta", projection) / state.dataset.physical_shape.Theta
@@ -373,8 +343,7 @@ class AffineSkewMovementStage(Stage):
 		for projection in state.work_indices("Theta"):
 			image = data[input_layout.point_index(Theta=projection)]
 			transform_affine_projection(
-				self, image, state.source_window, projection,
-				state.dataset.physical_shape,
+				self, image, state, projection,
 				target=output[self.target_layout.point_index(Theta=projection)],
 			)
 		result = commit_output(
