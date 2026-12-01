@@ -1,7 +1,7 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Helical, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import BufferSpec, Pipeline, PipelineState
+from lftomo.pipeline import BufferSpec, Pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.planning import stage_output_spec
 from lftomo.pipeline.stages import HelicalIndexRemapStage, STAGE_REGISTRY, create_stage

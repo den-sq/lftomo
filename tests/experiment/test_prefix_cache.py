@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import make_dataclass
+from dataclasses import make_dataclass, replace
 import inspect
 import json
 import multiprocessing
@@ -37,7 +37,7 @@ from lftomo.experiment import (
 from lftomo.experiment.runner import ExperimentInputs, TrialExecution
 from lftomo.experiment.prefix_cache import _fingerprint, _hash_document
 from lftomo.util.converter import CONVERTER
-from lftomo.pipeline import Pipeline, PipelineRunContext, PipelineState, Stage, StageContract
+from lftomo.pipeline import Pipeline, PipelineRunContext, Stage, StageContract
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, buffer_view
 from lftomo.util.shapes import ProjOrder, X, Y
@@ -230,17 +230,11 @@ def scan():
 
 
 def state(configs, values):
-	physical = ProjOrder(*values.shape)
-	dataset = TomoDataSet.from_range(
-		CTFov(physical.Theta, 180, 1), physical, Y(physical.Y),
-		dtype=values.dtype, angles=np.linspace(0, np.pi, physical.Theta, endpoint=False),
+	initial = attach_source_geometry(
+		LocalArray(values, ProjOrder(*values.shape)), scan(), Recon(pipeline=list(configs)),
+		physical_theta=values.shape[0],
 	)
-	return PipelineState(
-		working_array=np.empty((0,), dtype=np.float32),
-		scan=scan(),
-		recon=Recon(pipeline=list(configs)),
-		dataset=dataset, source_window=TomoWindow.from_bounds(physical, dtype=values.dtype),
-	)
+	return replace(initial, working_array=np.empty((0,), dtype=np.float32))
 
 
 def config(stage_id, algorithm, **params):

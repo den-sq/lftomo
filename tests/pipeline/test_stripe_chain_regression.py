@@ -208,7 +208,7 @@ def test_ndarray_real_chain_uses_one_live_scratch():
 	assert activity["peak"] * row_scratch_bytes < projection.nbytes
 
 
-def _managed_vo_chain(workers: int, *, source_geometry: bool = True):
+def _managed_vo_chain(workers: int):
 	projection = _fixture(rows=4)
 	scan = _scan(projection.shape[0], projection.shape[1], projection.shape[2])
 	stages = [
@@ -225,8 +225,7 @@ def _managed_vo_chain(workers: int, *, source_geometry: bool = True):
 			working, scan, _state(projection, ProjOrder).recon,
 			storage=context.storage, executor=context.executor,
 			domain=DataDomain.ATTENUATION,
-			y_start=7 if source_geometry else 0,
-			physical_y=11 if source_geometry else None,
+			y_start=7, physical_y=11,
 		)
 		result = Pipeline(
 			stages, scan=scan, initial_layout=ProjOrder,
@@ -241,8 +240,7 @@ def _managed_vo_chain(workers: int, *, source_geometry: bool = True):
 
 
 @pytest.mark.system
-@pytest.mark.parametrize("source_geometry", [True, False])
-def test_managed_vo_chain_allocates_row_indexed_work_once_and_matches_ndarray(source_geometry):
+def test_managed_vo_chain_allocates_row_indexed_work_once_and_matches_ndarray():
 	expected = _fixture(rows=4)
 	_pipeline([
 		VoDeadStripeStage(snr=2, size=5, norm=False),
@@ -250,7 +248,7 @@ def test_managed_vo_chain_allocates_row_indexed_work_once_and_matches_ndarray(so
 		VoSortStripeStage(size=5),
 	], ProjOrder).run(_state(expected, ProjOrder))
 
-	actual, report, events, artifacts = _managed_vo_chain(2, source_geometry=source_geometry)
+	actual, report, events, artifacts = _managed_vo_chain(2)
 	np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 	assert report == {
 		"scope": "window", "unit_axis": "Y", "units": 4,

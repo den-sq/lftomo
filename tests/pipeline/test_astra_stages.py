@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import Backend, Pipeline, PipelineState
+from lftomo.pipeline import Backend, Pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import AstraCudaStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
@@ -18,8 +18,6 @@ ALGORITHMS = {
 	"cgls_cuda": ("CGLS_CUDA", True),
 	"em_cuda": ("EM_CUDA", True),
 }
-
-
 from tests.sample_data import attach_source_geometry
 
 

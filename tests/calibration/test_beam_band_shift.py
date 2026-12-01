@@ -10,7 +10,7 @@ from lftomo.calibration import (
 	BeamBandShiftModel, CalibrationBuildSession, CalibrationBundle, CalibrationManifest, stream_sha256,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, PipelineRunContext, PipelineState
+from lftomo.pipeline import LocalArray, PipelineRunContext
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import BeamBandShiftNormalizeStage, create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder

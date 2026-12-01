@@ -1,3 +1,4 @@
+from dataclasses import replace
 import sys
 from types import SimpleNamespace
 
@@ -6,23 +7,17 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, ConeGeometry, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import (
 	HDF5VolumeWriteStage, NPYVolumeWriteStage, NeuroglancerWriteStage, STAGE_REGISTRY, create_stage,
 )
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+from tests.sample_data import attach_source_geometry
 
 
-def _state(array, config, output, *, dataset=None, source_window=None):
-	if dataset is None:
-		physical = ProjOrder(Theta=3, Y=array.shape[0], X=array.shape[2])
-		dataset = TomoDataSet.from_range(
-			CTFov(3, 180, 1), physical, Y(physical.Y), dtype=array.dtype,
-			angles=np.linspace(0, np.pi, 3, endpoint=False),
-		)
-		source_window = next(iter(dataset))
-	return PipelineState(
+def _state(array, config, output):
+	return attach_source_geometry(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -34,7 +29,6 @@ def _state(array, config, output, *, dataset=None, source_window=None):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config], output_path=output),
-		dataset=dataset, source_window=source_window,
 	)
 
 
@@ -47,43 +41,29 @@ def _streaming_state(array, config, output, *, start, total_rows):
 	source_window = TomoWindow.from_bounds(
 		physical, y=(start, start + array.shape[0]), dtype=array.dtype,
 	)
-	return _state(array, config, output, dataset=dataset, source_window=source_window)
-
-
-def test_hdf5_writer_writes_volume_and_records_output(tmp_path):
-	config = StageConfig(
-		kind="write",
-		algorithm="hdf5_volume",
-		params={"dataset": "exchange/recon", "compression": None},
-	)
-	working = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
-	stage = create_stage(config)
-	result = Pipeline([stage]).run(_state(working, config, tmp_path))
-	path = tmp_path / "reconstruction.h5"
-
-	assert STAGE_REGISTRY["write.hdf5_volume"] is HDF5VolumeWriteStage
-	with h5py.File(path) as handle:
-		np.testing.assert_array_equal(handle["exchange/recon"], working)
-	assert result.artifacts["output_files"] == [path]
+	return replace(_state(array, config, output), dataset=dataset, source_window=source_window)
 
 
 def test_hdf5_writer_places_streaming_interiors_at_global_output_rows(tmp_path):
 	config = StageConfig(
 		kind="write", algorithm="hdf5_volume",
-		params={"dataset": "recon", "compression": None},
+		params={"dataset": "exchange/recon", "compression": None},
 	)
 	stage = create_stage(config)
+	expected = np.arange(4 * 3 * 4, dtype=np.float32).reshape(4, 3, 4)
 	first = _streaming_state(
-		np.full((2, 3, 4), 1, np.float32), config, tmp_path, start=0, total_rows=4,
+		expected[:2], config, tmp_path, start=0, total_rows=4,
 	)
 	second = _streaming_state(
-		np.full((2, 3, 4), 2, np.float32), config, tmp_path, start=2, total_rows=4,
+		expected[2:], config, tmp_path, start=2, total_rows=4,
 	)
-	stage.run(first)
-	stage.run(second)
-	with h5py.File(tmp_path / "reconstruction.h5") as handle:
-		np.testing.assert_array_equal(handle["recon"][:2], 1)
-		np.testing.assert_array_equal(handle["recon"][2:], 2)
+	Pipeline([stage]).run(first)
+	result = Pipeline([stage]).run(second)
+	path = tmp_path / "reconstruction.h5"
+	assert STAGE_REGISTRY["write.hdf5_volume"] is HDF5VolumeWriteStage
+	with h5py.File(path) as handle:
+		np.testing.assert_array_equal(handle["exchange/recon"], expected)
+	assert result.artifacts["output_files"] == [path]
 
 
 def test_npy_writer_produces_float32_volume_and_preserves_existing_output(tmp_path):
@@ -115,7 +95,7 @@ def test_npy_writer_streams_selected_rows_and_overwrites_only_when_requested(tmp
 	expected = np.arange(5 * 3 * 4, dtype=np.float32).reshape(5, 3, 4)
 	for window in dataset:
 		rows = dataset.full_window().packed_index(window, Y)[0]
-		state = _state(expected[rows], config, tmp_path, dataset=dataset, source_window=window)
+		state = replace(_state(expected[rows], config, tmp_path), dataset=dataset, source_window=window)
 		stage.run(state)
 	path = tmp_path / "reconstruction.npy"
 	np.testing.assert_array_equal(np.load(path), expected)

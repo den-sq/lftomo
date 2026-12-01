@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineRunContext, PipelineState
+from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineRunContext
 from lftomo.pipeline.core import ProjectionStage, Stage, StageContract
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.execution import (
@@ -33,7 +33,6 @@ from lftomo.pipeline.stages import (
 )
 from lftomo.storage import ManagedBuffer
 from lftomo.util.shapes import Proj, ProjOrder, ReconOrder, SinoOrder, Theta, X, Y
-from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry
 
 
@@ -531,15 +530,10 @@ def test_tiff_process_dispatch_passes_handles_not_slices(tmp_path, monkeypatch):
 			ReconOrder(Y=2, Z=4, X=4), np.float32, role="reconstruction",
 		)
 		working.array()[...] = 1
-		state = PipelineState(
+		state = attach_source_geometry(
 			working, _scan(theta=2, rows=2, columns=4), _recon(tmp_path),
 			storage=context.storage, executor=context.executor,
 			domain=DataDomain.RECON,
-			dataset=TomoDataSet.from_range(
-				CTFov(2, 180, 1), ProjOrder(2, 2, 4), Y(2),
-				dtype=np.float32, angles=np.array([0, np.pi / 2]),
-			),
-			source_window=TomoWindow.from_bounds(ProjOrder(2, 2, 4), dtype=np.float32),
 		)
 		captured = []
 

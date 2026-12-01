@@ -17,8 +17,8 @@ from lftomo.pipeline.stages import (
 from lftomo.pipeline.stages.phase import _paganin_transfer
 from lftomo.prep.phase import phase_fft_window, phase_pad, phase_unpad, retrieve_single
 from lftomo.storage import ManagedBuffer
-from lftomo.util.shapes import Proj, ProjOrder, SinoOrder, Y
-from lftomo.util.window import CTFov, DataRef, TomoDataSet, TomoWindow
+from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
+from lftomo.util.window import DataRef, TomoWindow
 from tests.pipeline.test_process_dispatch import _recon, _scan
 from tests.sample_data import attach_source_geometry
 
@@ -177,17 +177,12 @@ def test_serial_affine_stage_prepares_envelope_once(reference, kind):
 		assert state.artifacts["phase_envelope"].shape == values.shape
 
 
-def test_planning_counts_the_real_frequency_canvas():
+def test_planning_counts_the_real_frequency_canvas(reference):
 	stage = PaganinStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]])
-	physical = ProjOrder(7, 10, 12)
-	dataset = TomoDataSet.from_range(
-		CTFov(7, 180, 1), physical, Y(10), dtype=np.float32,
-		angles=np.linspace(0, np.pi, 7, endpoint=False),
-	)
+	state = _state(reference["transmission"])
 	plan = validate_pipeline(
 		[TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), stage],
-		_scan(theta=7, rows=10, columns=12),
-		dataset=dataset, source_window=TomoWindow.from_bounds(physical, dtype=np.float32),
+		state.scan, dataset=state.dataset, source_window=state.source_window,
 	)
 	allocation = next(event for event in plan.allocation_schedule if event.role == "phase_filter")
 	assert allocation.bytes == 15 * 10 * np.dtype(np.float64).itemsize

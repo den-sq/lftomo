@@ -30,19 +30,17 @@ from lftomo.experiment.runner import ExperimentInputs, TrialExecution
 from lftomo.experiment.cli import load_experiment_config
 from lftomo.experiment.selection import select_candidates
 from lftomo.experiment.models import OutputRecord
-from lftomo.pipeline import NumpyBackend, Pipeline, PipelineState
+from lftomo.pipeline import NumpyBackend, Pipeline
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import create_stage
 from lftomo.storage import LocalArray
 from lftomo.util.shapes import ProjOrder
 
 from lftomo.util.window import TomoWindow
+from tests.sample_data import attach_source_geometry
 
 
 HASHES = [f"{index:064x}" for index in range(1, 10)]
-
-
-from tests.sample_data import attach_source_geometry
 
 
 def experiment_config():

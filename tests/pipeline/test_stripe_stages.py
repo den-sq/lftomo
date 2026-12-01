@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState, run_sinogram_stage
+from lftomo.pipeline import LocalArray, Pipeline, run_sinogram_stage
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.storage import PipelineRunContext
 from lftomo.util.shapes import ProjOrder, SinoOrder

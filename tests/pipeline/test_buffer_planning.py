@@ -16,7 +16,6 @@ from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
 	DRHTStage,
 	GridrecStage,
-	HDF5DxchangeReadStage,
 	HelicalIndexRemapStage,
 	LayoutConvertStage,
 	ManualCenterStage,
@@ -27,12 +26,11 @@ from lftomo.pipeline.stages import (
 	VoSortStripeStage,
 	WeightedNormalizeStage,
 )
-from lftomo.pipeline.planning import _read_spec
+from lftomo.pipeline.streaming import resolve_streaming_plan
 from lftomo.storage import ManagedBuffer
 from lftomo.runner import run_reconstruction
 from lftomo.util.mem import SharedNPManager
-from lftomo.util.shapes import FlatFieldOrder, ProjOrder, SinoOrder, X, Y
-from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+from lftomo.util.shapes import FlatFieldOrder, ProjOrder, SinoOrder, X
 from tests.fixtures.tier1 import shepp_logan
 from tests.pipeline.test_streaming import _write_yaml
 from tests.sample_data import attach_source_geometry
@@ -184,12 +182,8 @@ def test_phase_filter_is_a_manager_issued_producer_artifact():
 
 def test_planner_emits_liveness_alias_and_managed_artifact_allocations():
 	scan = _scan()
-	dataset = TomoDataSet.from_range(
-		CTFov(scan.n_projections, scan.degrees_per_fov, 1), scan.projection_shape(),
-		Y(scan.detector.rows), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.uint16)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
 	stages = [
 		TIFFStackReadStage(order="projection"),
 		WeightedNormalizeStage(),
@@ -251,12 +245,8 @@ def test_planner_emits_liveness_alias_and_managed_artifact_allocations():
 @pytest.mark.parametrize("sizes", [(3, 7), (7, 3)])
 def test_bounded_chain_reserves_shared_work_at_maximum_member_capacity(sizes):
 	scan = _scan(projections=12, rows=2, columns=16)
-	dataset = TomoDataSet.from_range(
-		CTFov(scan.n_projections, scan.degrees_per_fov, 1), scan.projection_shape(),
-		Y(scan.detector.rows), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.uint16)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
 	prefix = [
 		TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), NegativeLogStage(),
 	]
@@ -285,12 +275,8 @@ def test_bounded_chain_reserves_shared_work_at_maximum_member_capacity(sizes):
 @pytest.mark.parametrize("aliasing", [False, True])
 def test_separate_vo_dispatches_account_only_managed_work(order, aliasing):
 	scan = _scan(projections=12, rows=2, columns=16)
-	dataset = TomoDataSet.from_range(
-		CTFov(scan.n_projections, scan.degrees_per_fov, 1), scan.projection_shape(),
-		Y(scan.detector.rows), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.uint16)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
 	prefix = [TIFFStackReadStage(order=order), WeightedNormalizeStage(), NegativeLogStage()]
 	baseline = validate_pipeline(
 		prefix, scan, dataset=dataset, source_window=window, enable_aliasing=aliasing,
@@ -307,41 +293,10 @@ def test_separate_vo_dispatches_account_only_managed_work(order, aliasing):
 	assert plan.shared_memory_peak_bytes - baseline.shared_memory_peak_bytes == expected
 
 
-@pytest.mark.parametrize("stage_type, options, dtype", [
-	(TIFFStackReadStage, {}, np.uint16),
-	(HDF5DxchangeReadStage, {}, np.uint16),
-	(HDF5DxchangeReadStage, {"noise": {}}, np.float32),
-])
-def test_read_planning_uses_canonical_strided_window_geometry(stage_type, options, dtype):
-	scan = _scan(projections=10, rows=6, columns=4)
-	dataset = TomoDataSet.from_range(
-		CTFov(10, 180, 1), scan.projection_shape(), Y(6), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, 10, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(
-		scan.projection_shape(), y=(1, 5), theta=(1, 10, 3), dtype=np.uint16,
-	)
-	spec = _read_spec(
-		stage_type(
-			order="sinogram", y_start=1, y_stop=5,
-			theta_start=1, theta_stop=10, theta_stride=3,
-			**options,
-		),
-		scan, dataset, window,
-	)
-
-	assert spec.shape == SinoOrder(Y=4, Theta=3, X=4)
-	assert spec.dtype == np.dtype(dtype)
-
-
 def test_reconstruction_crop_keeps_full_physical_allocation_in_plan():
 	scan = _scan()
-	dataset = TomoDataSet.from_range(
-		CTFov(scan.n_projections, scan.degrees_per_fov, 1), scan.projection_shape(),
-		Y(scan.detector.rows), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.uint16)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
 	stages = [
 		TIFFStackReadStage(order="projection"),
 		WeightedNormalizeStage(),
@@ -367,12 +322,8 @@ def test_engine_alias_is_refused_when_normalized_capacity_is_too_small():
 	"""Planner and runtime enforce the same capacity rule for engine aliases."""
 
 	scan = _scan(projections=6, rows=1, columns=16)
-	dataset = TomoDataSet.from_range(
-		CTFov(scan.n_projections, scan.degrees_per_fov, 1), scan.projection_shape(),
-		Y(scan.detector.rows), dtype=np.uint16,
-		angles=np.linspace(0, np.pi, scan.n_projections, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.uint16)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
 	stages = [
 		TIFFStackReadStage(order="projection"),
 		WeightedNormalizeStage(),

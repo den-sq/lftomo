@@ -13,15 +13,12 @@ from lftomo.pipeline import (
 	PRESERVE,
 	Pipeline,
 	PipelineRunContext,
-	PipelineState,
 	Stage,
 	StageContract,
 )
 from lftomo.storage import TypedBuffer
 from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
-
-
 from tests.sample_data import attach_source_geometry
 
 

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, ConeGeometry, Detector, Helical, Recon, Scan, TIFFStackProjections
-from lftomo.pipeline import BufferSpec, PipelineState
+from lftomo.pipeline import BufferSpec
 from lftomo.storage import LocalArray
 from lftomo.pipeline.core import PadRequirement
 from lftomo.pipeline.planning import stage_output_spec

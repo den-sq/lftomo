@@ -16,6 +16,7 @@ from lftomo.pipeline import (
 	NumpyBackend, Pipeline, PipelineRunContext, PipelineState, WindowConfig,
 	resolve_streaming_plan,
 )
+from lftomo.pipeline.planning import _read_spec
 from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.util.mem import SharedNPArray
@@ -70,6 +71,9 @@ def test_registered_hdf5_stage_reads_bounded_sinogram_and_calibration(tmp_path):
 
 	stage = create_stage(config)
 	result = _run(_state(path, count, size, config), stage)
+	planned = _read_spec(stage, result.scan, result.dataset, result.source_window)
+	assert planned.shape == result.working_array.shape
+	assert planned.dtype == result.working_array.dtype
 
 	assert "read.hdf5_dxchange" in STAGE_REGISTRY
 	assert stage.contract.produces is SinoOrder
@@ -106,6 +110,9 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 	for window in state.dataset:
 		state.source_window = window
 		result = _run(state, stage)
+		planned = _read_spec(stage, state.scan, state.dataset, window)
+		assert planned.shape == result.working_array.shape
+		assert planned.dtype == result.working_array.dtype
 		expected = baseline[window.with_pad().index]
 		if order == "sinogram":
 			expected = expected.transpose(1, 0, 2)

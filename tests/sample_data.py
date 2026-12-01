@@ -1,6 +1,6 @@
 import numpy as np
 
-from lftomo.util.shapes import ProjOrder, Y, ImgSlice
+from lftomo.util.shapes import ProjOrder, ReconOrder, Y, ImgSlice
 from lftomo.util.window import DataRef, TomoDataSet, CTFov, TomoWindow
 
 
@@ -11,7 +11,11 @@ def attach_source_geometry(
 	"""Construct a test state with canonical source geometry already attached."""
 	from lftomo.pipeline import PipelineState
 
-	shape = working_array.shape.to(ProjOrder)
+	shape = working_array.shape
+	if isinstance(shape, ReconOrder):
+		shape = ProjOrder(scan.n_projections, shape.Y, shape.X)
+	else:
+		shape = shape.to(ProjOrder)
 	physical_theta = scan.n_projections if physical_theta is None else physical_theta
 	physical_y = y_start + shape.Y if physical_y is None else physical_y
 	physical = ProjOrder(physical_theta, physical_y, shape.X)

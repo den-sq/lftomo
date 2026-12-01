@@ -2,11 +2,9 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import FourierWaveletStripeStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import SinoOrder
-
-
 from tests.sample_data import attach_source_geometry
 
 

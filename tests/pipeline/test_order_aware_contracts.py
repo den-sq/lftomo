@@ -10,7 +10,6 @@ from lftomo.pipeline import (
 	MaterializationKind,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	RowIdentityError,
 	ShapeCompatibilityError,
 	Stage,
@@ -19,8 +18,6 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import LayoutConvertStage, create_stage
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
-
-
 from tests.sample_data import attach_source_geometry
 
 

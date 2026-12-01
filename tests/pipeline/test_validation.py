@@ -12,7 +12,6 @@ from lftomo.pipeline import (
 	MutationForkError,
 	NumpyBackend,
 	Pipeline,
-	PipelineState,
 	ResourceHints,
 	ShapeCompatibilityError,
 	Stage,
@@ -20,8 +19,6 @@ from lftomo.pipeline import (
 	validate_pipeline,
 )
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
-
-
 from tests.sample_data import attach_source_geometry
 
 

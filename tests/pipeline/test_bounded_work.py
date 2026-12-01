@@ -13,7 +13,6 @@ from lftomo.pipeline.execution import run_bounded_sinogram_segment
 from lftomo.pipeline.stages import VoSortStripeStage
 from lftomo.util.shapes import ProjOrder, SinoOrder
 from tests.pipeline.test_stripe_chain_regression import _state
-from tests.sample_data import attach_source_geometry
 
 
 class _RequestedWorkStage(SinogramStage):

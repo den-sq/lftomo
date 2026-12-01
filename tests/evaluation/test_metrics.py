@@ -18,11 +18,11 @@ from lftomo.evaluation import (
 	validate_experiment_metric_references,
 )
 from lftomo.experiment import ExperimentConfig
-from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineState, PRESERVE
+from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PRESERVE
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.reference import NumericalTolerance, compare_slice
-from lftomo.util.shapes import ReconOrder, Y
-from lftomo.util.window import CTFov, TomoDataSet
+from lftomo.util.shapes import ReconOrder
+from tests.sample_data import attach_source_geometry
 
 
 def _scan(slices=3, size=24):
@@ -38,18 +38,12 @@ def _scan(slices=3, size=24):
 
 
 def _state(array, *, artifacts=None):
-	scan = _scan(*array.shape[:1], size=array.shape[2])
-	dataset = TomoDataSet.from_range(
-		CTFov(8, 180, 1), scan.projection_shape(), Y(array.shape[0]), dtype=array.dtype,
-		angles=np.linspace(0, np.pi, 8, endpoint=False),
-	)
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
-		scan=scan,
+		scan=_scan(*array.shape[:1], size=array.shape[2]),
 		recon=Recon(pipeline=[StageConfig(kind="evaluate", algorithm="metrics")]),
 		artifacts=artifacts or {},
 		domain=DataDomain.RECON,
-		dataset=dataset, source_window=next(iter(dataset)),
 	)
 
 

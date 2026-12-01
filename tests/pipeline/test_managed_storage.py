@@ -1,5 +1,6 @@
 import ast
 from contextlib import nullcontext
+from dataclasses import replace
 import inspect
 import json
 import multiprocessing
@@ -16,13 +17,12 @@ import psutil
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import DataDomain, PipelineState, Stage, StageContract
+from lftomo.pipeline import DataDomain, Stage, StageContract
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, ProjectionStage, StageParams
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.storage import LocalArray, ManagedBuffer, PipelineRunContext, StorageBackend
 from lftomo.util.mem import FileBackedNPArray, SharedNPArray, SharedNPManager
-from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder, Y
-from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder
 
 
 from tests.sample_data import attach_source_geometry
@@ -284,15 +284,11 @@ def test_existing_shared_types_directly_implement_storage_contracts():
 
 
 def test_pipeline_state_rejects_an_untyped_managed_buffer_at_the_storage_seam():
-	physical = ProjOrder(2, 3, 4)
-	dataset = TomoDataSet.from_range(
-		CTFov(2, 180, 1), physical, Y(3), angles=np.array([0, np.pi / 2]),
+	state = attach_source_geometry(
+		LocalArray(np.empty((2, 3, 4), dtype=np.float32), ProjOrder(2, 3, 4)), _scan(), _recon(),
 	)
 	with pytest.raises(TypeError, match="TypedBuffer.shape must be a DataShape"):
-		PipelineState(
-			_UntypedBuffer(), _scan(), _recon(), dataset=dataset,
-			source_window=TomoWindow.from_bounds(physical, dtype=np.float32),
-		)
+		replace(state, working_array=_UntypedBuffer())
 
 
 def test_shared_basic_view_keeps_named_extents_without_loading_shape_from_numpy():

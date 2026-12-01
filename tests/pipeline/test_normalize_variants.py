@@ -1,7 +1,7 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import (
 	STAGE_REGISTRY,
 	TaperBlendedNormalizeStage,

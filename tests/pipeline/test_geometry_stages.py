@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, DataDomain, Pipeline
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
 	MovementCorrectStage,

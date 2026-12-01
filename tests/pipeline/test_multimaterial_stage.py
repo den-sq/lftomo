@@ -58,7 +58,7 @@ def _stage(case, **params):
 def reference():
 	path = Path(__file__).parents[1] / "fixtures" / "phase_multimaterial_reference.npz"
 	with np.load(path) as source:
-		return dict(source), json.loads(path.with_suffix(".json").read_text())
+		yield source, json.loads(path.with_suffix(".json").read_text())
 
 
 def test_stage_contract_has_required_diagnostics_and_composed_halo():

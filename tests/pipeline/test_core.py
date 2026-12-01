@@ -1,3 +1,4 @@
+from dataclasses import replace
 import sys
 
 import numpy as np
@@ -5,10 +6,9 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
-	DaskArrayStub, DaskStubBackend, LocalArray, NumpyBackend, Pipeline, PipelineState, Stage, StageContract,
+	DaskArrayStub, DaskStubBackend, LocalArray, NumpyBackend, Pipeline, Stage, StageContract,
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
-from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry
 
 
@@ -142,37 +142,14 @@ def test_local_buffer_rejects_a_shape_that_does_not_match_the_borrowed_array():
 		LocalArray(np.zeros((3, 5, 4), dtype=np.float32), ProjOrder(3, 4, 5))
 
 
-def test_pipeline_state_requires_a_typed_nonempty_buffer_but_accepts_the_read_placeholder():
+def test_pipeline_state_requires_geometry_and_a_typed_buffer_or_read_placeholder():
 	shape = ProjOrder(3, 5, 4)
-	dataset = TomoDataSet.from_range(
-		CTFov(3, 180, 1), shape, Y(5), dtype=np.float32,
-		angles=np.linspace(0, np.pi, 3, endpoint=False),
+	state = attach_source_geometry(
+		LocalArray(np.zeros(shape.as_tuple(), dtype=np.float32), shape), scan_config(), recon_config(),
 	)
-	window = TomoWindow.from_bounds(shape, dtype=np.float32)
 	with pytest.raises(TypeError, match="TypedBuffer"):
-		PipelineState(
-			np.zeros((3, 5, 4), dtype=np.float32), scan_config(), recon_config(),
-			dataset=dataset, source_window=window,
-		)
-	state = PipelineState(
-		np.empty(0, dtype=np.float32), scan_config(), recon_config(),
-		dataset=dataset, source_window=window,
-	)
-	assert state.layout is None
-
-
-@pytest.mark.parametrize("missing", ["dataset", "source_window", "both"])
-def test_pipeline_state_requires_dataset_and_source_window(missing):
-	shape = ProjOrder(3, 5, 4)
-	dataset = TomoDataSet.from_range(
-		CTFov(3, 180, 1), shape, Y(5), dtype=np.float32,
-		angles=np.linspace(0, np.pi, 3, endpoint=False),
-	)
-	window = TomoWindow.from_bounds(shape, dtype=np.float32)
-	with pytest.raises(TypeError, match="dataset and source_window"):
-		PipelineState(
-			LocalArray(np.zeros(shape.as_tuple(), dtype=np.float32), shape),
-			scan_config(), recon_config(),
-			dataset=None if missing in ("dataset", "both") else dataset,
-			source_window=None if missing in ("source_window", "both") else window,
-		)
+		replace(state, working_array=np.asarray(state.working_array))
+	assert replace(state, working_array=np.empty(0, dtype=np.float32)).layout is None
+	for missing in ({"dataset": None}, {"source_window": None}, {"dataset": None, "source_window": None}):
+		with pytest.raises(TypeError, match="dataset and source_window"):
+			replace(state, **missing)

@@ -8,7 +8,6 @@ from lftomo.pipeline import (
 	DomainCompatibilityError,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import (

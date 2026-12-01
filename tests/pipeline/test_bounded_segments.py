@@ -10,15 +10,12 @@ from lftomo.pipeline import (
 	ExecutionKind,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	Stage,
 	StageContract,
 )
 from lftomo.pipeline.stages import VoDeadStripeStage, VoSortStripeStage
 from lftomo.pipeline.execution import run_bounded_sinogram_segment
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
-
-
 from tests.sample_data import attach_source_geometry
 
 

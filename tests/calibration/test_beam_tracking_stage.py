@@ -11,7 +11,7 @@ from lftomo.calibration import (
 	optimal_transport_interp,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, NumpyBackend, PipelineState, validate_pipeline
+from lftomo.pipeline import LocalArray, NumpyBackend, validate_pipeline
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import (
 	BeamTrackingNormalizeStage,

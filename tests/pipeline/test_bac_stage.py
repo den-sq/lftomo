@@ -5,7 +5,7 @@ import sys
 from types import ModuleType
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, PRESERVE, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, DataDomain, PRESERVE, Pipeline
 from lftomo.pipeline.stages import (
 	BronnikovAidedCorrectionFilterStage, BronnikovAidedCorrectionStage,
 	STAGE_REGISTRY, create_stage,
