@@ -221,15 +221,15 @@ class BeamBandShiftNormalizeStage(Stage):
 		try:
 			if _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
-			# The executor hands each worker its own per-worker blocks.
-			work = buffer_view(state.artifacts[_WORK])[0]
-			rows = work.shape[0] // 3
-			acc, tap = work[:rows], work[rows:2 * rows]
-			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, work.shape[1])
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
 			source = state.source_window.with_pad(["Y"])
+			# The executor hands each worker its own per-worker blocks.
+			work = buffer_view(state.artifacts[_WORK])[0]
+			rows = min(_ROW_BLOCK, source.shape.Y)
+			acc, tap = work[:rows], work[rows:2 * rows]
+			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, source.shape.X)
 			selection = source.index[source.shape.axis_of("Y")], source.index[source.shape.axis_of("X")]
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			coefficients = buffer_view(prepared.buffers["spline"])
