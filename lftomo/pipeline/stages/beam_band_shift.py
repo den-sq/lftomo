@@ -28,9 +28,10 @@ class _RowSpline:
 	accumulated in the caller's ``acc`` and ``tap`` work.
 	"""
 
-	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int,
+	def __init__(self, columns: np.ndarray, spline_rows: int, scale: float, offset: float, rows: int,
 			acc: np.ndarray, tap: np.ndarray):
 		self.columns = columns
+		self.last_row = spline_rows - 1
 		y = np.arange(rows) * scale + offset
 		base = np.floor(y)
 		t = y - base
@@ -44,11 +45,10 @@ class _RowSpline:
 	def __call__(self, lo: int, hi: int, out: np.ndarray) -> None:
 		"""Write output rows ``lo:hi`` into ``out``."""
 
-		rows = self.columns.shape[0]
 		a, b = self.acc[:hi - lo], self.tap[:hi - lo]
 		for j, weight in enumerate(self.weights):
 			target = a if j == 0 else b
-			np.take(self.columns, np.clip(self.start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
+			np.take(self.columns, np.clip(self.start[lo:hi] + j, 0, self.last_row), axis=0, out=target)
 			target *= weight[lo:hi, None]
 			if j:
 				a += b
@@ -221,15 +221,15 @@ class BeamBandShiftNormalizeStage(Stage):
 		try:
 			if _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
-			# The executor hands each worker its own per-worker blocks.
-			work = buffer_view(state.artifacts[_WORK])[0]
-			rows = work.shape[0] // 3
-			acc, tap = work[:rows], work[rows:2 * rows]
-			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, work.shape[1])
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
 			source = state.source_window.with_pad(["Y"])
+			# The executor hands each worker its own per-worker blocks.
+			work = buffer_view(state.artifacts[_WORK])[0]
+			rows = min(_ROW_BLOCK, source.shape.Y)
+			acc, tap = work[:rows], work[rows:2 * rows]
+			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, source.shape.X)
 			selection = source.index[source.shape.axis_of("Y")], source.index[source.shape.axis_of("X")]
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			coefficients = buffer_view(prepared.buffers["spline"])
@@ -248,7 +248,7 @@ class BeamBandShiftNormalizeStage(Stage):
 				if not np.isfinite((dy, magnification)).all() or magnification <= 0:
 					raise ValueError(f"invalid beam shift/stretch for projection {projection}")
 				spline = _RowSpline(
-					columns, 1 / magnification,
+					columns, prepared.spline_window.shape.Y, 1 / magnification,
 					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
 					source.shape.Y, acc, tap,
 				)
