@@ -173,9 +173,9 @@ def test_vo_tilt_fit_uses_source_y_coordinates_and_row_span(monkeypatch):
 	)
 	state = _state(working, [config])
 	state.source_window = TomoWindow(
-		ProjOrder(Theta=3, Y=5, X=8),
-		ProjOrder(Theta=0, Y=1, X=0),
-		ProjOrder(Theta=0, Y=100, X=0),
+		ProjOrder(Theta=3, Y=14, X=8),
+		ProjOrder(Theta=0, Y=0, X=0),
+		ProjOrder(Theta=0, Y=99, X=0),
 		ProjOrder(Theta=1, Y=2, X=1),
 		np.float32,
 		np.float32,
@@ -186,11 +186,11 @@ def test_vo_tilt_fit_uses_source_y_coordinates_and_row_span(monkeypatch):
 	result = Pipeline([create_stage(config)]).run(state)
 
 	np.testing.assert_allclose(
-		result.artifacts["center"], [13.9, 14.5, 15.1],
+		result.artifacts["center"], [13.9, 14.1, 14.3, 14.5, 14.7, 14.9, 15.1],
 	)
 	metadata = result.artifacts["center_fit"]
-	np.testing.assert_array_equal(metadata["sampled_source_rows"], [100, 102, 104])
-	assert metadata["row_span"] == 4
+	np.testing.assert_array_equal(metadata["sampled_source_rows"], [99, 105, 111])
+	assert metadata["row_span"] == 12
 
 
 def test_vo_tilt_fit_rejects_or_forces_failed_residual_qc(monkeypatch):
