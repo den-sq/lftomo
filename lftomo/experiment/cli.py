@@ -15,6 +15,7 @@ import numpy as np
 from lftomo.config import CALIBRATION_RESOLUTION_FIELDS, Recon
 from lftomo.pipeline import NumpyBackend, Pipeline, validate_pipeline
 from lftomo.pipeline.stages import create_stage, dispatch_for_stage
+from lftomo.pipeline.streaming import WindowConfig, _dataset_for_axis, _source_geometry
 from lftomo.review import CandidateReport, ExperimentCandidateResolver
 from lftomo.runner import ResolvedScan, resolve_scan, run_reconstruction
 from lftomo.util.window import TomoWindow
@@ -151,6 +152,7 @@ class PipelineTrialExecutor:
 		self.prefix_cache_policy = prefix_cache_policy or PrefixCachePolicy()
 		self.prefix_executor = PrefixCachingPipelineExecutor(self.prefix_cache_policy)
 		self._prefix_decisions: dict[str, PrefixCacheDecision] = {}
+		self._source_metadata = None
 
 	@property
 	def scan_path(self) -> Path:
@@ -163,6 +165,7 @@ class PipelineTrialExecutor:
 
 		state = self.__dict__.copy()
 		state.pop("prefix_executor", None)
+		state["_source_metadata"] = None
 		return state
 
 	def __setstate__(self, state: dict[str, Any]) -> None:
@@ -230,9 +233,19 @@ class PipelineTrialExecutor:
 				for name in CALIBRATION_RESOLUTION_FIELDS:
 					stage.params.pop(name, None)
 			stages = [create_stage(config) for config in recon.pipeline]
+			selected = window.with_pad(["Y"])
+			if self._source_metadata is None:
+				self._source_metadata, _ = _source_geometry(stages, self.resolved_scan.scan, selected)
+			config = WindowConfig()
+			dataset = _dataset_for_axis(
+				stages, self.resolved_scan.scan, config, self._source_metadata, selected, config.axis,
+			)
 			validate_pipeline(
 				stages, self.resolved_scan.scan, NumpyBackend(), mode="complete",
-				source_window=window.with_pad(["Y"]),
+				dataset=dataset, source_window=next(iter(dataset)),
+				enable_aliasing=recon.buffer_aliasing,
+				enable_engine_aliasing=recon.tomopy_input_aliasing,
+				workers=recon.process_workers or min(4, os.cpu_count() or 1),
 			)
 
 	@staticmethod
