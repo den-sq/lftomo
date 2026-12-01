@@ -57,6 +57,14 @@ def _fixture(tmp_path, *, stretch=True, residual=True, acquisition_indices=None,
 	return np.asarray(projections, dtype=np.float32), transmission, scan, ref
 
 
+def _assert_only_calibration_run_artifacts(artifacts):
+	"""Band shift leaves only the bundle and its declared calibration planes with their signatures."""
+
+	planes = [key for key in BeamBandShiftNormalizeStage.contract.managed_artifacts if key in artifacts]
+	assert planes
+	assert set(artifacts) == {"calibration_bundle", *planes, *(f"{key}_signature" for key in planes)}
+
+
 def _state(data, scan, ref, layout=ProjOrder, **geometry):
 	values = data.copy() if layout is ProjOrder else data.transpose(1, 0, 2).copy()
 	return attach_source_geometry(PipelineState(
@@ -75,7 +83,7 @@ def test_shift_stretch_and_residual_recover_object_transmission(tmp_path, layout
 	if layout is SinoOrder:
 		expected = expected.transpose(1, 0, 2)
 	np.testing.assert_allclose(np.asarray(result.working_array), expected, rtol=5e-7, atol=1e-7)
-	assert set(result.artifacts) == {"calibration_bundle"}
+	_assert_only_calibration_run_artifacts(result.artifacts)
 
 
 def test_row_roi_and_strided_theta_use_full_calibration_context(tmp_path):
@@ -165,4 +173,4 @@ def test_invalid_magnification_fails_with_projection_identity(tmp_path):
 	state = _state(data, scan, ref)
 	with pytest.raises(ValueError, match="projection 3"):
 		BeamBandShiftNormalizeStage().run(state)
-	assert set(state.artifacts) == {"calibration_bundle"}
+	_assert_only_calibration_run_artifacts(state.artifacts)
