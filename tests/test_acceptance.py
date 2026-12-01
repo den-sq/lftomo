@@ -1,5 +1,6 @@
 from pathlib import Path
 import json
+import threading
 
 import h5py
 import numpy as np
@@ -127,10 +128,10 @@ def test_acceptance_stage_progress_names_the_independent_run_and_window(tmp_path
 	)
 
 
-def _span_event(phase):
+def _span_event(phase, span_id="run:0"):
 	member = LogicalStageMember(0, "read.test", "tests.ReadStage", DispatchKind.THREAD)
 	span = ExecutionSpan(
-		"run", "run:0", 0, 1, ExecutionKind.SEQUENTIAL, 0, 1, (member,),
+		"run", span_id, 0, 1, ExecutionKind.SEQUENTIAL, 0, 1, (member,),
 	)
 	return ExecutionSpanEvent(phase, span, source_window=_source_window())
 
@@ -162,6 +163,36 @@ def test_memory_sampler_records_each_span_without_turning_it_into_a_proof():
 	assert observation["peak_process_tree_private_delta_bytes"] == 65
 	assert observation["peak_private_delta_bytes_by_pid"] == {"1": 40, "2": 35}
 	assert "passed" not in observation
+
+
+def test_memory_sampler_keeps_every_span_when_spans_start_concurrently():
+	sampler = ProcessTreeMemorySampler()
+	# Both baselines are taken at once, as when a reconstruction thread starts a
+	# span while the main thread starts the next window's.
+	baselines = threading.Barrier(2)
+
+	def snapshot():
+		if threading.current_thread() is not threading.main_thread():
+			baselines.wait(timeout=5)
+		return {1: 100}
+
+	sampler._snapshot = snapshot
+	threads = [
+		threading.Thread(target=sampler.observer, args=(_span_event(ExecutionSpanPhase.STARTED, span_id),))
+		for span_id in ("run:0", "other:0")
+	]
+	for thread in threads:
+		thread.start()
+	for thread in threads:
+		thread.join()
+	sampler.observer(_span_event(ExecutionSpanPhase.COMPLETED, "run:0"))
+	sampler.observer(_span_event(ExecutionSpanPhase.COMPLETED, "other:0"))
+
+	records = {record["span_id"]: record for record in sampler.records}
+	assert set(records) == {"run:0", "other:0"}
+	assert all(record["outcome"] == "completed" for record in records.values())
+	assert records["run:0"]["concurrent_span_ids"] == ["other:0"]
+	assert records["other:0"]["concurrent_span_ids"] == ["run:0"]
 
 
 def test_stage_memory_observation_uses_shared_logger(tmp_path):
