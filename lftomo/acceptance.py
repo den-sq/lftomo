@@ -164,14 +164,18 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 	``/dev/shm`` mappings are excluded so the run-owned allocation ledger remains
 	the separate source for shared-memory observations. These are diagnostic
 	measurements, not estimates or upper-bound proofs.
+
+	Spans may run at once (a window's reconstruction overlaps the next window's
+	filters), so each is tracked by its span id. The process tree is shared, so
+	an overlapping span's observation includes the others' memory; each record
+	names the spans that overlapped it.
 	"""
 
 	def __init__(self, *, interval_seconds: float = 0.05,
 			on_record: Callable[[dict[str, Any]], None] | None = None):
 		self.interval_seconds = interval_seconds
 		self._root = psutil.Process()
-		self._sequence = 0
-		self._active: dict[str, Any] | None = None
+		self._active: dict[str, dict[str, Any]] = {}
 		self._records: list[dict[str, Any]] = []
 		self._on_record = on_record
 		self._lock = threading.Lock()
@@ -187,47 +191,45 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 
 	def _sample(self) -> None:
 		with self._lock:
-			active = self._active
-			if active is None:
+			if not self._active:
 				return
-			sequence = active["sequence"]
-			baseline = dict(active["_baseline"])
 		values = self._snapshot()
-		deltas = {
-			pid: max(0, value - baseline.get(pid, 0))
-			for pid, value in values.items()
-		}
 		with self._lock:
-			active = self._active
-			if active is None or active["sequence"] != sequence:
-				return
-			active["sample_count"] += 1
-			active["peak_process_tree_private_delta_bytes"] = max(
-				active["peak_process_tree_private_delta_bytes"], sum(deltas.values()),
-			)
-			for pid, delta in deltas.items():
-				previous = active["_peak_by_pid"].get(pid, 0)
-				active["_peak_by_pid"][pid] = max(previous, delta)
+			for active in self._active.values():
+				deltas = {
+					pid: max(0, value - active["_baseline"].get(pid, 0))
+					for pid, value in values.items()
+				}
+				active["sample_count"] += 1
+				active["peak_process_tree_private_delta_bytes"] = max(
+					active["peak_process_tree_private_delta_bytes"], sum(deltas.values()),
+				)
+				for pid, delta in deltas.items():
+					active["_peak_by_pid"][pid] = max(active["_peak_by_pid"].get(pid, 0), delta)
 
-	def _finish_active(self, outcome: str) -> None:
+	def _finish(self, span_id: str | None, outcome: str) -> None:
 		self._sample()
 		with self._lock:
-			active = self._active
-			self._active = None
-		if active is None:
-			return
-		peaks = active.pop("_peak_by_pid")
-		active.pop("_baseline")
-		active["finished_at"] = _utcnow()
-		active["outcome"] = outcome
-		active["peak_process_private_delta_bytes"] = max(peaks.values(), default=0)
-		active["peak_private_delta_bytes_by_pid"] = {
-			str(pid): value for pid, value in sorted(peaks.items())
-		}
-		with self._lock:
-			self._records.append(active)
-		if self._on_record is not None:
-			self._on_record(dict(active))
+			if span_id is None:
+				finished = list(self._active.values())
+				self._active.clear()
+			else:
+				active = self._active.pop(span_id, None)
+				finished = [] if active is None else [active]
+		for active in finished:
+			peaks = active.pop("_peak_by_pid")
+			active.pop("_baseline")
+			active["finished_at"] = _utcnow()
+			active["outcome"] = outcome
+			active["concurrent_span_ids"] = sorted(active["concurrent_span_ids"])
+			active["peak_process_private_delta_bytes"] = max(peaks.values(), default=0)
+			active["peak_private_delta_bytes_by_pid"] = {
+				str(pid): value for pid, value in sorted(peaks.items())
+			}
+			with self._lock:
+				self._records.append(active)
+			if self._on_record is not None:
+				self._on_record(dict(active))
 
 	def _loop(self) -> None:
 		while not self._stop.wait(self.interval_seconds):
@@ -239,15 +241,15 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 		return self
 
 	def __exit__(self, *args):
-		self._finish_active("sampler_exit")
+		self._finish(None, "sampler_exit")
 		self._stop.set()
 		if self._thread is not None:
 			self._thread.join(timeout=2)
 		return False
 
 	def observer(self, event: ExecutionSpanEvent) -> None:
+		span_id = event.span.span_id
 		if event.phase is ExecutionSpanPhase.STARTED:
-			self._finish_active("superseded")
 			if event.source_window is None:
 				raise RuntimeError(
 					"memory sampling requires execution source-window telemetry"
@@ -256,10 +258,10 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 			start, stop = window.start.Y, window.stop.Y
 			baseline = self._snapshot()
 			with self._lock:
-				self._sequence += 1
-				self._active = {
-					"sequence": self._sequence,
-					"span_id": event.span.span_id,
+				for other in self._active.values():
+					other["concurrent_span_ids"].add(span_id)
+				self._active[span_id] = {
+					"span_id": span_id,
 					"execution_kind": event.span.kind.name.lower(),
 					"member_range": [event.span.member_start, event.span.member_stop],
 					"members": [
@@ -277,6 +279,7 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 					"sample_interval_seconds": self.interval_seconds,
 					"sample_count": 0,
 					"peak_process_tree_private_delta_bytes": 0,
+					"concurrent_span_ids": set(self._active),
 					"_baseline": baseline,
 					"_peak_by_pid": {},
 				}
@@ -285,7 +288,7 @@ class ProcessTreeMemorySampler(AbstractContextManager):
 			ExecutionSpanPhase.FAILED,
 			ExecutionSpanPhase.INTERRUPTED,
 		):
-			self._finish_active(event.phase.value)
+			self._finish(span_id, event.phase.value)
 
 	@property
 	def records(self) -> list[dict[str, Any]]:
