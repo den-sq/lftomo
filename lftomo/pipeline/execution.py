@@ -5,7 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
 from concurrent.futures.process import BrokenProcessPool
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import multiprocessing
 import os
 import signal
@@ -28,7 +28,7 @@ from lftomo.pipeline.core import (
 from lftomo.pipeline.dispatch import DispatchKind
 from lftomo.storage import ManagedBuffer, buffer_view
 from lftomo.util.process import watch_parent_exit
-from lftomo.util.shapes import DataRange, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta
+from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
 
 
@@ -48,13 +48,28 @@ class _WorkerState:
 
 
 _WORKER_CPU_THREAD_LIMIT: int | None = None
+# This process's slot of per-worker bounded work; the coordinator uses slot 0.
+_WORKER_SLOT = 0
+# Artifact naming each prepared per-worker work key and its dispatched axis.
+_PER_WORKER_WORK = "_per_worker_work"
+# Every per-worker request shares one role, so each worker's scratch is the
+# same physical segment from Stage to Stage.
+_PER_WORKER_ROLE = "per_worker_scratch"
+# This worker's open mapping of each per-worker segment, by segment name.
+_WORKER_MAPPINGS: dict[str, ManagedBuffer] = {}
 
 
-def _worker_initializer(cpu_thread_limit: int) -> None:
-	"""Set the run-owned thread ceiling, process group and owner-death watch."""
+def _worker_initializer(cpu_thread_limit: int, slot_counter=None, slots: int = 1) -> None:
+	"""Set the run-owned thread ceiling, worker slot, process group and owner-death watch."""
 
-	global _WORKER_CPU_THREAD_LIMIT
+	global _WORKER_CPU_THREAD_LIMIT, _WORKER_SLOT
 	_WORKER_CPU_THREAD_LIMIT = cpu_thread_limit
+	if slot_counter is not None:
+		with slot_counter.get_lock():
+			_WORKER_SLOT = slot_counter.value
+			slot_counter.value += 1
+		if _WORKER_SLOT >= slots:
+			raise RuntimeError("pipeline worker started beyond its pool's per-worker work slots")
 
 	if hasattr(os, "setsid"):
 		try:
@@ -87,11 +102,25 @@ def _limit_worker_cpu_threads(stage: Stage) -> None:
 def _worker_state(
 	buffer: ManagedBuffer, payload: _WorkerState, work_range: DataRange,
 ) -> PipelineState:
+	artifacts = dict(payload.artifacts)
+	# Hand this process its own slot of per-worker work, mapped once per segment:
+	# mapping it again for each task costs a page fault per page.
+	for key, axis in artifacts.get(_PER_WORKER_WORK, {}).items():
+		handle = artifacts[key]
+		axis_type = next(shape for shape in DataShape.__subclasses__() if shape.names == (axis,))
+		index = axis_type.drange(_WORKER_SLOT, _WORKER_SLOT + 1, 1).slice_index(handle.shape)
+		mapped = _WORKER_MAPPINGS.get(key)
+		if mapped is None or (mapped.name, mapped.shape, mapped.dtype) != (handle.name, handle[index].shape, handle.dtype):
+			if mapped is not None:
+				mapped.close()
+			mapped = _WORKER_MAPPINGS[key] = handle[index]
+			mapped.array()
+		artifacts[key] = mapped
 	return PipelineState(
 		working_array=buffer,
 		scan=payload.scan,
 		recon=payload.recon,
-		artifacts=dict(payload.artifacts),
+		artifacts=artifacts,
 		backend=payload.backend,
 		storage=None,
 		dataset=payload.dataset,
@@ -374,23 +403,38 @@ def _prepare_bounded_work(
 	"""
 
 	requests = collect_bounded_work(stages, BufferSpec.from_buffer(state.working_array))
-	if not isinstance(state.working_array, ManagedBuffer) or state.storage is None:
+	managed = isinstance(state.working_array, ManagedBuffer) and state.storage is not None
+	if not managed:
 		requests = tuple(request for request in requests if request.required_for_fallback)
 	if any(request.artifact_key in state.artifacts for request in requests):
 		raise ValueError("bounded work artifacts are private to one segment")
+	if any(request.per_worker for request in requests) and (
+		axis is None or any(
+			getattr(request.buffer_spec.shape, axis) != 1
+			for request in requests if request.per_worker
+		)
+	):
+		raise ValueError("per-worker bounded work must be one unit on a dispatched axis")
 	if axis is not None and any(
 		getattr(request.buffer_spec.shape, axis) != getattr(state.working_array.shape, axis)
-		for request in requests
+		for request in requests if not request.per_worker
 	):
 		raise ValueError(f"bounded work must preserve the dispatched {axis} extent")
+	slots = _worker_slots(state) if managed else 1
 	allocated: list[BoundedWorkRequest] = []
 	try:
 		for request in requests:
 			spec = request.buffer_spec
+			shape = replace(spec.shape, **{axis: slots}) if request.per_worker else spec.shape
+			role = _PER_WORKER_ROLE if request.per_worker else request.role
 			buffer, values = allocate_output(
-				state, spec.shape, spec.dtype, role=request.role, reuse_from=(request.role,),
+				state, shape, spec.dtype, role=role, reuse_from=(role,),
 			)
 			state.artifacts[request.artifact_key] = buffer
+			if request.per_worker:
+				state.artifacts[_PER_WORKER_WORK] = {
+					**state.artifacts.get(_PER_WORKER_WORK, {}), request.artifact_key: axis,
+				}
 			allocated.append(request)
 			if request.fill_value is not None:
 				values.fill(request.fill_value)
@@ -402,6 +446,13 @@ def _prepare_bounded_work(
 			_bounded_work_report(state, requests, axis),
 		)
 	return requests
+
+
+def _worker_slots(state: PipelineState) -> int:
+	"""Return the per-worker work slots a managed segment's executor can use."""
+
+	executor = state.executor or getattr(state.storage, "pipeline_executor", None)
+	return executor.max_workers if executor is not None else 1
 
 
 def _bounded_work_report(
@@ -418,6 +469,7 @@ def _bounded_work_report(
 			"shape": buffer.shape.as_dict(),
 			"dtype": buffer.dtype.str,
 			"bytes": buffer.shape.nbytes(buffer.dtype),
+			"per_worker": request.per_worker,
 		})
 	return {
 		"scope": "window" if state.source_window is not None else "whole_volume",
@@ -438,7 +490,13 @@ def _release_bounded_work(
 	for request in requests:
 		buffer = state.artifacts.pop(request.artifact_key)
 		if state.storage is not None and isinstance(buffer, ManagedBuffer):
-			state.storage.retire(buffer, role=request.role)
+			state.storage.retire(buffer, role=_PER_WORKER_ROLE if request.per_worker else request.role)
+	per_worker = {
+		key: axis for key, axis in state.artifacts.pop(_PER_WORKER_WORK, {}).items()
+		if key in state.artifacts
+	}
+	if per_worker:
+		state.artifacts[_PER_WORKER_WORK] = per_worker
 
 
 def write_tiff_slice_kernel(
@@ -554,11 +612,15 @@ class PipelineExecutor:
 					getattr(os, "process_cpu_count", os.cpu_count)()
 					or os.cpu_count() or 1
 				)
+				context = multiprocessing.get_context(self.context_name)
 				self._pool = ProcessPoolExecutor(
 					max_workers=self.max_workers,
-					mp_context=multiprocessing.get_context(self.context_name),
+					mp_context=context,
 					initializer=_worker_initializer,
-					initargs=(max(1, available_cpus // self.max_workers),),
+					initargs=(
+						max(1, available_cpus // self.max_workers),
+						context.Value("i", 0), self.max_workers,
+					),
 				)
 			return self._pool
 
@@ -854,7 +916,8 @@ def run_bounded_sinogram_segment(
 		_prepare_bounded_work(state, stages, "Y")
 		if isinstance(state.working_array, ManagedBuffer) and state.storage is not None else ()
 	)
-	work_keys = tuple(request.artifact_key for request in requests)
+	# Per-worker work is indexed by the worker's slot, not the assigned row.
+	work_keys = tuple(request.artifact_key for request in requests if not request.per_worker)
 	member_samples: list[list[float]] = [[] for _stage in stages]
 	try:
 		if isinstance(state.working_array, ManagedBuffer) and executor is not None:
