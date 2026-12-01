@@ -1118,6 +1118,7 @@ def test_full_runner_metrics_outputs_leaderboard_and_identity_are_equivalent(tmp
 
 def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path, monkeypatch):
 	from click.testing import CliRunner
+	import tifffile
 	import yaml
 
 	from lftomo.experiment import cli
@@ -1139,6 +1140,7 @@ def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path,
 	monkeypatch.setattr(reconstruction_runner, "load_scan", record_load)
 	monkeypatch.setattr(cli, "validate_pipeline", record_validation)
 
+	tifffile.imwrite(tmp_path / "projections", shape=(8, 3, 16), dtype=np.uint16, photometric="minisblack")
 	scan_document = scan().model_dump(mode="json")
 	scan_document["metadata"] = {
 		"dataset_content_hash": "3" * 64,
@@ -1204,6 +1206,7 @@ def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path,
 	assert len(loaded_scans) == 1
 	assert validated_scans and all(scan is loaded_scans[0] for scan in validated_scans)
 	payload = json.loads(result.output)
+	assert not payload["validation_failures"]
 	plan = payload["prefix_cache"]
 	assert plan["enabled"] is True
 	assert len(plan["decisions"]) == 2
