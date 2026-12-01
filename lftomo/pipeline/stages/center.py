@@ -189,7 +189,7 @@ class EntropyLocalCenterStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
 		writes = self._window(state)
-		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 		row_count = writes.internal.frange.length.Y
 		index = row_count // 2 if self.params.slice_index is None else self.params.slice_index
 		if not 0 <= index < row_count:
@@ -388,7 +388,7 @@ class VoCenterStage(Stage):
 
 	def _tilt_center(self, state: PipelineState, data: np.ndarray, layout: type) -> np.ndarray:
 		writes = self._window(state)
-		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 		row_count = writes.internal.frange.length.Y
 		count = min(self.params.tilt_samples, row_count)
 		local_rows = np.unique(np.linspace(0, row_count - 1, count).round().astype(int))
@@ -457,7 +457,7 @@ class VoCenterStage(Stage):
 				center = self._tilt_center(state, data, layout)
 			else:
 				writes = self._window(state)
-				data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+				data = data[layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 				row_count = writes.internal.frange.length.Y
 				index = row_count // 2 if self.params.ind is None else self.params.ind
 				if not 0 <= index < row_count:
@@ -496,7 +496,7 @@ class PhaseCorrelationCenterStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
 		writes = self._window(state)
-		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 		projection_count = writes.internal.frange.length.Theta
 		if projection_count < 2:
 			raise ValueError("center.pc requires at least two projections")

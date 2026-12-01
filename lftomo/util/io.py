@@ -322,12 +322,20 @@ def distribute_tiff_read(
 		theta_address = _address(
 			Theta.drange(target_theta, target_theta + 1, 1), offset=0, stride=target_stride,
 		)
-		target_address, target_size = _contiguous_address(
-			target_rows, offset=theta_address, shape=target_mem.shape, stride=target_stride,
-		)
-		if source_size != target_size:
-			raise ValueError("TIFF source and projection target rows are not equivalent")
-		calls.append((target, path, source_address, target_address, source_size))
+		if target_stride.Y != source_stride.Y:
+			target_offsets = list(target_rows.get_iter(partial(
+				MemAddressIter,
+				offset=theta_address + window.internal.axis_slice("X").start * target_stride.X,
+				stride=target_stride,
+			)))
+			calls.append((target, path, source_address, target_offsets, source_stride.Y))
+		else:
+			target_address, target_size = _contiguous_address(
+				target_rows, offset=theta_address, shape=target_mem.shape, stride=target_stride,
+			)
+			if source_size != target_size:
+				raise ValueError("TIFF source and projection target rows are not equivalent")
+			calls.append((target, path, source_address, target_address, source_size))
 	with ThreadPool(min(thread_max, len(calls))) as pool:
 		pool.starmap(byteread_helper, calls)
 
@@ -351,9 +359,11 @@ def distribute_tiff_sinogram_read(
 			Theta.drange(target_theta, target_theta + 1, 1), offset=0, stride=target_stride,
 		)
 		target_offsets = list(target_rows.get_iter(partial(
-			MemAddressIter, offset=theta_address, stride=target_stride,
+			MemAddressIter,
+			offset=theta_address + window.internal.axis_slice("X").start * target_stride.X,
+			stride=target_stride,
 		)))
-		row_size = target_stride.Theta
+		row_size = source_stride.Y
 		if source_size != len(target_offsets) * row_size:
 			raise ValueError("TIFF source and sinogram target rows are not equivalent")
 		calls.append((target, path, source_address, target_offsets, row_size))

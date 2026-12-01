@@ -248,12 +248,16 @@ def _read_window(state: PipelineState, window: TomoWindow | None = None) -> Tomo
 
 
 def _fill_generated_edges(target: np.ndarray, exist: TomoWindow, layout: type[DataShape]) -> None:
-	"""Copy the nearest existing detector row into generated Y padding."""
+	"""Copy detector edges into generated rows, then columns and corners."""
 
 	kept = exist.internal.axis_slice("Y")
 	rows = np.moveaxis(target, layout.axis_of("Y"), 0)
 	rows[:kept.start] = rows[kept.start]
 	rows[kept.stop:] = rows[kept.stop - 1]
+	kept = exist.internal.axis_slice("X")
+	columns = np.moveaxis(target, layout.axis_of("X"), 0)
+	columns[:kept.start] = columns[kept.start]
+	columns[kept.stop:] = columns[kept.stop - 1]
 
 
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
@@ -333,19 +337,20 @@ class HDF5DxchangeReadStage(Stage):
 		window = _read_window(state)
 		requests = _prepare_bounded_work(state, (self,))
 		try:
-			dark = state.artifacts["_noise_dark"].array()
-			sigma = state.artifacts["_noise_sigma"].array()
-			samples = state.artifacts["_noise_samples"].array()
+			columns = window.internal.axis_slice("X")
+			dark = state.artifacts["_noise_dark"].array()[columns]
+			sigma = state.artifacts["_noise_sigma"].array()[columns]
+			samples = state.artifacts["_noise_samples"].array()[columns]
 			fields = state.artifacts["dark_fields"].array()
 			working = np.asarray(state.working_array)
 			for row, source_row in zip(window.internal.int_iter("Y"), window.int_iter("Y")):
 				# NumPy median owns an unavoidable dark-frame-by-X temporary;
 				# preserve the calibration input artifact for downstream consumers.
-				np.median(fields[:, row, :], axis=0, out=dark)
+				np.median(fields[:, row, columns], axis=0, out=dark)
 				for projection, source_projection in zip(
 					window.internal.int_iter("Theta"), window.int_iter("Theta"),
 				):
-					image = working[state.layout.point_index(Theta=projection, Y=row)]
+					image = working[state.layout.point_index(Theta=projection, Y=row, X=columns)]
 					acquisition = int(state.dataset.acquisition_indices[source_projection])
 					rng = np.random.Generator(np.random.PCG64(
 						np.random.SeedSequence([noise.seed, acquisition, source_row]),
@@ -415,12 +420,10 @@ class HDF5DxchangeReadStage(Stage):
 						scratch,
 						source_sel=np.s_[start:stop:theta_slice.step, y_slice, :],
 					)
-					if layout is ProjOrder:
-						target[offset:offset + count, read_window.internal.axis_slice("Y"), :] = scratch
-					else:
-						target[read_window.internal.axis_slice("Y"), offset:offset + count, :] = np.transpose(
-							scratch, (1, 0, 2),
-						)
+					target[layout.point_index(
+						Theta=slice(offset, offset + count), Y=read_window.internal.axis_slice("Y"),
+						X=read_window.internal.axis_slice("X"),
+					)] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
 
 			artifacts = dict(state.artifacts)
 			artifacts["hdf5_read_strategy"] = read_strategy
@@ -449,14 +452,16 @@ class HDF5DxchangeReadStage(Stage):
 					or calibration.shape[1:] != (dataset.physical_shape.Y, dataset.physical_shape.X)
 				):
 					raise ValueError("raw noise requires non-empty dark frames matching the detector")
-				artifact_shape = GenericOrder(calibration.shape[0], shape.Y, calibration.shape[2])
+				artifact_shape = GenericOrder(calibration.shape[0], shape.Y, shape.X)
 				artifact = _storage(state).allocate(
 					artifact_shape, calibration.dtype, role=artifact_name,
 					reuse_from=(artifact_name,) if noise_dark_only else (),
 				)
 				calibration.read_direct(
 					artifact.array(), source_sel=np.s_[:, read_window.axis_slice("Y"), :],
-					dest_sel=np.s_[:, read_window.internal.axis_slice("Y"), :],
+					dest_sel=np.s_[
+						:, read_window.internal.axis_slice("Y"), read_window.internal.axis_slice("X"),
+					],
 				)
 				artifacts[artifact_name] = artifact
 		result = _bind_source_state(state, memory, read_window, self)

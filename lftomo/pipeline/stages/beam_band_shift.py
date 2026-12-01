@@ -223,18 +223,18 @@ class BeamBandShiftNormalizeStage(Stage):
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
 			writes = self._window(state)
 			source = _read_window(state, writes)
-			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"))]
+			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]
 			rows = min(_ROW_BLOCK, writes.shape.Y)
-			acc, tap = work[:rows], work[rows:2 * rows]
-			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)
+			acc, tap = work[:rows, :source.shape.X], work[rows:2 * rows, :source.shape.X]
+			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)[:, :, :source.shape.X]
 			selection = source.axis_slice("Y"), source.axis_slice("X")
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			# np.take on a strided view copies the whole plane per row block.
 			columns = np.ascontiguousarray(buffer_view(prepared.buffers["spline"])[:, selection[1]])
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
-			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos).axis_slice("Y")
+			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos)
 			held = state.source_window.with_pad().int_iter("Theta")
 			for index in state.work_indices("Theta"):
 				source_index = held[index]
@@ -264,11 +264,15 @@ class BeamBandShiftNormalizeStage(Stage):
 						np.exp(line, out=line)
 						np.multiply(block, line, out=block)
 					np.multiply(block, gain[lo:hi], out=block)
-					rows = image[kept][lo:hi]
+					rows = image[kept.axis_slice("Y"), kept.axis_slice("X")][lo:hi]
 					np.subtract(rows, dark[lo:hi], out=rows)
 					np.divide(rows, block, out=rows)
-				image[:kept.start] = image[kept.start]
-				image[kept.stop:] = image[kept.stop - 1]
+				rows = kept.axis_slice("Y")
+				image[:rows.start] = image[rows.start]
+				image[rows.stop:] = image[rows.stop - 1]
+				kept_columns = kept.axis_slice("X")
+				image[:, :kept_columns.start] = image[:, kept_columns.start:kept_columns.start + 1]
+				image[:, kept_columns.stop:] = image[:, kept_columns.stop - 1:kept_columns.stop]
 		finally:
 			_release_bounded_work(state, requests)
 			if owned_preparation:

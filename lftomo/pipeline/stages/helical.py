@@ -109,6 +109,7 @@ class HelicalIndexRemapStage(Stage):
 		shape, shifts, start, stop = self.output_geometry(
 			source_shape, self._pitch(state), state.source_window,
 		)
+		columns = self._window(state).internal.axis_slice("X")
 
 		if self.params.crop_valid:
 			output_rows = np.arange(start, stop)
@@ -116,8 +117,8 @@ class HelicalIndexRemapStage(Stage):
 				state, shape, data.dtype, role="helical_remap",
 			)
 			for projection, shift_px in enumerate(shifts):
-				remapped[layout.point_index(Theta=projection)] = (
-					data[layout.point_index(Theta=projection)][output_rows + shift_px]
+				remapped[layout.point_index(Theta=projection, X=columns)] = (
+					data[layout.point_index(Theta=projection, X=columns)][output_rows + shift_px]
 				)
 		else:
 			output, remapped = allocate_output(
@@ -128,8 +129,8 @@ class HelicalIndexRemapStage(Stage):
 			for projection, shift_px in enumerate(shifts):
 				source = rows + shift_px
 				valid = (source >= 0) & (source < y_size)
-				remapped[layout.point_index(Theta=projection)][valid] = (
-					data[layout.point_index(Theta=projection)][source[valid]]
+				remapped[layout.point_index(Theta=projection, X=columns)][valid] = (
+					data[layout.point_index(Theta=projection, X=columns)][source[valid]]
 				)
 		result = commit_output(
 			state, output, retire_as=None,

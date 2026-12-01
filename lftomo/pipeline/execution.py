@@ -873,11 +873,12 @@ class PipelineExecutor:
 			)
 			if not stage.params.crop_valid:
 				target.fill(stage.params.fill_value)
+			columns = stage._window(state).internal.axis_slice("X")
 			positions = Theta.drange(0, source_shape.Theta, 1).get_iter(IntIter)
 			self.submit_all(run_helical_fill_kernel, (
 				(
-					state.working_array[type(source_shape).point_index(Theta=index)],
-					output[type(shape).point_index(Theta=index)],
+					state.working_array[type(source_shape).point_index(Theta=index, X=columns)],
+					output[type(shape).point_index(Theta=index, X=columns)],
 					int(shifts[index]),
 					start, stop, stage.params.crop_valid,
 				)
