@@ -21,9 +21,7 @@ by hand" — 28 sites cataloged in the gap map. The structural failures:
 - `read._bind_source_state` assembles the main TomoWindow from six loose
   ints, with an in-source comment explaining exactly the shape-vs-step
   subtlety a factory would encapsulate.
-- **No `TomoWindow.from_bounds` exists.** `WindowConfig(rows=…,
-  extra_pad=Y(…))` is the one place an int is already lifted into a
-  DataShape at the boundary — the pattern to generalize.
+- **No `TomoWindow.from_bounds` exists.**
 
 Both factories are **pure constructors over existing types** — they
 delete duplicated derivations rather than adding a layer.

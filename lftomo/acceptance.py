@@ -621,7 +621,7 @@ def _interrupt_child(
 	SharedNPManager.allocate = traced
 	run_reconstruction(
 		pipeline_path, scan_path, output_path,
-		window_config=WindowConfig(rows=window_rows, extra_pad=Y(0)),
+		window_config=WindowConfig(rows=window_rows),
 	)
 
 
@@ -717,7 +717,7 @@ def run_windowed_acceptance(
 		configs / "frozen-b10-reproduction.yaml",
 		y_start=y_start, y_stop=y_stop, workers=workers,
 	)
-	window_config = WindowConfig(rows=window_rows, extra_pad=Y(0))
+	window_config = WindowConfig(rows=window_rows)
 	oracle_output = root / "outputs" / "current-oracle-script"
 	current_reproduction_output = root / "outputs" / "current-oracle-reproduction"
 	frozen_reproduction_output = root / "outputs" / "frozen-b10-reproduction"
@@ -868,7 +868,6 @@ def run_windowed_acceptance(
 		"configuration": {
 			"selection": [y_start, y_stop],
 			"window_rows": window_rows,
-			"extra_pad": {"theta": 0, "y": 0, "x": 0},
 			"workers": workers,
 			"current_oracle_reproduction_pipeline": str(current_reproduction_pipeline),
 			"frozen_b10_reproduction_pipeline": str(frozen_reproduction_pipeline),

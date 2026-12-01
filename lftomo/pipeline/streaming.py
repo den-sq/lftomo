@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -10,7 +10,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 
 from lftomo.pipeline.core import _canonical_pad, Stage
-from lftomo.util.shapes import DataRange, DataShape, ProjOrder, Theta, X, Y
+from lftomo.util.shapes import DataRange, ProjOrder, Theta, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
@@ -24,14 +24,9 @@ class WindowPlanError(ValueError):
 
 @dataclass(frozen=True)
 class WindowConfig:
-	"""Machine/runner window selection, deliberately outside Recon YAML.
-
-	``extra_pad`` is symmetric unless ``extra_pad_after`` is supplied.
-	"""
+	"""Machine/runner window selection, deliberately outside Recon YAML."""
 
 	rows: int | None = None
-	extra_pad: DataShape = field(default_factory=lambda: Y(0))
-	extra_pad_after: DataShape | None = None
 	theta: int | None = None
 	columns: int | None = None
 	axis: Literal["Theta", "Y", "X"] = "Y"
@@ -47,9 +42,6 @@ class WindowConfig:
 			raise ValueError("window axis must be Theta, Y, or X")
 		if self.intermediate_root is not None:
 			object.__setattr__(self, "intermediate_root", Path(self.intermediate_root))
-		_canonical_pad(self.extra_pad)
-		if self.extra_pad_after is not None:
-			_canonical_pad(self.extra_pad_after)
 
 
 @dataclass(frozen=True)
@@ -173,11 +165,8 @@ def _dataset_for_axis(
 		):
 			sensitive.append(stage.name)
 			seen_sensitive.add(stage.name)
-	extra = _canonical_pad(config.extra_pad)
-	extra_after = extra if config.extra_pad_after is None \
-		else _canonical_pad(config.extra_pad_after)
-	pad_before = ProjOrder.param_max(pad_before, extra, _canonical_pad(selected.pad_before))
-	pad_after = ProjOrder.param_max(pad_after, extra_after, _canonical_pad(selected.pad_after))
+	pad_before = ProjOrder.param_max(pad_before, _canonical_pad(selected.pad_before))
+	pad_after = ProjOrder.param_max(pad_after, _canonical_pad(selected.pad_after))
 	if sensitive:
 		sensitive.reverse()
 		message = (

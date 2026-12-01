@@ -214,7 +214,7 @@ An optional `id` names a Stage occurrence. IDs are needed for
   slices, containing the resolved `Recon` (`resolved_recon`) and the
   streaming window plan that was used (`streaming_dataset`). Rerunning
   `resolved_recon` does not restore that plan; the window settings
-  (`--window-rows`, `--extra-pad-y`, or `window_config=`) have to be passed
+  (`--window-rows` or `window_config=`) have to be passed
   again, as they come from the run, not the `Recon`.
 
 ### Paths inside the pipeline file

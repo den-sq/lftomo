@@ -68,14 +68,14 @@ class _AsymmetricStage(Stage):
 		return state
 
 
-def test_stage_and_operator_padding_compose_into_the_canonical_dataset():
+def test_stage_padding_composes_into_the_canonical_dataset():
 	stages = [
 		BilateralFilterStage(diameter=5),
 		BilateralFilterStage(diameter=5),
 		MovementCorrectStage(y=3),
 	]
 	dataset = resolve_streaming_plan(
-		stages, _scan(), WindowConfig(rows=3, extra_pad=Y(5)),
+		stages, _scan(), WindowConfig(rows=3),
 	)
 	assert dataset.step == Y(3)
 	assert dataset.pad_before == ProjOrder(Theta=0, Y=7, X=4)
@@ -86,25 +86,19 @@ def test_stage_and_operator_padding_compose_into_the_canonical_dataset():
 		(ProjOrder(0, 0, 0), ProjOrder(0, 0, 0)),
 	]
 
-	user_dataset = resolve_streaming_plan(
-		stages, _scan(), WindowConfig(rows=3, extra_pad=Y(10)),
-	)
-	assert user_dataset.pad_before.Y == 10
-	assert user_dataset.pad_after.Y == 10
 
-
-def test_asymmetric_stage_and_operator_requirements_compose_by_side():
+def test_asymmetric_stage_requirements_compose_by_side():
 	dataset = resolve_streaming_plan(
 		[_AsymmetricStage()], _scan(),
-		WindowConfig(rows=4, extra_pad=Y(2), extra_pad_after=Y(1)),
+		WindowConfig(rows=4),
 	)
 
-	assert dataset.pad_before == ProjOrder(Theta=0, Y=2, X=0)
+	assert dataset.pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert dataset.pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	windows = tuple(dataset)
 	assert windows[0].pad_before == ProjOrder(Theta=0, Y=0, X=0)
 	assert windows[0].pad_after == ProjOrder(Theta=0, Y=3, X=0)
-	assert windows[1].pad_before == ProjOrder(Theta=0, Y=2, X=0)
+	assert windows[1].pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert windows[1].pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	record = CONVERTER.unstructure(dataset)
 	assert CONVERTER.unstructure(CONVERTER.structure(record, DataRef)) == record
