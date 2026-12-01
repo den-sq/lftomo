@@ -1,3 +1,4 @@
+from dataclasses import replace
 from importlib.metadata import version
 
 import h5py
@@ -416,6 +417,11 @@ def test_streaming_capacity_accounts_for_reservations_shared_between_segments(
 	tmp_path, monkeypatch, aliasing, center_prepass,
 ):
 	import tomopy
+
+	contract_for = PaganinFilterStage.contract_for.__func__
+	monkeypatch.setattr(PaganinFilterStage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 
 	rows, columns, theta = 32, 8, 3
 	volume = np.repeat(shepp_logan(columns)[None, ...], rows, axis=0)

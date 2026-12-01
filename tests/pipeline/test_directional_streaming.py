@@ -1,13 +1,19 @@
 """Numerical and lifecycle contracts for changes of streaming direction."""
 
+from dataclasses import replace
+
 import h5py
 import json
 import numpy as np
 import pytest
 import tifffile as tf
 
-from lftomo.pipeline import WindowConfig, WindowPlanError
-from lftomo.runner import run_reconstruction
+from lftomo.pipeline import WindowConfig, WindowPlanError, resolve_streaming_segments
+from lftomo.pipeline.stages import (
+	BronnikovAidedCorrectionFilterStage, PaganinFilterStage, create_stage,
+)
+from lftomo.runner import load_recon, load_scan, run_reconstruction
+from lftomo.util.shapes import Y
 from tests.fixtures.tier1 import flat_dark_frames, projection_stack, shepp_logan
 from tests.pipeline.test_streaming import _write_yaml
 
@@ -96,13 +102,44 @@ def _assert_same_reconstruction(actual, expected, rows):
 
 @pytest.mark.system
 @pytest.mark.parametrize("phase", ["slope", "bac"])
-def test_phase_direction_changes_match_whole_reconstruction(tmp_path, directional_scan, phase):
+def test_phase_direction_changes_match_whole_reconstruction(tmp_path, directional_scan, phase, monkeypatch):
+	phase_stage = (PaganinFilterStage if phase == "slope" else BronnikovAidedCorrectionFilterStage)
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	if phase == "bac":
 		pytest.importorskip("hotopy.holo")
 	pipeline = _pipeline(tmp_path, phase)
 	whole = _run(pipeline, directional_scan, tmp_path / "whole", WindowConfig())
 	windowed = _run(
 		pipeline, directional_scan, tmp_path / "windowed", WindowConfig(rows=6, theta=4),
+	)
+
+	_assert_same_reconstruction(windowed, whole, range(16))
+
+
+@pytest.mark.parametrize("phase", ["slope", "bac"])
+def test_phase_with_rows_defaults_to_one_y_sweep(tmp_path, directional_scan, phase):
+	recon, _ = load_recon(_pipeline(tmp_path, phase))
+	scan, _ = load_scan(directional_scan)
+	stages = [create_stage(config) for config in recon.pipeline]
+	segment, = resolve_streaming_segments(stages, scan, WindowConfig(rows=6))
+	assert (segment.start, segment.stop, segment.axis) == (0, len(stages), "Y")
+	assert segment.dataset.step == Y(6)
+	assert len(tuple(segment.dataset)) == 3
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("phase", ["slope", "bac"])
+def test_explicit_theta_phase_matches_whole_reconstruction(tmp_path, directional_scan, phase):
+	if phase == "bac":
+		pytest.importorskip("hotopy.holo")
+	pipeline = _pipeline(tmp_path, phase)
+	whole = _run(pipeline, directional_scan, tmp_path / "whole", WindowConfig())
+	windowed = _run(
+		pipeline, directional_scan, tmp_path / "theta",
+		WindowConfig(rows=6, theta=4, axis="Theta"),
 	)
 
 	_assert_same_reconstruction(windowed, whole, range(16))
@@ -192,7 +229,12 @@ def test_zinger_reads_real_neighbors_at_y_chunk_and_roi_boundaries(tmp_path, dir
 
 
 @pytest.mark.system
-def test_bac_nonfinite_runner_failure_persists_qc_before_reconstruction(tmp_path, directional_scan):
+def test_bac_nonfinite_runner_failure_persists_qc_before_reconstruction(tmp_path, directional_scan, monkeypatch):
+	phase_stage = BronnikovAidedCorrectionFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	import yaml
 	from lftomo.pipeline.stages.phase import BACNonFiniteError
 
@@ -233,7 +275,12 @@ def test_x_windows_match_whole_pointwise_phase_reconstruction(tmp_path, directio
 
 
 @pytest.mark.system
-def test_direction_changes_preserve_strided_angles_and_selected_row_offsets(tmp_path, directional_scan):
+def test_direction_changes_preserve_strided_angles_and_selected_row_offsets(tmp_path, directional_scan, monkeypatch):
+	phase_stage = PaganinFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	pipeline = _pipeline(tmp_path, read_params={
 		"y_start": 2, "y_stop": 11, "theta_start": 1, "theta_stop": 12, "theta_stride": 2,
 	})
@@ -252,6 +299,11 @@ def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
 	tmp_path, monkeypatch, affine, rows, slope,
 ):
 	"""A requested row interval is an output ROI, not a new detector edge."""
+	phase_stage = PaganinFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	tomopy = pytest.importorskip("tomopy")
 	columns, theta_count = 31, 7
 	y_start, y_stop = (20, 28) if rows == 48 else (32, 64)
@@ -322,7 +374,12 @@ def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
 
 
 @pytest.mark.system
-def test_downstream_bilateral_completes_after_direction_change(tmp_path, directional_scan):
+def test_downstream_bilateral_completes_after_direction_change(tmp_path, directional_scan, monkeypatch):
+	phase_stage = PaganinFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	pipeline = _pipeline(
 		tmp_path,
 		after_phase=[{"kind": "filter", "algorithm": "bilateral", "params": {"diameter": 5}}],
@@ -340,6 +397,11 @@ def test_downstream_bilateral_completes_after_direction_change(tmp_path, directi
 
 @pytest.mark.system
 def test_automatic_center_replay_reloads_processed_phase_input(tmp_path, directional_scan, monkeypatch):
+	phase_stage = PaganinFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	monkeypatch.setattr("tomopy.find_center_pc", lambda *_args, **_kwargs: 8.0)
 	pipeline = _pipeline(
 		tmp_path, after_phase=[{"kind": "center", "algorithm": "pc"}],
@@ -371,7 +433,12 @@ def test_direction_boundary_rejects_geometry_that_changes_after_first_theta_wind
 
 
 @pytest.mark.system
-def test_intermediates_clean_up_by_default_and_retained_runs_start_fresh(tmp_path, directional_scan):
+def test_intermediates_clean_up_by_default_and_retained_runs_start_fresh(tmp_path, directional_scan, monkeypatch):
+	phase_stage = PaganinFilterStage
+	contract_for = phase_stage.contract_for.__func__
+	monkeypatch.setattr(phase_stage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	pipeline = _pipeline(tmp_path)
 	intermediate_root = tmp_path / "intermediates"
 	clean = _run(

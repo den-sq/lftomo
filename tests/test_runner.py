@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import json
@@ -22,7 +23,9 @@ from lftomo.calibration import (
 	stream_sha256,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline.stages import create_stage
+from lftomo.pipeline.stages import (
+	BronnikovAidedCorrectionFilterStage, PaganinFilterStage, create_stage,
+)
 from lftomo.runner import (
 	_center_artifacts,
 	_detector_shape,
@@ -282,6 +285,10 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 	tmp_path, monkeypatch,
 ):
+	contract_for = PaganinFilterStage.contract_for.__func__
+	monkeypatch.setattr(PaganinFilterStage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	import lftomo.runner as runner_module
 	from tests.fixtures.tier1 import flat_dark_frames, projection_stack
 
@@ -372,6 +379,10 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 def test_shared_memory_preflight_uses_window_plan_before_read_or_manager(
 	tmp_path, monkeypatch, window_rows, vo_chain, available_mib, fits,
 ):
+	contract_for = BronnikovAidedCorrectionFilterStage.contract_for.__func__
+	monkeypatch.setattr(BronnikovAidedCorrectionFilterStage, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 	import lftomo.runner as runner_module
 	import lftomo.util.mem as mem_module
 	from lftomo.pipeline import WindowConfig

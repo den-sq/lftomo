@@ -25,24 +25,24 @@ does not split a required full axis. Required/preferred directions must be
 among the Stage's allowed axes and cannot contradict `requires_full_axes`.
 These directions describe source windows, independently of buffer layout.
 
-Enabled slope `phase.paganin` / `phase.paganin_filter` and BAC / BAC correction
-prefer `Theta`. Thus read → normalize → slope Paganin (or BAC) → stripe → recon
-runs as Y → Theta → Y sweeps. Theta windows contain the complete selected
-detector height and width plus the phase filter's real source context. A row
-selection is an output region of interest: phase reads neighboring rows up to
-its declared padding. Paganin uses the larger of the Fresnel geometry count and
-three material-decay lengths on each side; BAC uses three decay lengths on each
-side. The total transformed length is rounded up with `next_fast_len`, with an
-odd extra sample placed after the window. Each emitted window retains its
-requested Y/X context at physical detector edges; the read copies the nearest
-detector row and column into samples outside the scan, including corners.
-Internal numerical FFT padding remains separate.
+No Stage in the package sets a preferred or required window direction. Thus
+read → normalize → slope Paganin (or BAC) → stripe → recon runs as one Y sweep
+by default, with no direction-change intermediate. Select `--window-axis Theta`
+to start along Theta; Stages that require complete projection angles still
+return to Y. Theta windows contain the complete selected detector height and
+width plus the phase filter's source context.
 
-Narrowing a slope/affine Paganin or BAC output row selection can therefore
-reduce its phase input height. Theta batch size still bounds the number of
-images held at once, and earlier segments materialize the required context.
-These Fourier operators have global support, so a finite halo can change the
-result near a selected region's boundary compared with a full-detector run.
+Phase Stages request finite source padding through their padding requirements.
+Paganin uses the larger of the geometric Fresnel count and three decay lengths
+at each end; BAC uses three decay lengths at each end. Both round the padded
+transform length up with `next_fast_len`, putting any odd extra sample after
+the window. A row selection is an output region of interest, so its context
+includes neighboring detector rows. Emitted windows retain requested Y/X
+padding; reads copy the nearest detector row and column outside the scan,
+including corners. Finite padding can change phase results near window
+boundaries compared with a full-height transform. Internal numerical FFT
+padding remains separate.
+
 
 BAC checks the completed held window before downstream processing. A
 non-finite result raises `BACNonFiniteError` with the affected source projection
