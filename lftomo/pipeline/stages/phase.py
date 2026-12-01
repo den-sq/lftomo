@@ -214,6 +214,9 @@ def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
 	return w2 / (w2 + alpha)
 
 
+_QC_ROWS = 128
+
+
 def _resolved_bac_kernel(state: PipelineState, shape: tuple[int, int], alpha: float) -> np.ndarray:
 	"""Publish BAC's half-spectrum kernel once per shape and ``alpha``.
 
@@ -572,8 +575,12 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 				if state.source_window is not None else local_index
 			)
 			image = data[state.layout.point_index(Theta=local_index)]
-			# Count row by row: QC needs no additional detector-sized mask.
-			finite = sum(int(np.count_nonzero(np.isfinite(row))) for row in image)
+			# Count in row blocks: QC needs no detector-sized mask, and one
+			# call per row made this serial step cost more than the counting.
+			finite = sum(
+				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
+				for start in range(0, image.shape[0], _QC_ROWS)
+			)
 			projections.append({
 				"projection_index": source_index,
 				"acquisition_index": (
