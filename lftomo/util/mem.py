@@ -82,6 +82,21 @@ class _RunStorageServer(SharedMemoryServer):
 			super().shutdown(connection)
 
 
+def _locked(method):
+	"""Serialize a manager method on the manager's ledger lock.
+
+	A final-segment window reconstructs and writes in a thread while the next
+	window allocates; the allocation and retirement ledgers are shared.
+	"""
+
+	def call(self, *args, **kwargs):
+		with self._ledger_lock:
+			return method(self, *args, **kwargs)
+
+	call.__name__, call.__doc__ = method.__name__, method.__doc__
+	return call
+
+
 class SharedNPManager(SharedMemoryManager, StorageBackend):
 	""" Manages shared memory numpy arrays. """
 
@@ -194,6 +209,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		self._retired: dict[str, list[str]] = {}
 		self._events: list[dict] = []
 		self._minimum_capacities: dict[str, int] = {}
+		self._ledger_lock = threading.RLock()
 
 		self.__mem_queue = []
 		for mem in queue_mem or ():
@@ -214,6 +230,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		result = [SharedNPArray(mem.name, shape, dtype) for (shape, dtype) in full_set]
 		return result[0] if len(result) == 1 else result
 
+	@_locked
 	def allocate(self, shape: DataShape, dtype, *, aliases=(), role=None, reuse_from=(),
 			alias_from=None, proof=None):
 		"""Allocate manager-owned storage using only named, proved alias paths."""
@@ -275,6 +292,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		})
 		return buffer
 
+	@_locked
 	def reserve(self, role: str, capacity: int) -> None:
 		"""Set the minimum capacity for the next physical allocation of a role."""
 
@@ -284,6 +302,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 			self._minimum_capacities.get(role, 0), int(capacity),
 		)
 
+	@_locked
 	def fork(self, source, *, shape: DataShape, label: str):
 		"""Return a manager-owned copy of an existing buffer."""
 
@@ -292,6 +311,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		result.array()[...] = source_view
 		return result
 
+	@_locked
 	def retire(self, buffer, *, role=None):
 		"""Record retirement without closing or unlinking the run-owned segment."""
 
@@ -311,6 +331,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 			"bytes": record["capacity"], "alias": None,
 		})
 
+	@_locked
 	def pin(self, buffer, *, owner: str):
 		name = getattr(buffer, "name", None)
 		record = self._physical.get(name)
@@ -321,6 +342,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 				"name": name, "bytes": record["capacity"], "alias": owner,
 			})
 
+	@_locked
 	def unpin(self, buffer, *, owner: str):
 		name = getattr(buffer, "name", None)
 		record = self._physical.get(name)

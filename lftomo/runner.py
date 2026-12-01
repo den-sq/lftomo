@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
 from typing import Any, Callable
 
 import click
@@ -580,6 +581,7 @@ def _run_streaming_pipeline(
 	if reserve is not None:
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
+	pending = None
 	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
@@ -587,8 +589,45 @@ def _run_streaming_pipeline(
 	def carry(state):
 		carried.update(_persistent_artifacts(state, declared))
 
-	windows = list(dataset)
-	for window, following in zip(windows, windows[1:] + [None]):
+	def retire_carried():
+		for key in declared:
+			value = carried.get(key)
+			if run_context.storage is not None and isinstance(value, ManagedBuffer):
+				run_context.storage.retire(value, role=key)
+		carried.clear()
+
+	def finish_window(state, window, center_artifacts):
+		if publish_window is not None:
+			publish_window(state)
+		window_artifacts = {
+			key: _detached_artifact(value) for key, value in state.artifacts.items()
+			if not isinstance(value, ManagedBuffer)
+		}
+		files = window_artifacts.get("output_files", [])
+		output_files.extend(path for path in files if path not in output_files)
+		window_records.append({
+			"window": CONVERTER.unstructure(window),
+			"center_artifacts": center_artifacts,
+			"artifacts": window_artifacts,
+		})
+		aggregated.update(window_artifacts)
+		_retire_window_state(state, carried)
+
+	def settle_pending():
+		# The pending window's reconstruction stays allocated until its slices
+		# are written; the next reconstruction may reuse it only afterwards.
+		nonlocal pending
+		if pending is None:
+			return
+		thread, outcome, window, center_artifacts = pending
+		pending = None
+		thread.join()
+		if "error" in outcome:
+			raise outcome["error"]
+		finish_window(outcome["state"], window, center_artifacts)
+
+	def run_window(window, following):
+		nonlocal pending
 		def initial_state(artifacts):
 			state = PipelineState(
 				np.empty((0,), dtype=np.float32), run_scan, concrete,
@@ -657,12 +696,29 @@ def _run_streaming_pipeline(
 		), len(window_stages))
 		compute_stages = window_stages[:writer_start]
 		writer_stages = window_stages[writer_start:]
+		writer = Pipeline(
+			writer_stages, backend=backend, validate=False, observer=stage_observer,
+			execution_observer=execution_observer,
+			stage_indices=tuple(range(
+				stage_index_offset + writer_start,
+				stage_index_offset + writer_start + len(writer_stages),
+			)),
+		) if writer_stages else None
+
+		def write(state):
+			if writer is None:
+				return state
+			if state.domain is not DataDomain.RECON:
+				raise ValueError("windowed writers require a reconstruction-producing Stage")
+			return writer.run(state)
+
 		state = initial_state(window_initial)
 		reconstruction_start = next((
 			stage_index for stage_index, stage in enumerate(compute_stages)
 			if stage.name.startswith("recon.")
 		), None)
 		if reconstruction_start is None:
+			settle_pending()
 			compute = _planned_pipeline(
 				compute_stages, run_scan, backend, window_initial, stage_observer,
 				concrete, execution_observer=execution_observer,
@@ -681,6 +737,7 @@ def _run_streaming_pipeline(
 			)
 			state = prefix.run(state)
 			carry(state)
+			settle_pending()
 			reconstruction = _planned_pipeline(
 				compute_stages[reconstruction_start:], run_scan, backend,
 				state.artifacts, stage_observer, concrete,
@@ -689,37 +746,36 @@ def _run_streaming_pipeline(
 				**input_options(state),
 				dataset=dataset, source_window=window,
 			)
+			if publish_window is None:
+				# Reconstruct and write this window while the next one gathers and
+				# filters its sinograms. The next reconstruction waits for both, so
+				# at most one extra sinogram window is live.
+				outcome = {}
+
+				def finish(state=state, outcome=outcome):
+					try:
+						outcome["state"] = write(reconstruction.run(state))
+					except BaseException as error:
+						outcome["error"] = error
+
+				thread = threading.Thread(target=finish, name="lftomo-reconstruct", daemon=True)
+				thread.start()
+				pending = (thread, outcome, window, center_artifacts)
+				return
 			state = reconstruction.run(state)
-		if writer_stages and state.domain is not DataDomain.RECON:
-			raise ValueError("windowed writers require a reconstruction-producing Stage")
-		if writer_stages:
-			state = Pipeline(
-				writer_stages, backend=backend, validate=False, observer=stage_observer,
-				execution_observer=execution_observer,
-				stage_indices=tuple(range(
-					stage_index_offset + writer_start,
-					stage_index_offset + writer_start + len(writer_stages),
-				)),
-			).run(state)
-		if publish_window is not None:
-			publish_window(state)
-		window_artifacts = {
-			key: _detached_artifact(value) for key, value in state.artifacts.items()
-			if not isinstance(value, ManagedBuffer)
-		}
-		files = window_artifacts.get("output_files", [])
-		output_files.extend(path for path in files if path not in output_files)
-		window_records.append({
-			"window": CONVERTER.unstructure(window),
-			"center_artifacts": center_artifacts,
-			"artifacts": window_artifacts,
-		})
-		aggregated.update(window_artifacts)
-		_retire_window_state(state, carried)
-	for key in declared:
-		value = carried.get(key)
-		if run_context.storage is not None and isinstance(value, ManagedBuffer):
-			run_context.storage.retire(value, role=key)
+		finish_window(write(state), window, center_artifacts)
+	try:
+		windows = list(dataset)
+		for window, following in zip(windows, windows[1:] + [None]):
+			run_window(window, following)
+		settle_pending()
+	except BaseException:
+		# Never leave a writer thread using buffers the caller is about to release.
+		if pending is not None:
+			pending[0].join()
+		raise
+	finally:
+		retire_carried()
 	aggregated["window_results"] = window_records
 	if output_files:
 		aggregated["output_files"] = output_files
