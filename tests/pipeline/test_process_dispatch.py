@@ -165,6 +165,7 @@ def _worker_slot():
 	return execution._WORKER_SLOT
 
 
+@pytest.mark.system
 def test_pool_workers_hold_distinct_per_worker_slots():
 	executor = PipelineExecutor(2, context="spawn")
 	try:

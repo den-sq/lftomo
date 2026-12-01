@@ -179,6 +179,7 @@ class _PerWorkerRowStage(ProjectionStage):
 		image[1] += work
 
 
+@pytest.mark.system
 def test_per_worker_requests_reuse_one_scratch_per_worker_between_stages():
 	"""Owner ruling on #401: each worker has an assigned scratch, re-used between Stages."""
 
