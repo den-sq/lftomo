@@ -130,7 +130,7 @@ def test_asymmetric_stage_requirements_compose_by_side():
 	assert dataset.pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert dataset.pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	windows = tuple(dataset)
-	assert windows[0].pad_before == ProjOrder(Theta=0, Y=0, X=0)
+	assert windows[0].pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert windows[0].pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	assert windows[1].pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert windows[1].pad_after == ProjOrder(Theta=0, Y=3, X=0)
@@ -300,13 +300,14 @@ def _selected_source(tmp_path, *, rows=12, theta=10, **selection):
 	BronnikovAidedCorrectionFilterStage(alpha=2),
 ])
 @pytest.mark.parametrize("config", [WindowConfig(), WindowConfig(rows=3, theta=2)])
-def test_directional_phase_context_clips_at_detector_edges(stage, config, caplog):
+def test_directional_phase_context_retains_requested_y_padding(stage, config, caplog):
 	segments = resolve_streaming_segments([stage], _scan(), config)
 	assert len(segments) == 1
 	assert segments[0].axis == ("Y" if config.rows is None else "Theta")
-	assert all(window.shape.Y == 12 for window in segments[0].dataset)
-	assert all(window.pad_before == window.pad_after == ProjOrder(0, 0, 0)
-		for window in segments[0].dataset)
+	dataset = segments[0].dataset
+	assert all(window.shape.Y == 12 for window in dataset)
+	assert all(window.pad_before == window.pad_after == ProjOrder(0, dataset.pad_before.Y, 0)
+		for window in dataset)
 	assert "Extent-sensitive" not in caplog.text
 
 
