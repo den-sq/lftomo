@@ -637,7 +637,7 @@ def _run_streaming_pipeline(
 			)
 			if incoming is not None:
 				from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
-				from lftomo.pipeline.stages.read import _read_window
+				from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
 
 				layout = type(incoming.shape)
 				exist = _read_window(state)
@@ -650,10 +650,7 @@ def _run_streaming_pipeline(
 				advise_runs(incoming.path, distribute_npy_read(
 					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
 				), "dontneed")
-				kept = exist.internal.axis_slice("Y")
-				rows = np.moveaxis(buffer_view(working), layout.axis_of("Y"), 0)
-				rows[:kept.start] = rows[kept.start]
-				rows[kept.stop:] = rows[kept.stop - 1]
+				_fill_generated_edges(buffer_view(working), exist, layout)
 				if following is not None:
 					# The next window's gather then copies from the page cache.
 					advise_runs(incoming.path, selection_runs(

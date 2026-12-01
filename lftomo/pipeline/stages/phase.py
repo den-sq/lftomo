@@ -31,6 +31,7 @@ from lftomo.prep.phase import (
 )
 from lftomo.storage import buffer_view
 from lftomo.util.shapes import ImgSlice, IntIter, ProjOrder, Y
+from .read import _fill_generated_edges, _read_window
 
 
 @dataclass(frozen=True)
@@ -168,17 +169,8 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 		if state.storage is not None and hasattr(previous, "name"):
 			state.storage.retire(previous, role="phase_envelope")
 		return
-	window = state.source_window
 	physical = state.dataset.physical_shape
-	zero = physical.make_with(0)
-	start, before, after = (
-		replace(zero, **part.as_dict())
-		for part in (window.pos, window.pad_before, window.pad_after)
-	)
-	exist = window.rescope(
-		pad=ProjOrder.param_max(before - start, zero).extract(window.pad_before),
-		pad_after=ProjOrder.param_max(start + window.shape + after - physical, zero).extract(window.pad_after),
-	)
+	exist = _read_window(state)
 	full = np.broadcast_to(value, physical.as_tuple())
 	selected = full[tuple(exist.axis_slice(axis) for axis in ("Theta", "Y", "X"))]
 	selected = selected.transpose(tuple(ProjOrder.axis_of(axis) for axis in state.working_array.shape.names))
@@ -193,10 +185,7 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 		)
 	target = buffer_view(envelope)
 	target[tuple(exist.internal.axis_slice(axis) for axis in state.working_array.shape.names)] = selected
-	kept = exist.internal.axis_slice("Y")
-	rows = np.moveaxis(target, state.layout.axis_of("Y"), 0)
-	rows[:kept.start] = rows[kept.start]
-	rows[kept.stop:] = rows[kept.stop - 1]
+	_fill_generated_edges(target, exist, state.layout)
 	state.artifacts["phase_envelope"] = envelope
 	if state.storage is not None and hasattr(previous, "name"):
 		state.storage.retire(previous, role="phase_envelope")

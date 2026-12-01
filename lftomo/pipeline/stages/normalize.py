@@ -56,6 +56,14 @@ def _finish_normalization(state: PipelineState, output: object) -> PipelineState
 	)
 
 
+def _calibration_rows(state: PipelineState, window: TomoWindow) -> np.ndarray:
+	"""Map the window's rows to the existing detector calibration rows."""
+
+	return np.clip(
+		np.fromiter(window.int_iter("Y"), dtype=np.intp), 0, state.dataset.physical_shape.Y - 1,
+	)
+
+
 def _managed_flat_fields(state: PipelineState) -> np.ndarray:
 	"""Publish legacy detector maps as one run-managed shared artifact."""
 
@@ -70,10 +78,7 @@ def _managed_flat_fields(state: PipelineState) -> np.ndarray:
 	# detector interval is explicit, infer one of the historical origins
 	# from Y extent so this consumer can derive the current padded-window view.
 	# Binding the array to a DataRef would remove this inference and offset code.
-	rows = np.clip(
-		np.fromiter(state.source_window.with_pad(["Y"]).int_iter("Y"), dtype=np.intp),
-		0, state.dataset.physical_shape.Y - 1,
-	)
+	rows = _calibration_rows(state, state.source_window.with_pad(["Y"]))
 	selection = state.dataset.full_window().with_pad(["Y"]).interval("Y")
 	if field_buffer.shape.Y == selection.length.Y:
 		first = selection.start.Y
@@ -272,9 +277,7 @@ class BeamTrackingNormalizeStage(Stage):
 			pad=ProjOrder.param_max(writes.pad_before, read_window.pad_before),
 			pad_after=ProjOrder.param_max(writes.pad_after, read_window.pad_after),
 		)
-		rows = np.clip(
-			np.fromiter(writes.int_iter("Y"), dtype=np.intp), 0, state.dataset.physical_shape.Y - 1,
-		) - source.pos.Y
+		rows = _calibration_rows(state, writes) - source.pos.Y
 		pre_gain, post_gain, pre_dark, post_dark = (
 			field[source.internal.rescope(
 				pos=source.internal.pos - read_window.internal.pos,
@@ -349,9 +352,7 @@ class BeamKeyframesNormalizeStage(Stage):
 		output, data = _normalization_output(state)
 		layout = state.layout
 		writes = self._window(state)
-		rows = np.clip(
-			np.fromiter(writes.int_iter("Y"), dtype=np.intp), 0, state.dataset.physical_shape.Y - 1,
-		)
+		rows = _calibration_rows(state, writes)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		ref = state.artifacts.get("calibration_bundle")
 		if not isinstance(ref, CalibrationBundleRef):
@@ -465,9 +466,7 @@ class BeamBasisFitNormalizeStage(Stage):
 		if descriptor.kind != "beam_basis" or descriptor.coordinate_frame != "beam":
 			raise ValueError("beam-basis component must have kind='beam_basis' in beam coordinates")
 		writes = self._window(state)
-		rows = np.clip(
-			np.fromiter(writes.int_iter("Y"), dtype=np.intp), 0, state.dataset.physical_shape.Y - 1,
-		)
+		rows = _calibration_rows(state, writes)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		basis = bundle.read_component(
 			self.params.component, y_start=rows[0], y_stop=rows[-1] + 1,

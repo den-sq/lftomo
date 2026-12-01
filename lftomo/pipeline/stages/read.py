@@ -29,7 +29,7 @@ from lftomo.pipeline.core import (
 	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, X
+from lftomo.util.shapes import DataShape, FlatFieldOrder, GenericOrder, ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 
 
@@ -250,6 +250,15 @@ def _read_window(state: PipelineState) -> TomoWindow:
 	)
 
 
+def _fill_generated_edges(target: np.ndarray, exist: TomoWindow, layout: type[DataShape]) -> None:
+	"""Copy the nearest existing detector row into generated Y padding."""
+
+	kept = exist.internal.axis_slice("Y")
+	rows = np.moveaxis(target, layout.axis_of("Y"), 0)
+	rows[:kept.start] = rows[kept.start]
+	rows[kept.stop:] = rows[kept.stop - 1]
+
+
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 	"""Derive read precision from canonical source/work dtypes."""
 
@@ -458,14 +467,9 @@ class HDF5DxchangeReadStage(Stage):
 		try:
 			if self.params.noise is not None:
 				self._add_noise(result)
-			kept = read_window.internal.axis_slice("Y")
-			rows = np.moveaxis(target, layout.axis_of("Y"), 0)
-			rows[:kept.start] = rows[kept.start]
-			rows[kept.stop:] = rows[kept.stop - 1]
+			_fill_generated_edges(target, read_window, layout)
 			for artifact_name, _path in calibration_inputs:
-				rows = np.moveaxis(result.artifacts[artifact_name].array(), 1, 0)
-				rows[:kept.start] = rows[kept.start]
-				rows[kept.stop:] = rows[kept.stop - 1]
+				_fill_generated_edges(result.artifacts[artifact_name].array(), read_window, FlatFieldOrder)
 		finally:
 			if noise_dark_only:
 				_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
@@ -536,8 +540,5 @@ class TIFFStackReadStage(Stage):
 			distribute_tiff_read(files, memory, read_window, **kwargs)
 		else:
 			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
-		kept = read_window.internal.axis_slice("Y")
-		rows = np.moveaxis(memory.array(), layout.axis_of("Y"), 0)
-		rows[:kept.start] = rows[kept.start]
-		rows[kept.stop:] = rows[kept.stop - 1]
+		_fill_generated_edges(memory.array(), read_window, layout)
 		return _bind_source_state(state, memory, read_window, self)
