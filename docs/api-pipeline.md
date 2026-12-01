@@ -66,16 +66,14 @@ loops, and `state.work_index()` for vectorized operations over the assignment.
 semantic layout. The full array's shape describes storage, not the work extent
 of a dispatched invocation.
 
-For source coordinates, map each assigned ordinal through
-`state.source_window.source_index(axis, index)`. This accounts for the held
-window's source start, realized halo, and sampling stride. Source Theta
-positions `[2, 5, 8]`, for example, occupy packed buffer ordinals `[0, 1, 2]`.
-`TomoWindow.internal` gives the window in buffer coordinates. One case is not
-built yet: on a Theta read with a stride, `internal` still counts in source
-steps (0, 3, 6 for every third projection), so there it does not index the
-buffer today. See rule 3 of [the window model](window-model.md). Row/image views
-at numerical boundaries do not create child windows or change the held window's
-identity.
+For source coordinates, collect `window.with_pad().int_iter(axis)` once before
+the loop and index it with each assigned ordinal. Its samples correspond to
+`window.internal.with_pad().int_iter(axis)`. Source Theta positions `[2, 5, 8]`,
+for example, occupy packed buffer ordinals `[0, 1, 2]`.
+`TomoWindow.internal` counts the samples held in the buffer, with step 1 even
+on a thinned read. Padding on a thinned axis is rejected. See rule 3 of
+[the window model](window-model.md). Row/image views at numerical boundaries do
+not create child windows or change the held window's identity.
 
 ## Calibrated Paganin material lines
 

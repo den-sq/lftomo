@@ -181,7 +181,7 @@ class DataRef(object):
 				return self.frange.get_iter(conv=IntIter)
 			axis = self.step.names[0]
 		bounds = self.interval(axis)
-		return DataRange(bounds.start, bounds.stop, self.step.extract(bounds.start)).get_iter(IntIter)
+		return DataRange(bounds.start, bounds.stop, type(bounds.start)(getattr(self.step, axis, 1))).get_iter(IntIter)
 
 	def step_iter(self) -> Iterator:
 		"""Go through this window one step at a time, as shapes such as ``Y(1024)``."""
@@ -206,6 +206,10 @@ class TomoWindow(DataRef):
 	def __post_init__(self):
 		super().__post_init__()
 		object.__setattr__(self, "work_dtype", np.dtype(self.work_dtype))
+		if any(getattr(self.step, axis) > 1 and (
+			getattr(self.pad_before, axis, 0) or getattr(self.pad_after, axis, 0)
+		) for axis in self.step.names):
+			raise ValueError("padding on a thinned axis is not supported")
 
 	@classmethod
 	def from_bounds(
@@ -279,22 +283,14 @@ class TomoWindow(DataRef):
 
 	@property
 	def internal(self):
-		"""This window in buffer coordinates. Scan rows 1024 to 1048 with padding 12 are buffer rows 12 to 36."""
-		return self.rescope(pos=self.pad_before.extract(self.pos), dtype=self.work_dtype)
-
-	def source_index(self, axis: str, buffer_index: int, *, include_padding: bool = True) -> int:
-		"""Map a packed buffer ordinal to its source coordinate on ``axis``.
-
-		The buffer includes the padding by default. On a Theta read with a
-		stride, ``internal`` still counts in source steps, so there its positions
-		are not packed buffer ordinals.
+		"""This window in buffer coordinates. Scan rows 1024 to 1048 with padding 12 are buffer rows 12 to 36.
+		On a read that takes every third projection out of 9, it counts the projections read: 0, 1, 2.
 		"""
-
-		self.shape.axis_of(axis)
-		start = int(getattr(self.pos, axis, 0))
-		if include_padding:
-			start -= int(getattr(self.pad_before, axis, 0))
-		return start + int(buffer_index) * int(getattr(self.step, axis, 1))
+		read = replace(self.shape, **{
+			axis: len(range(0, getattr(self.shape, axis), getattr(self.step, axis))) for axis in self.step.names
+		})
+		counted = self.rescope(pos=self.pad_before.extract(self.pos), shape=read, dtype=self.work_dtype)
+		return replace(counted, step=self.step.make_with(1))
 
 	def packed_index(self, selection: "TomoWindow", layout: type[DataShape] | None = None) -> tuple[slice, ...]:
 		"""Translate a contained source window into this window's packed samples.

@@ -9,7 +9,7 @@ ALLOWED = {
 		"pad_after", "pad_before", "pos", "rescope", "shape", "slice_iter", "step", "step_iter", "step_shape",
 		"stride", "with_crop", "with_output_padding", "with_pad",
 	},
-	TomoWindow: {"from_bounds", "internal", "packed_index", "recon_shape", "source_index", "work_dtype"},
+	TomoWindow: {"from_bounds", "internal", "packed_index", "recon_shape", "work_dtype"},
 	TomoDataSet: {
 		"acquisition_indices", "angle_steps", "angles", "fov", "from_disk", "from_range", "full_window",
 		"iter_with", "physical_shape", "sample_step", "work_dtype",

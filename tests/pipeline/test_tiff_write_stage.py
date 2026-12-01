@@ -84,7 +84,7 @@ def test_tiff_writer_uses_global_source_window_y_position(tmp_path):
 	config = StageConfig(kind="write", algorithm="tiff_slices")
 	dataset = TomoDataSet.from_range(
 		CTFov(3, 180, 1), ProjOrder(Theta=3, Y=16, X=5), Y.drange(11, 15, 4),
-		dtype=np.uint16, pad=Y(1), angles=np.linspace(0, np.pi, 3, endpoint=False),
+		dtype=np.uint16, angles=np.linspace(0, np.pi, 3, endpoint=False),
 		sample_step=ProjOrder(Theta=1, Y=2, X=1),
 	)
 	state = replace(_state(array, tmp_path, config), dataset=dataset, source_window=dataset.full_window())

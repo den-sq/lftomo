@@ -16,7 +16,7 @@ declaration in `lftomo/pipeline/dispatch.py`:
 | Work | Stage pattern | Dispatch group | Existing example |
 | --- | --- | --- | --- |
 | Independent projections | Extend `ProjectionStage` and implement `run_projection(image, state)` for a `(Y, X)` view; the base iterates the assigned projections. | `_PROJECTION_PROCESS` | `BilateralFilterStage` |
-| Independent projections, Stage-owned loop | Plain `Stage` whose `run` iterates `state.work_indices("Theta")` (or indexes with `state.work_index()`) and derives source positions with `state.source_window.source_index`; see below. | `_PROJECTION_PROCESS` | `ThetaSwitchNormalizeStage`, `BetaScaleStage` |
+| Independent projections, Stage-owned loop | Plain `Stage` whose `run` iterates `state.work_indices("Theta")` (or indexes with `state.work_index()`) and derives source positions with `state.source_window.with_pad().int_iter("Theta")`; see below. | `_PROJECTION_PROCESS` | `ThetaSwitchNormalizeStage`, `BetaScaleStage` |
 | Independent detector rows | Extend `SinogramStage` and implement `run_sinogram(sinogram, state)` for a `(Theta, X)` view; the base iterates the assigned rows and declares bounded views from `ProjOrder`. | `_BOUNDED_PROCESS` | `VoSortStripeStage` |
 | A new output allocation | Allocate through `allocate_output`, fill it, then publish through `commit_output`; derive geometry from the current typed buffer and `TomoWindow`. | `_OUT_OF_PLACE_PROCESS` for an existing supported fill path | `LayoutConvertStage` |
 | An external engine owns parallelism | `run(state)` calls the engine with its assigned core budget; declare runtime dependencies and resource needs. | `_ENGINE` | `GridrecStage` |
@@ -58,8 +58,10 @@ class SinogramScaleStage(SinogramStage):
 calls the kernel once per assigned detector row with a `(Theta, X)` NumPy view
 and a state retaining the full working buffer and held `source_window`.
 `state.work_range` assigns packed-buffer ordinals; `state.work_indices("Y")`
-iterates them and `state.source_window.source_index("Y", index)` derives their
-source positions, including source stride and realized padding.
+iterates them. `window.with_pad().int_iter("Y")` gives the source positions
+corresponding to `window.internal.with_pad().int_iter("Y")`, including source
+stride and realized padding. Make `held = tuple(window.with_pad().int_iter("Y"))`
+once before the loop and use `held[index]` for each assigned ordinal.
 The view may be strided. Mutate it and return `None`, or return a replacement
 array which the helper copies into that row. The helper returns the original
 parent state and creates no executor. `Pipeline` invokes the same kernel for
@@ -73,8 +75,9 @@ Process dispatch then calls that `run` once per assigned projection, and every
 worker receives the full working buffer with `state.work_range` naming its
 projection. `run` must therefore process only the assigned projections: loop over
 `state.work_indices("Theta")`, or index with `state.work_index()` for a vectorized
-operation, and take source positions from
-`state.source_window.source_index("Theta", index)`. A loop over the whole array
+operation. `window.with_pad().int_iter("Theta")` gives the source positions
+corresponding to `window.internal.with_pad().int_iter("Theta")`; collect it
+once before the loop and index it with each assigned ordinal. A loop over the whole array
 (`range(data.shape[...])`, or `data *= ...` without the index) still passes
 serial tests, where the assignment is the whole buffer, but under process dispatch
 it repeats the whole buffer in every worker.

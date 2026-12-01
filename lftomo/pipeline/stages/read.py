@@ -322,14 +322,16 @@ class HDF5DxchangeReadStage(Stage):
 			samples = state.artifacts["_noise_samples"].array()
 			fields = state.artifacts["dark_fields"].array()
 			working = np.asarray(state.working_array)
+			rows = tuple(window.with_pad().int_iter("Y"))
+			projections = tuple(window.with_pad().int_iter("Theta"))
 			for row in range(state.working_array.shape.Y):
 				# NumPy median owns an unavoidable dark-frame-by-X temporary;
 				# preserve the calibration input artifact for downstream consumers.
 				np.median(fields[:, row, :], axis=0, out=dark)
-				source_row = window.source_index("Y", row)
+				source_row = rows[row]
 				for projection in range(state.working_array.shape.Theta):
 					image = working[state.layout.point_index(Theta=projection, Y=row)]
-					source_projection = window.source_index("Theta", projection)
+					source_projection = projections[projection]
 					acquisition = int(state.dataset.acquisition_indices[source_projection])
 					rng = np.random.Generator(np.random.PCG64(
 						np.random.SeedSequence([noise.seed, acquisition, source_row]),

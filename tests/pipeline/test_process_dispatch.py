@@ -93,7 +93,8 @@ class _ObservedBACStage(BronnikovAidedCorrectionStage):
 	def run_projection(self, image, state):
 		import torch
 
-		index = state.source_window.source_index("Theta", next(state.work_indices("Theta")))
+		held = tuple(state.source_window.with_pad().int_iter("Theta"))
+		index = held[next(state.work_indices("Theta"))]
 		state.artifacts[f"bac_worker_{index}"] = (
 			os.getpid(), torch.get_num_threads(),
 		)
