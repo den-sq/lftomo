@@ -1,4 +1,3 @@
-from dataclasses import replace
 from importlib.metadata import version
 
 import h5py
@@ -33,7 +32,7 @@ from lftomo.runner import run_reconstruction
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.shapes import FlatFieldOrder, ProjOrder, SinoOrder, X
 from tests.fixtures.tier1 import shepp_logan
-from tests.pipeline.test_streaming import _write_yaml
+from tests.pipeline.test_streaming import _prefer_theta, _write_yaml
 from tests.sample_data import attach_source_geometry
 
 
@@ -418,10 +417,7 @@ def test_streaming_capacity_accounts_for_reservations_shared_between_segments(
 ):
 	import tomopy
 
-	contract_for = PaganinFilterStage.contract_for.__func__
-	monkeypatch.setattr(PaganinFilterStage, "contract_for", classmethod(
-		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
-	))
+	_prefer_theta(monkeypatch, PaganinFilterStage)
 
 	rows, columns, theta = 32, 8, 3
 	volume = np.repeat(shepp_logan(columns)[None, ...], rows, axis=0)

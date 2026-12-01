@@ -478,6 +478,13 @@ def test_disabled_slope_phase_keeps_default_direction():
 	assert segment.axis == "Y"
 
 
+def _prefer_theta(monkeypatch, stage_type):
+	contract_for = stage_type.contract_for.__func__
+	monkeypatch.setattr(stage_type, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
+
+
 def _write_yaml(path: Path, value):
 	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
 
