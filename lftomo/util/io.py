@@ -1,11 +1,13 @@
 from collections.abc import Mapping, Callable
 from dataclasses import Field, fields
 from functools import partial
-from multiprocessing import shared_memory, Pool, cpu_count
+from multiprocessing import Pool, cpu_count
 from multiprocessing.pool import ThreadPool
 from multiprocessing.connection import Connection
+import os
 from os import PathLike
 from pathlib import Path
+import threading
 from typing import Sequence
 
 import h5py
@@ -16,6 +18,8 @@ from skimage import measure
 import tifffile as tf
 
 from .log import log, LOG
+from lftomo.storage import FileBackedNPArray, buffer_view
+
 from .mem import SharedNPArray, SharedNPManager
 from .shapes import (
 	ReconOrder, ContigMemIter, DataRange, DataShape, MemAddressIter,
@@ -38,35 +42,38 @@ def np_convert(dtype: np.dtype, source: ArrayLike):
 		return source.astype(dtype)
 
 
-def byteread_helper(target: str, image: PathLike, source_offsets: int | ArrayLike,
+def byte_buffer(buffer) -> memoryview:
+	"""Return a writable byte view of a contiguous typed buffer or array."""
+
+	return memoryview(buffer.array() if hasattr(buffer, "array") else buffer).cast("B")
+
+
+def byteread_helper(target: memoryview, image: PathLike, source_offsets: int | ArrayLike,
 					target_offsets: int | ArrayLike, size: int):
 	""" Sinogram order-capable reader using direct buffer reading.
 
 		TODO: Figure out if you can get rid of for loop - order matters.
 
-		:param target: Shared memory to read into.
+		:param target: Writable byte buffer to read into (see ``byte_buffer``).
 		:param image: Path to image to read from.
-		:param i_dtype: Data type of image.  Unused here, since reading is direct buffer.
 		:param offsets: Array of memory offsets to read into.  Should be sequential in file.
 		:param size: Size of chunk of memory to read.
 	"""
 	if isinstance(source_offsets, Sequence) and isinstance(target_offsets, Sequence):
 		raise ValueError("At least one offset should be length 1 or this gets real confusing, don't try it.")
 
-	sm = shared_memory.SharedMemory(name=target)
 	with open(image, "rb") as handle:
 		if not isinstance(source_offsets, Sequence):
 			handle.seek(source_offsets)
 			if not isinstance(target_offsets, Sequence):
-				handle.readinto(sm.buf[target_offsets:target_offsets + size])
+				handle.readinto(target[target_offsets:target_offsets + size])
 			else:
 				for i in range(len(target_offsets)):
-					handle.readinto(sm.buf[target_offsets[i]:target_offsets[i] + size])
+					handle.readinto(target[target_offsets[i]:target_offsets[i] + size])
 		else:
 			for i in range(len(source_offsets)):
 				handle.seek(source_offsets[i])
-				handle.readinto(sm.buf[target_offsets + i * size:target_offsets + (i + 1) * size])
-	sm.close()
+				handle.readinto(target[target_offsets + i * size:target_offsets + (i + 1) * size])
 
 
 def _direct_tiff_page(page) -> tuple[tuple[int, int], np.dtype, int]:
@@ -124,6 +131,131 @@ def _address(dr: DataRange, *, offset: int, stride: DataShape) -> int:
 	return int(next(dr.get_iter(partial(MemAddressIter, offset=offset, stride=stride))))
 
 
+def bytewrite_helper(source: memoryview, image: PathLike, source_offset: int, target_offset: int, size: int):
+	"""Write one run of a byte buffer into a file at its offset; ``byteread_helper``'s twin."""
+
+	with open(image, "r+b") as handle:
+		handle.seek(target_offset)
+		handle.write(source[source_offset:source_offset + size])
+
+
+def selection_runs(
+	index: tuple[slice, ...], *, shape: DataShape, dtype: np.dtype, offset: int = 0,
+) -> list[tuple[int, int]] | None:
+	"""Return ``(address, bytes)`` for each outermost-axis sample of a basic selection.
+
+	``index`` holds one slice per axis of ``shape``'s layout, as
+	``TomoWindow.packed_index`` returns it. Each sample is one run when the
+	selection keeps the innermost axis whole and steps the middle axis by one,
+	as a row window of a Theta-major intermediate does. Otherwise, as with
+	partial columns, strided rows or Theta in the middle, this returns None.
+	"""
+
+	names = shape.names
+	outer, middle, inner = (
+		range(*part.indices(getattr(shape, name))) for part, name in zip(index, names, strict=True)
+	)
+	if inner != range(getattr(shape, names[2])) or middle.step != 1:
+		return None
+	stride = shape.stride(np.dtype(dtype))
+	axis = {name: next(s for s in DataShape.__subclasses__() if s.names == (name,)) for name in names[:2]}
+	rows = axis[names[1]].drange(middle.start, middle.stop, 1)
+	base = _address(axis[names[0]].drange(outer.start, outer.start + 1, 1), offset=offset, stride=stride)
+	first, size = _contiguous_address(rows, offset=base, shape=shape, stride=stride)
+	# _contiguous_address breaks runs at Theta, so a Theta-middle layout yields single rows.
+	if size != len(middle) * getattr(stride, names[1]):
+		return None
+	# Building iterators per sample costs 40 ms for 1969 projections; samples
+	# are evenly spaced, so the rest follow from the first.
+	step = outer.step * getattr(stride, names[0])
+	return [(first + index * step, size) for index in range(len(outer))]
+
+
+def distribute_npy_read(
+	intermediate: FileBackedNPArray, index: tuple[slice, ...], target, thread_max: int = 8,
+) -> list[tuple[int, int]] | None:
+	"""Read a selection of an NPY-backed buffer into a whole target with positioned reads.
+
+	Faulting a strided window of a large file through a mapping reads one page
+	at a time: a 16-row window of the Theta-major B10 intermediate took 16 to
+	80 s on the transfer SSD, against well under a second for these reads.
+	Returns the file runs read, or None after copying a selection that is not
+	run-shaped through the mapping.
+	"""
+
+	runs = selection_runs(index, shape=intermediate.shape, dtype=intermediate.dtype, offset=intermediate.data_offset)
+	if runs is None:
+		view = intermediate[index]
+		try:
+			buffer_view(target)[...] = view.array()
+		finally:
+			view.close()
+		return None
+	targets = selection_runs(
+		tuple(slice(None) for _ in target.shape.names), shape=target.shape, dtype=target.dtype,
+	)
+	buffer = byte_buffer(target)
+	with ThreadPool(min(thread_max, len(runs))) as pool:
+		pool.starmap(byteread_helper, [
+			(buffer, intermediate.path, address, destination, size)
+			for (address, size), (destination, _size) in zip(runs, targets, strict=True)
+		])
+	return runs
+
+
+def distribute_npy_write(
+	intermediate: FileBackedNPArray, index: tuple[slice, ...], source, source_index: tuple[slice, ...],
+	thread_max: int = 8,
+) -> list[tuple[int, int]] | None:
+	"""Write a selection of a buffer into an NPY-backed buffer with positioned writes.
+
+	Writing through a mapping leaves every page dirty in the run's memory
+	cgroup until the kernel writes it back. Returns the file runs written, or
+	None after copying selections that are not run-shaped through the mapping.
+	"""
+
+	runs = selection_runs(index, shape=intermediate.shape, dtype=intermediate.dtype, offset=intermediate.data_offset)
+	origins = selection_runs(source_index, shape=source.shape, dtype=source.dtype)
+	if runs is None or origins is None:
+		intermediate.array()[index] = buffer_view(source)[source_index]
+		return None
+	buffer = byte_buffer(source)
+	with ThreadPool(min(thread_max, len(runs))) as pool:
+		pool.starmap(bytewrite_helper, [
+			(buffer, intermediate.path, origin, address, size)
+			for (address, size), (origin, _size) in zip(runs, origins, strict=True)
+		])
+	return runs
+
+
+def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) -> None:
+	"""Pass ``posix_fadvise`` advice ("willneed" or "dontneed") for file runs.
+
+	"willneed" starts reading runs into the page cache; "dontneed" starts
+	writeback of dirty runs and drops clean ones, so a large file does not
+	accumulate in the run's memory cgroup. Advice allocates no process memory.
+	It blocks while the device queue is busy, so ``background`` issues it from
+	a thread.
+	"""
+
+	flag = getattr(os, f"POSIX_FADV_{advice.upper()}", None)
+	if flag is None or not runs:
+		return
+
+	def advise():
+		descriptor = os.open(path, os.O_RDONLY)
+		try:
+			for address, size in runs:
+				os.posix_fadvise(descriptor, address, size, flag)
+		finally:
+			os.close(descriptor)
+
+	if background:
+		threading.Thread(target=advise, name="lftomo-advice", daemon=True).start()
+	else:
+		advise()
+
+
 def _tiff_read_geometry(
 	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
 	layout: type[DataShape],
@@ -156,6 +288,7 @@ def distribute_tiff_read(
 	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
 		source_files, target_mem, window, ProjOrder,
 	)
+	target = byte_buffer(target_mem)
 	calls = []
 	for target_theta, (path, page_offset) in enumerate(sources):
 		source_address, source_size = _contiguous_address(
@@ -169,7 +302,7 @@ def distribute_tiff_read(
 		)
 		if source_size != target_size:
 			raise ValueError("TIFF source and projection target rows are not equivalent")
-		calls.append((target_mem.name, path, source_address, target_address, source_size))
+		calls.append((target, path, source_address, target_address, source_size))
 	with ThreadPool(min(thread_max, len(calls))) as pool:
 		pool.starmap(byteread_helper, calls)
 
@@ -183,6 +316,7 @@ def distribute_tiff_sinogram_read(
 	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
 		source_files, target_mem, window, SinoOrder,
 	)
+	target = byte_buffer(target_mem)
 	calls = []
 	for target_theta, (path, page_offset) in enumerate(sources):
 		source_address, source_size = _contiguous_address(
@@ -197,7 +331,7 @@ def distribute_tiff_sinogram_read(
 		row_size = target_stride.Theta
 		if source_size != len(target_offsets) * row_size:
 			raise ValueError("TIFF source and sinogram target rows are not equivalent")
-		calls.append((target_mem.name, path, source_address, target_offsets, row_size))
+		calls.append((target, path, source_address, target_offsets, row_size))
 	with ThreadPool(min(thread_max, len(calls))) as pool:
 		pool.starmap(byteread_helper, calls)
 
@@ -306,7 +440,7 @@ def read_window(window: TomoWindow,
 	# Disperse reading amongst threads.
 	# We're reading in contiguous memory blocks, so go with the shortest of the two memory steps.
 	with ThreadPool(thread_max) as pool:
-		pool.starmap(read_func, [(target_mem.name, image_path, file_addr, mem_addr, min(m_contig, f_contig))
+		pool.starmap(read_func, [(byte_buffer(target_mem), image_path, file_addr, mem_addr, min(m_contig, f_contig))
 									for mem_addr, file_addr, image_path in sources])
 
 	log.write("RW READ")

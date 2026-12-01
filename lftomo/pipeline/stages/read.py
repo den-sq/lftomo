@@ -212,6 +212,30 @@ def probe_source_metadata(scan, stage: Stage) -> SourceMetadata:
 	raise TypeError(f"unsupported read stage for source probing: {stage.name}")
 
 
+def _advise_following_frames(path, data, theta: slice) -> None:
+	"""Drop this Theta window's frames from the cache and prefetch the next.
+
+	Windows stream forward through a contiguous dataset, so the frames after
+	this window are the next read. The advice only fills the page cache while
+	the current window computes; it allocates no process memory. One call per
+	frame: a single large range is truncated by the kernel's readahead limit.
+	"""
+
+	from lftomo.util.io import advise_runs
+
+	offset = data.id.get_offset()
+	if offset is None or (theta.step or 1) != 1:
+		return
+	frame = int(np.prod(data.shape[1:])) * data.dtype.itemsize
+	stop = min(data.shape[0], theta.stop + (theta.stop - theta.start))
+	# This window's frames are now in the run's buffer; drop their pages so a
+	# full scan does not accumulate in the memory cgroup's cache.
+	advise_runs(path, [(offset + theta.start * frame, (theta.stop - theta.start) * frame)], "dontneed",
+		background=True)
+	advise_runs(path, [(offset + index * frame, frame) for index in range(theta.stop, stop)], "willneed",
+		background=True)
+
+
 def _read_window(state: PipelineState) -> TomoWindow:
 	if state.dataset is None or state.source_window is None:
 		raise RuntimeError("read stages require the plan-time dataset and source window")
@@ -361,6 +385,7 @@ class HDF5DxchangeReadStage(Stage):
 			if layout is ProjOrder and data.chunks is None and data.compression is None:
 				data.read_direct(target, source_sel=selection)
 				read_strategy = "direct"
+				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
 			else:
 				read_strategy = "bounded_scratch"
 				selected_count = shape.Theta

@@ -57,7 +57,7 @@ from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
+from lftomo.storage import FileBackedNPArray, ManagedBuffer, basic_view_shape, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -587,7 +587,8 @@ def _run_streaming_pipeline(
 	def carry(state):
 		carried.update(_persistent_artifacts(state, declared))
 
-	for window in dataset:
+	windows = list(dataset)
+	for window, following in zip(windows, windows[1:] + [None]):
 		def initial_state(artifacts):
 			state = PipelineState(
 				np.empty((0,), dtype=np.float32), run_scan, concrete,
@@ -596,15 +597,22 @@ def _run_streaming_pipeline(
 				dataset=dataset, source_window=window,
 			)
 			if incoming is not None:
-				view = incoming[incoming_window.packed_index(window.with_pad(), type(incoming.shape))]
-				try:
-					working = run_context.storage.allocate(
-						view.shape, view.dtype, role="raw_staging",
-						reuse_from=("raw_staging", "normalized", "reconstruction"),
-					)
-					working.array()[...] = view.array()
-				finally:
-					view.close()
+				from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
+
+				layout = type(incoming.shape)
+				index = incoming_window.packed_index(window.with_pad(), layout)
+				working = run_context.storage.allocate(
+					basic_view_shape(incoming.shape, [index]), incoming.dtype, role="raw_staging",
+					reuse_from=("raw_staging", "normalized", "reconstruction"),
+				)
+				# Each intermediate region is read once.
+				advise_runs(incoming.path, distribute_npy_read(incoming, index, working), "dontneed")
+				if following is not None:
+					# The next window's gather then copies from the page cache.
+					advise_runs(incoming.path, selection_runs(
+						incoming_window.packed_index(following.with_pad(), layout),
+						shape=incoming.shape, dtype=incoming.dtype, offset=incoming.data_offset,
+					), "willneed", background=True)
 				state = state.with_array(working, domain=incoming_domain)
 			return state
 
@@ -746,9 +754,12 @@ def _run_directional_pipeline(
 		outgoing = None
 		coverage = segment.dataset.full_window()
 		output_domain = None
+		written = []
 
 		def publish(state):
-			nonlocal outgoing, output_domain, coverage
+			from lftomo.util.io import advise_runs, distribute_npy_write
+
+			nonlocal outgoing, output_domain, coverage, written
 			if outgoing is None:
 				outgoing = run_context.create_intermediate(
 					coverage.frange.length.to(state.layout), state.working_array.dtype,
@@ -759,7 +770,11 @@ def _run_directional_pipeline(
 			window = state.source_window
 			target_index = coverage.packed_index(window, state.layout)
 			source_index = window.with_pad().packed_index(window, state.layout)
-			outgoing.array()[target_index] = np.asarray(state.working_array)[source_index]
+			runs = distribute_npy_write(outgoing, target_index, state.working_array, source_index) or []
+			# Start writeback of this window's pages, and drop the previous
+			# window's, which are written by now.
+			advise_runs(outgoing.path, written + runs, "dontneed")
+			written = runs
 
 		artifacts = _run_streaming_pipeline(
 			stages=stages[segment.start:segment.stop], run_context=run_context,
