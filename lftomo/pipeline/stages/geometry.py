@@ -257,6 +257,7 @@ class MovementCorrectStage(Stage):
 			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
 			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
 		)
+		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
 		for projection in state.work_indices("Theta"):
 			fraction = state.source_window.source_index("Theta", projection) / state.dataset.physical_shape.Theta
 			image = data[layout.point_index(Theta=projection, Y=reads.internal.axis_slice("Y"))]
@@ -267,9 +268,7 @@ class MovementCorrectStage(Stage):
 				mode=self.params.mode,
 				cval=self.params.cval,
 			)
-			data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))] = result[
-				writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos).axis_slice("Y")
-			]
+			data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))] = result[selected.axis_slice("Y")]
 		return state
 
 

@@ -135,8 +135,7 @@ def _dataset_for_axis(
 	pad_before = ProjOrder(0, 0, 0)
 	pad_after = ProjOrder(0, 0, 0)
 	multiple = window_samples < getattr(selected_samples, axis)
-	sensitive = []
-	seen_sensitive = set()
+	sensitive = {}
 	for stage in reversed(stages):
 		if not whole_direction_preferences and stage.contract.required_window_axis not in (None, axis):
 			raise WindowPlanError(
@@ -159,19 +158,14 @@ def _dataset_for_axis(
 				f"{stage.name} requires the full {axis} axis and cannot run with "
 				f"{axis} window size {window_samples}; select whole-volume mode",
 			)
-		if (
-			multiple and axis in (stage.contract.extent_sensitive_axes or ())
-			and stage.name not in seen_sensitive
-		):
-			sensitive.append(stage.name)
-			seen_sensitive.add(stage.name)
+		if multiple and axis in (stage.contract.extent_sensitive_axes or ()):
+			sensitive[stage.name] = None
 	pad_before = ProjOrder.param_max(pad_before, _canonical_pad(selected.pad_before))
 	pad_after = ProjOrder.param_max(pad_after, _canonical_pad(selected.pad_after))
 	if sensitive:
-		sensitive.reverse()
 		message = (
 			"Extent-sensitive windowed Stages use fixed window+padding parity, "
-			"not whole-volume equivalence: " + ", ".join(sensitive)
+			"not whole-volume equivalence: " + ", ".join(reversed(sensitive))
 		)
 		LOGGER.warning(message)
 	return TomoDataSet.from_range(

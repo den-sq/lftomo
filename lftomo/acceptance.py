@@ -42,7 +42,6 @@ from lftomo.pipeline import (
 	ExecutionSpanEvent,
 	ExecutionSpanPhase,
 	WindowConfig,
-	Y,
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.prep.flat import FLAT

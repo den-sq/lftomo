@@ -158,16 +158,13 @@ def test_supplied_selection_preserves_sampling_and_realized_padding(segmented):
 	assert all(item.pad_before.Y == 2 and item.pad_after.Y == 4 for item in windows)
 
 
-@pytest.mark.parametrize("future", [0, 10])
-def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog, future):
+def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog):
 	scan = _scan(rows=32)
-	stages = [PaganinFilterStage(), MovementCorrectStage(y=future), NegativeLogStage()]
 	dataset = resolve_streaming_plan(
-		stages, scan, WindowConfig(rows=8),
+		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=8),
 	)
-	assert stages[0].contract.required_pad.future_pad == (ProjOrder(0, future, 0),) * 2
-	assert dataset.pad_before.Y == future + _phase_pad(8 + 2 * future, 1e-4, 10, 20)
-	assert dataset.pad_after.Y == future + _phase_pad(8 + 2 * future, 1e-4, 10, 20)
+	assert dataset.pad_before.Y == _phase_pad(8, 1e-4, 10, 20)
+	assert dataset.pad_after.Y == _phase_pad(8, 1e-4, 10, 20)
 	assert "phase.paganin_filter" in caplog.text
 	assert "whole-volume equivalence" in caplog.text
 

@@ -70,17 +70,13 @@ def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 		return
 	window = state.source_window
 	future = stage.contract.required_pad.future_pad
-	zero = ProjOrder(0, 0, 0)
-	writes = window.rescope(
-		pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-		pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-	)
 	own = stage.contract.required_pad.resolve(
 		state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
 	)
-	reads = writes.rescope(
-		pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-		pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+	zero = ProjOrder(0, 0, 0)
+	reads = window.rescope(
+		pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
+		pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
 	)
 	shape = (reads.internal.shape.Y, reads.internal.shape.X)
 	if getattr(stage.params, "slope", None) is None:
@@ -622,17 +618,13 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			return
 		window = state.source_window
 		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
 		own = self.contract.required_pad.resolve(
 			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
 		)
-		reads = writes.rescope(
-			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		zero = ProjOrder(0, 0, 0)
+		reads = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
 		)
 		_resolved_bac_kernel(
 			state, (reads.internal.shape.Y, reads.internal.shape.X),
@@ -640,11 +632,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
-		if self.params.clip_input:
-			image = image.copy()
-			image[~np.isfinite(image)] = self.params.clip_minimum
-			image[image <= 0] = self.params.clip_minimum
-			image[image >= self.params.clip_threshold] = self.params.clip_high_value
 		return _bac_corrected_transmission(
 			image, kernel=buffer_view(state.artifacts["bac_kernel"]), gamma=self.params.gamma,
 		)
@@ -652,6 +639,11 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
 		if not self.params.enabled:
 			return None
+		if self.params.clip_input:
+			image = image.copy()
+			image[~np.isfinite(image)] = self.params.clip_minimum
+			image[image <= 0] = self.params.clip_minimum
+			image[image >= self.params.clip_threshold] = self.params.clip_high_value
 		return self._correct(image, state)
 
 
@@ -686,17 +678,13 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			return
 		window = state.source_window
 		future = self.contract.required_pad.future_pad
-		zero = ProjOrder(0, 0, 0)
-		writes = window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - future[0], zero),
-			pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
-		)
 		own = self.contract.required_pad.resolve(
 			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
 		)
-		reads = writes.rescope(
-			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
-			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+		zero = ProjOrder(0, 0, 0)
+		reads = window.rescope(
+			pad=ProjOrder.param_max(window.pad_before - future[0] - own[0], zero),
+			pad_after=ProjOrder.param_max(window.pad_after - future[1] - own[1], zero),
 		)
 		shape = (reads.internal.shape.Y, reads.internal.shape.X)
 		alpha = float(self.params.alpha)
@@ -723,11 +711,6 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 				"install lftomo with the 'bac' extra"
 			) from error
 
-		if self.params.clip_input:
-			image = image.copy()
-			image[~np.isfinite(image)] = self.params.clip_minimum
-			image[image <= 0] = self.params.clip_minimum
-			image[image >= self.params.clip_threshold] = self.params.clip_high_value
 		# Wrap the run's published kernel instead of calling the constructor,
 		# which would rebuild it. On CPU the kernel setter's torch.as_tensor
 		# shares the mapped array; a device run uploads it per call.

@@ -90,9 +90,8 @@ class ZingerFilterStage(ProjectionStage):
 			pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
 			pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
 		)
-		selection = tuple(writes.internal.rescope(
-			pos=writes.internal.pos - reads.internal.pos,
-		).axis_slice(axis) for axis in ("Y", "X"))
+		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
+		selection = tuple(selected.axis_slice(axis) for axis in ("Y", "X"))
 		threshold, mask = threshold[selection[1]], mask[selection[1]]
 		for row, local_median in zip(image[selection], median[selection]):
 			np.multiply(local_median, 1.5, out=threshold)

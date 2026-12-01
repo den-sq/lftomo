@@ -370,19 +370,16 @@ def run_reference_archive(root: str | Path, producer: str,
 			if config.kind == "read":
 				config.params["order"] = "sinogram"
 
-	planning_stages = [
-		create_stage(config) for config in recon.pipeline if config.kind != "write"
-	]
-	dataset = resolve_streaming_plan(planning_stages, scan)
+	configs = [config for config in recon.pipeline if config.kind != "write"]
+	stages = [create_stage(config) for config in configs]
+	dataset = resolve_streaming_plan(stages, scan)
 	window_length = window.length.Y
 	dataset = dataset.rescope(
 		pos=Y(window.start.Y), shape=Y(window_length),
 	)
 	source_window = dataset.full_window()
 	_resolve_flat_fields(scan, recon, source_window)
-	for stage, config in zip(
-		planning_stages, (config for config in recon.pipeline if config.kind != "write"), strict=True,
-	):
+	for stage, config in zip(stages, configs, strict=True):
 		if config.kind == "read":
 			# Calibration resolution disables embedded fields after planning.
 			stage.params = stage.Params.model_validate(config.params)
@@ -393,12 +390,10 @@ def run_reference_archive(root: str | Path, producer: str,
 	if producer == "phase_contrast":
 		batch_size = theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))
 		generated = _run_phase_contrast_projection_order(
-			scan, recon, dataset, planning_stages, selected, batch_size,
+			scan, recon, dataset, stages, selected, batch_size,
 		)
 		layout = "projection"
 	else:
-		configs = [config for config in recon.pipeline if config.kind != "write"]
-		stages = planning_stages
 		validate_pipeline(
 			stages, scan, NumpyBackend(),
 			dataset=dataset, source_window=source_window,

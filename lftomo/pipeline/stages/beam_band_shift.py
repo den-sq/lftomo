@@ -227,6 +227,7 @@ class BeamBandShiftNormalizeStage(Stage):
 				pad=ProjOrder.param_max(window.pad_before - future[0], zero),
 				pad_after=ProjOrder.param_max(window.pad_after - future[1], zero),
 			)
+			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"))]
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]
 			rows = min(_ROW_BLOCK, writes.shape.Y)
@@ -234,11 +235,8 @@ class BeamBandShiftNormalizeStage(Stage):
 			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)
 			selection = writes.axis_slice("Y"), writes.axis_slice("X")
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
-			coefficients = buffer_view(prepared.buffers["spline"])
-			columns = coefficients[:, selection[1]]
-			if not columns.flags.c_contiguous:
-				# np.take on a strided view copies the whole plane per row block.
-				columns = np.ascontiguousarray(columns)
+			# np.take on a strided view copies the whole plane per row block.
+			columns = np.ascontiguousarray(buffer_view(prepared.buffers["spline"])[:, selection[1]])
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
 			for index in state.work_indices("Theta"):
 				source_index = state.source_window.source_index("Theta", index)
@@ -255,7 +253,7 @@ class BeamBandShiftNormalizeStage(Stage):
 					writes.shape.Y, acc, tap,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
-				image = data[state.layout.point_index(Theta=index, Y=writes.internal.axis_slice("Y"))]
+				image = data[state.layout.point_index(Theta=index)]
 				for lo in range(0, writes.shape.Y, _ROW_BLOCK):
 					hi = min(writes.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
