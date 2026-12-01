@@ -28,7 +28,7 @@ from lftomo.prep.phase import (
 	slope_denominator,
 )
 from lftomo.storage import buffer_view
-from lftomo.util.shapes import ImgSlice, ProjOrder, Y
+from lftomo.util.shapes import ImgSlice, IntIter, ProjOrder, Y
 
 
 def _managed_phase_filter(
@@ -589,15 +589,13 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		for local_index in state.work_indices("Theta"):
 			source_index = state.source_window.source_index("Theta", local_index)
 			image = data[state.layout.point_index(
-				Theta=local_index, X=writes.internal.axis_slice("X"),
+				Theta=local_index, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 			)]
 			# Count in row blocks: QC needs no detector-sized mask, and one
 			# call per row made this serial step cost more than the counting.
 			finite = sum(
-				int(np.count_nonzero(np.isfinite(image[
-					start:min(start + _QC_ROWS, writes.internal.interval("Y").stop.Y)
-				])))
-				for start in replace(writes.internal, step=Y(_QC_ROWS)).int_iter("Y")
+				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
+				for start in Y.drange(0, writes.internal.shape.Y, _QC_ROWS).get_iter(IntIter)
 			)
 			projections.append({
 				"projection_index": source_index,
