@@ -372,14 +372,8 @@ class TomoWindowIter(TFIter):
 			winshape = replace(self.shape, **{k: v for k, v in (self.stop - pos).as_dict().items()
 											if v < self.shape.as_dict()[k]})
 
-		pad_before, pad_after = _resolved_padding(
-			pos, winshape, self.pad_before, self.pad_after, self.physical_shape,
-		)
-		if "Y" in self.pad_before.names:
-			pad_before = replace(pad_before, Y=self.pad_before.Y)
-			pad_after = replace(pad_after, Y=self.pad_after.Y)
-		return TomoWindow(winshape, pad_before, pos, self.substep, self.dtype, self.work_dtype,
-						pad_after=pad_after)
+		return TomoWindow(winshape, self.pad_before, pos, self.substep, self.dtype, self.work_dtype,
+						pad_after=self.pad_after)
 
 
 @dataclass(frozen=True, eq=False)

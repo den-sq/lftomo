@@ -175,7 +175,7 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 	selected = full[tuple(exist.axis_slice(axis) for axis in ("Theta", "Y", "X"))]
 	selected = selected.transpose(tuple(ProjOrder.axis_of(axis) for axis in state.working_array.shape.names))
 	if state.storage is None:
-		if exist.pad_before.Y == 0 and exist.pad_after.Y == 0:
+		if exist.with_pad().shape == exist.shape:
 			state.artifacts["phase_envelope"] = np.asarray(selected, dtype=np.float32)
 			return
 		envelope = np.empty(state.working_array.shape.as_tuple(), dtype=np.float32)

@@ -62,8 +62,9 @@ single `pad` property remains available when both sides are equal and rejects
 an asymmetric window so a caller cannot silently ignore one side.
 
 `TomoDataSet.iter_with()` accepts requested `pad` and optional `pad_after`
-values. Its iterator retains requested Y padding and clips other axes against
-`physical_shape` when creating the canonical `TomoWindow`. `with_pad()` expands by
+values. Its iterator retains requested padding when creating the canonical
+`TomoWindow`; reads generate Y/X samples beyond `physical_shape` by copying the
+nearest edge, Y before X. `with_pad()` expands by
 `pad_before + pad_after`, while `internal` starts at `pad_before` and retains
 the unpadded output shape.
 

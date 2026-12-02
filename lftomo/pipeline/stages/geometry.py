@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from itertools import chain
 from typing import Literal
 
 from pydantic import Field, TypeAdapter, model_validator
@@ -65,7 +66,7 @@ def transform_affine_projection(
 	local_projection: int,
 	target: np.ndarray | None = None,
 ) -> np.ndarray:
-	"""Transform the Stage's read rows and publish only its write rows."""
+	"""Transform the Stage's read canvas and publish only its write extent."""
 
 	import cv2
 
@@ -73,9 +74,10 @@ def transform_affine_projection(
 	reads = stage._window(state, read=True)
 	source = image
 	destination = target
+	border = getattr(cv2, _BORDER_MODE[stage.params.pad_mode])
 	if target is not None:
-		target = target[reads.internal.axis_slice("Y")]
-	image = image[reads.internal.axis_slice("Y")]
+		target = target[reads.internal.axis_slice("Y"), stage.output_window(reads).internal.axis_slice("X")]
+	image = image[reads.internal.axis_slice("Y"), reads.internal.axis_slice("X")]
 	row_count = reads.internal.shape.Y
 	if stage.params.movement_enabled and (stage.params.movement_y != 0 or stage.params.movement_x != 0):
 		held = state.source_window.with_pad().int_iter("Theta")
@@ -87,7 +89,7 @@ def transform_affine_projection(
 		)
 	target = cv2.copyMakeBorder(
 		image, 0, 0, stage.params.pad_x, stage.params.pad_x,
-		getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=target, value=0,
+		border, dst=target, value=0,
 	)
 	if stage.params.skew_degrees != 0:
 		width = target.shape[1]
@@ -112,7 +114,7 @@ def transform_affine_projection(
 		)
 	if destination is None:
 		return target
-	# The unpublished destination was the read canvas; restore its off-write rows.
+	# Restore off-write rows and columns from the original output-border canvas.
 	for rows in (
 		slice(None, writes.internal.axis_slice("Y").start),
 		slice(writes.internal.axis_slice("Y").stop, None),
@@ -120,8 +122,15 @@ def transform_affine_projection(
 		if source[rows].size:
 			cv2.copyMakeBorder(
 				source[rows], 0, 0, stage.params.pad_x, stage.params.pad_x,
-				getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=destination[rows], value=0,
+				border, dst=destination[rows], value=0,
 			)
+	rows = writes.internal.axis_slice("Y")
+	columns = stage.output_window(writes).internal.axis_slice("X")
+	for column in chain(range(columns.start), range(
+		columns.stop, stage.output_window(state.source_window).internal.with_pad().shape.X,
+	)):
+		source_column = cv2.borderInterpolate(column - stage.params.pad_x, source.shape[1], border)
+		destination[rows, column] = source[rows, source_column] if source_column >= 0 else 0
 	return destination
 
 
@@ -164,14 +173,16 @@ class SkewCorrectStage(Stage):
 
 		writes = self._window(state)
 		height = writes.internal.shape.Y
-		width = data.shape[layout.axis_of("X")]
+		width = writes.internal.shape.X
 		center = (
 			width / 2 if self.params.center_px is None else self.params.center_px,
 			height / 2 if self.params.center_y_px is None else self.params.center_y_px,
 		)
 		matrix = cv2.getRotationMatrix2D(center, self.params.degrees, 1.0)
 		for projection in state.work_indices("Theta"):
-			image = data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))]
+			image = data[layout.point_index(
+				Theta=projection, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
+			)]
 			image[:] = cv2.warpAffine(
 				image,
 				matrix,
@@ -232,7 +243,9 @@ class MovementCorrectStage(Stage):
 		held = state.source_window.with_pad().int_iter("Theta")
 		for projection in state.work_indices("Theta"):
 			fraction = held[projection] / state.dataset.physical_shape.Theta
-			image = data[layout.point_index(Theta=projection, Y=reads.internal.axis_slice("Y"))]
+			image = data[layout.point_index(
+				Theta=projection, Y=reads.internal.axis_slice("Y"), X=reads.internal.axis_slice("X"),
+			)]
 			result = shift(
 				image,
 				(self.params.y * fraction, self.params.x * fraction),
@@ -240,7 +253,9 @@ class MovementCorrectStage(Stage):
 				mode=self.params.mode,
 				cval=self.params.cval,
 			)
-			data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))] = result[selected.axis_slice("Y")]
+			data[layout.point_index(
+				Theta=projection, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
+			)] = result[selected.axis_slice("Y"), selected.axis_slice("X")]
 		return state
 
 

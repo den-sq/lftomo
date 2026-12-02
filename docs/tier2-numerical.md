@@ -1,6 +1,6 @@
 # Tier-2 numerical regression policy
 
-Tier-2 numerical tests execute the bundled canonical producer pipeline against
+Frozen-reference Tier-2 tests execute the bundled canonical producer pipeline against
 the canonical `scan.yaml`, reconstruct the selected detector-row window, and
 compare it with the immutable TIFF archive. They do not refresh references.
 The runner keeps the stock TomoPy runtime described by
@@ -72,3 +72,31 @@ which has 3,935 projections rather than the historical 3,937 inputs, and to the
 B10 R2.54 and `b10_recon.py` outputs, whose surviving unversioned scripts were
 modified after their historical runs. Their immutable outputs remain useful
 archives, but later script bytes are not presented as exact regression inputs.
+
+## B10 interior ROI comparison
+
+`test_b10_bac_row_roi_matches_interior_scan` compares two current executions of
+the accepted B10 beam-band → zinger → BAC → Vo-sort recipe. It compares rows
+1748:1752 with the same rows reconstructed in a wider 1736:1764 selection,
+keeping real scan context around the reference rows. Both runs use all 1,969
+recorded angles and all 2,560 columns; Theta batches are 1,969 and 128. The
+existing BAC ROI bound remains 1% of the reference reconstruction range, with
+zero relative tolerance. Filenames, finiteness, and complete BAC QC are checked.
+This current-run comparison does not require the legacy gridrec build.
+
+Use the existing `LFTOMO_DATASET_PHASE_CONTRAST_HDF5` override for a dataset root
+containing the accepted `p20_voi21` scan metadata (`b10` detector identity and
+`exchange/theta` angle source) and its complete calibration bundle at
+`bundle/calibration.yaml`. A writable directory can link to the read-only
+projections and whole accepted bundle; keep the bundle's relative component
+paths intact. No raw-data copy or calibration regeneration is needed.
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+python -m pytest -q --run-tier2 --run-system \
+  tests/test_tier2_numerical.py::test_b10_bac_row_roi_matches_interior_scan
+```
+
+Both flags are required; the current Tier-2 workflow does not enable system
+tests. This case replaces the synthetic BAC ROI comparisons and stays outside
+the default unit suite. The small zinger corner and BAC QC regressions remain.

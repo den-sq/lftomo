@@ -115,9 +115,11 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 		planned = _read_spec(stage, state.scan, state.dataset, window)
 		assert planned.shape == result.working_array.shape
 		assert planned.dtype == result.working_array.dtype
-		expected = np.take(baseline[window.axis_slice("Theta")], np.clip(
-			np.fromiter(window.with_pad().int_iter("Y"), dtype=np.intp), 0, size - 1,
-		), axis=1)
+		expected = baseline[window.axis_slice("Theta")]
+		for axis in ("Y", "X"):
+			expected = np.take(expected, np.clip(
+				np.fromiter(window.with_pad().int_iter(axis), dtype=np.intp), 0, size - 1,
+			), axis=ProjOrder.axis_of(axis))
 		if order == "sinogram":
 			expected = expected.transpose(1, 0, 2)
 		np.testing.assert_array_equal(result.working_array, expected)
@@ -224,11 +226,11 @@ def test_read_state_retains_the_planned_canonical_window(tmp_path):
 	assert result.dataset.step == Y(4)
 	assert result.source_window.pos == ProjOrder(0, 2, 0)
 	assert result.source_window.shape == ProjOrder(count, 4, size)
-	assert result.source_window.pad_before == ProjOrder(0, 2, 0)
-	assert result.source_window.pad_after == ProjOrder(0, 2, 0)
+	assert result.source_window.pad_before == ProjOrder(0, 2, 2)
+	assert result.source_window.pad_after == ProjOrder(0, 2, 2)
 	assert result.source_window.with_pad(["Y"]).index[1] == slice(0, 8, 1)
 	assert result.source_window.internal.index[1] == slice(2, 6, 1)
-	np.testing.assert_array_equal(result.working_array, data[:, :8, :])
+	np.testing.assert_array_equal(result.working_array, np.pad(data[:, :8, :], ((0, 0), (0, 0), (2, 2)), mode="edge"))
 
 
 def test_hdf5_stage_allows_absent_optional_calibration(tmp_path):
