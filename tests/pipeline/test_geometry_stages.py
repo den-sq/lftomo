@@ -191,3 +191,13 @@ def test_nontransition_affine_preserves_aaa523_style_projection_layout():
 	assert stage.contract.fused_transition is False
 	assert result.layout is ProjOrder
 	assert np.asarray(result.working_array) is working
+
+
+@pytest.mark.parametrize("pad_x", [0, 1, 2])
+@pytest.mark.parametrize("transition_to", ["projection", "sinogram"])
+def test_affine_output_shape_matches_output_window(pad_x, transition_to):
+	stage = create_stage(StageConfig(kind="geometry", algorithm="affine_skew_movement", params={
+		"transition_to": transition_to, "pad_x": pad_x,
+	}))
+	window = TomoWindow.from_bounds(ProjOrder(3, 6, 4), y=(2, 4), halo=1, dtype=np.float32)
+	assert stage.output_window(window).with_pad().shape.to(stage.target_layout) == stage.output_shape(window.with_pad().shape)
