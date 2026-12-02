@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import tifffile as tf
 import yaml
+from scipy.fft import next_fast_len
 
 from lftomo.config import Acquisition, Detector, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
@@ -185,8 +186,9 @@ def test_phase_pad_covers_the_fresnel_width_for_every_window_height(rows):
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=rows),
 	)
 
-	assert dataset.pad_before.Y >= fresnel // 2
-	assert dataset.pad_after.Y == dataset.pad_before.Y
+	added = next_fast_len(rows + int(fresnel)) - rows
+	assert dataset.pad_before.Y == added // 2
+	assert dataset.pad_after.Y == added - added // 2
 
 
 @pytest.mark.parametrize("stage", [

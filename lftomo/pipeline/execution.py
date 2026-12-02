@@ -235,6 +235,11 @@ def _run_projection_views(stage: Stage, state: PipelineState) -> PipelineState:
 	selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
 	for held, projection_state in _work_states(state, "Theta", stage=stage):
 		image = held[reads.internal.axis_slice("Y"), reads.internal.axis_slice("X")]
+		envelope = projection_state.artifacts.get("phase_envelope")
+		if isinstance(envelope, (ManagedBuffer, np.ndarray)):
+			projection_state.artifacts["phase_envelope"] = envelope[projection_state.layout.point_index(
+				Y=reads.internal.axis_slice("Y"), X=reads.internal.axis_slice("X"),
+			)]
 		result = stage.run_projection(image, projection_state)
 		if result is not None and result is not image:
 			index = selected.axis_slice("Y"), selected.axis_slice("X")

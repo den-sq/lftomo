@@ -38,7 +38,9 @@ from lftomo.experiment.runner import ExperimentInputs, TrialExecution
 from lftomo.experiment.prefix_cache import _fingerprint, _hash_document
 from lftomo.util.converter import CONVERTER
 from lftomo.pipeline import Pipeline, PipelineRunContext, Stage, StageContract
+from lftomo.pipeline.core import PadRequirement
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.stages.phase import BacPadRequirement, PaganinPadRequirement
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, buffer_view
 from lftomo.util.shapes import ProjOrder, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
@@ -374,6 +376,23 @@ def test_fingerprints_retain_type_identity_and_accept_canonical_geometry():
 		angles=np.array([0, 1], dtype=np.float32),
 	)
 	assert _fingerprint(dataset)["value"] == _fingerprint(CONVERTER.unstructure(dataset))
+
+
+@pytest.mark.parametrize("requirement", [
+	PaganinPadRequirement(alpha=0.06, phase_fft_passes=3),
+	BacPadRequirement(alpha=1.6),
+])
+def test_phase_padding_subtypes_survive_contract_fingerprints_and_roundtrip(requirement):
+	requirement = replace(requirement, future_pad=(ProjOrder(0, 2, 3), ProjOrder(0, 4, 5)))
+	contract = StageContract(required_pad=requirement)
+	other = replace(contract, required_pad=replace(requirement, alpha=requirement.alpha + 1))
+	assert _fingerprint(contract) != _fingerprint(other)
+	assert _hash_document(contract) != _hash_document(other)
+	document = CONVERTER.unstructure(contract)
+	restored = CONVERTER.structure(document["required_pad"], PadRequirement)
+	assert type(restored) is type(requirement)
+	assert restored == requirement
+	assert _fingerprint(replace(contract, required_pad=restored)) == _fingerprint(contract)
 
 
 def test_cached_forks_are_concurrent_deeply_isolated_and_failure_safe(tmp_path):

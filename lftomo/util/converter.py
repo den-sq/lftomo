@@ -9,6 +9,8 @@ from cattrs import Converter
 from cattrs.strategies import configure_tagged_union, include_subclasses
 import numpy as np
 
+from lftomo.pipeline.core import PadRequirement
+from lftomo.pipeline.stages.phase import BacPadRequirement, PaganinPadRequirement
 from .shapes import (
 	DataShape, FlatFieldOrder, GenericOrder, ImageStack, ImgSlice, Proj, ProjOrder, ReconOrder,
 	ReverseReconOrder, ReverseSinoOrder, SinoOrder, Theta, X, XSlice, Y, YSlice, Z,
@@ -89,5 +91,9 @@ CONVERTER.register_unstructure_hook_func(_is_shape, _shape_to_document)
 CONVERTER.register_structure_hook_func(_is_shape, _shape_from_document)
 include_subclasses(
 	DataRef, CONVERTER, subclasses=(TomoWindow, TomoDataSet),
+	union_strategy=partial(configure_tagged_union, tag_name="type"),
+)
+include_subclasses(
+	PadRequirement, CONVERTER, subclasses=(PaganinPadRequirement, BacPadRequirement),
 	union_strategy=partial(configure_tagged_union, tag_name="type"),
 )
