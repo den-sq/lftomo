@@ -39,8 +39,8 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
 - `packed_index` finds a window's rows in an array that holds the whole selection of a run. It has three
   call sites, listed on the page. Ask the owner before adding one. Do not use it on a window's own buffer.
 - A Stage always has a window. Do not write a path for `source_window is None`.
-- Do not make a second window, `DataRef` or range for the same region. Do not copy start, stop, pad,
-  shape or offset numbers out of the window into another object, field or argument. Pass the window.
+- Do not make a second window, `DataRef` or range for the same region. Do not store or pass copies of start,
+  stop, pad, shape or offset numbers, pass the window.
 - Do not add a class, field, method or parameter to `DataRef`, `TomoWindow`, `TomoDataSet`, `DataRange`,
   `DataShape` or `PipelineState` unless the issue quotes the owner asking for that name.
   `tests/util/test_window_surface.py` pins the list.
