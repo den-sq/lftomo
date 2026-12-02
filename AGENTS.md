@@ -33,8 +33,7 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   - the same rows in the buffer: `window.internal`, `window.internal.with_pad()`
   - loops and work for workers: `int_iter()`, `step_iter()`, `slice_iter()`
 - The rows a Stage writes come from `window.rescope(pad=...)`. The page has the number to pass and a
-  worked chain of Stages. Make that window where it is used. Do not store it, and do not add a member
-  that returns it.
+  worked chain of Stages. Make that window where it is used, and do not store it.
 - Index a buffer only with `internal`. Scan rows are not buffer rows.
 - A Stage reads only the rows the Stage before it wrote. It does not read every row the buffer holds.
 - `packed_index` finds a window's rows in an array that holds the whole selection of a run. It has three
