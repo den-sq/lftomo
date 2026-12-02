@@ -79,8 +79,6 @@ def byteread_helper(target: memoryview, image: PathLike, source_offsets: int | A
 def _direct_tiff_page(page) -> tuple[tuple[int, int], np.dtype, int]:
 	if page.compression != 1 or not page.is_contiguous:
 		raise ValueError("direct TIFF reading requires uncompressed contiguous pages")
-	if len(page.dataoffsets) != 1:
-		raise ValueError("direct TIFF reading requires one contiguous strip per page")
 	return page.shape, np.dtype(page.dtype), int(page.dataoffsets[0])
 
 
