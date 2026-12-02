@@ -767,17 +767,11 @@ class PrefixCacheStore:
 				_state_value_from_document(payload["scan"])
 			)
 			recon_metadata = _state_value_from_document(payload["recon_metadata"])
-			dataset = (
-				None if payload.get("dataset") is None
-				else CONVERTER.structure(payload["dataset"], DataRef)
-			)
-			source_window = (
-				None if payload.get("source_window") is None
-				else CONVERTER.structure(payload["source_window"], DataRef)
-			)
-			if dataset is not None and not isinstance(dataset, TomoDataSet):
+			dataset = CONVERTER.structure(payload["dataset"], DataRef)
+			source_window = CONVERTER.structure(payload["source_window"], DataRef)
+			if not isinstance(dataset, TomoDataSet):
 				raise TypeError("snapshot dataset is not a TomoDataSet")
-			if source_window is not None and not isinstance(source_window, TomoWindow):
+			if not isinstance(source_window, TomoWindow):
 				raise TypeError("snapshot source window is not a TomoWindow")
 			buffer_spec = _buffer_spec_from_document(payload.get("buffer_spec"))
 			artifact_specs = {
@@ -897,10 +891,8 @@ class PrefixCacheStore:
 				"artifacts": _state_value_to_document(ordinary_artifacts),
 				"scan": _state_value_to_document(state.scan.model_dump(mode="python")),
 				"recon_metadata": _state_value_to_document(state.recon.metadata),
-				"dataset": None if state.dataset is None else CONVERTER.unstructure(state.dataset),
-				"source_window": (
-					None if state.source_window is None else CONVERTER.unstructure(state.source_window)
-				),
+				"dataset": CONVERTER.unstructure(state.dataset),
+				"source_window": CONVERTER.unstructure(state.source_window),
 				"buffer_spec": _buffer_spec_to_document(
 					state.working_array if isinstance(state.working_array, TypedBuffer) else None,
 				),

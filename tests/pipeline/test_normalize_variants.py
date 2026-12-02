@@ -1,7 +1,7 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import (
 	STAGE_REGISTRY,
 	TaperBlendedNormalizeStage,
@@ -13,7 +13,7 @@ from tests.sample_data import attach_source_geometry
 
 
 def _state(array, config, flats):
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -26,7 +26,7 @@ def _state(array, config, flats):
 			metadata={"flat_fields": flats},
 		),
 		recon=Recon(pipeline=[config]),
-	))
+	)
 
 
 def _flats():

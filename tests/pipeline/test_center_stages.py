@@ -16,12 +16,12 @@ from lftomo.pipeline.stages import (
 	create_stage,
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
-from lftomo.util.window import TomoWindow
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry
 
 
 def _state(array, configs):
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -33,7 +33,7 @@ def _state(array, configs):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=configs),
-	))
+	)
 
 
 def test_all_center_algorithms_are_registered():
@@ -96,6 +96,10 @@ def test_manual_tilt_uses_source_rows_when_gridrec_crops_halo(monkeypatch, layou
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		Recon(pipeline=[]), source_window=window,
+		dataset=TomoDataSet.from_range(
+			CTFov(physical.Theta, 180, 1), physical, Y(physical.Y),
+			dtype=np.float32, angles=np.linspace(0, np.pi, physical.Theta, endpoint=False),
+		),
 	)
 	calls = {}
 

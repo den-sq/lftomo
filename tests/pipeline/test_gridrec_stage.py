@@ -4,8 +4,8 @@ import pytest
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import LocalArray, Pipeline, PipelineState
 from lftomo.pipeline.stages import GridrecStage, STAGE_REGISTRY, create_stage
-from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
-from lftomo.util.window import TomoWindow
+from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
 def _state(array, config, artifacts=None, layout=ProjOrder):
@@ -23,6 +23,10 @@ def _state(array, config, artifacts=None, layout=ProjOrder):
 		),
 		recon=Recon(pipeline=[config]),
 		artifacts={} if artifacts is None else artifacts,
+		dataset=TomoDataSet.from_range(
+			CTFov(shape.Theta, 180, 1), shape.to(ProjOrder), Y(shape.Y),
+			dtype=array.dtype, angles=np.deg2rad(np.linspace(10, 190, shape.Theta, endpoint=False)),
+		),
 		source_window=TomoWindow.from_bounds(shape.to(ProjOrder), dtype=array.dtype),
 	)
 

@@ -31,10 +31,10 @@ def reference():
 
 def _state(values, layout=ProjOrder, *, theta_start=0, theta_stride=1, y_start=0):
 	shape = layout(*values.shape)
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		LocalArray(values, shape), _scan(theta=7, rows=10, columns=12), _recon(),
 		domain=DataDomain.TRANSMISSION,
-	), theta_start=theta_start, theta_stride=theta_stride, y_start=y_start,
+	theta_start=theta_start, theta_stride=theta_stride, y_start=y_start,
 		physical_theta=7, physical_y=10)
 
 
@@ -177,11 +177,12 @@ def test_serial_affine_stage_prepares_envelope_once(reference, kind):
 		assert state.artifacts["phase_envelope"].shape == values.shape
 
 
-def test_planning_counts_the_real_frequency_canvas():
+def test_planning_counts_the_real_frequency_canvas(reference):
 	stage = PaganinStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]])
+	state = _state(reference["transmission"])
 	plan = validate_pipeline(
 		[TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), stage],
-		_scan(theta=7, rows=10, columns=12),
+		state.scan, dataset=state.dataset, source_window=state.source_window,
 	)
 	allocation = next(event for event in plan.allocation_schedule if event.role == "phase_filter")
 	assert allocation.bytes == 15 * 10 * np.dtype(np.float64).itemsize

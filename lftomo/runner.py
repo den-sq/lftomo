@@ -531,7 +531,7 @@ def _planned_pipeline(
 	*, execution_observer: ExecutionSpanObserver | None = None,
 	stage_index_offset: int = 0, mode: str = "complete",
 	initial_layout=None, initial_domain=None, initial_buffer=None,
-	dataset=None, source_window=None,
+	dataset, source_window,
 ) -> Pipeline:
 	plan = validate_pipeline(
 		stages, scan, backend, available_artifacts=available_artifacts,

@@ -8,7 +8,6 @@ from lftomo.pipeline import (
 	DomainCompatibilityError,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import (
@@ -25,7 +24,7 @@ from tests.sample_data import attach_source_geometry
 
 
 def _state(array, config):
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -38,7 +37,7 @@ def _state(array, config):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
-	))
+	)
 
 
 def _fixture():

@@ -1,5 +1,6 @@
 import ast
 from contextlib import nullcontext
+from dataclasses import replace
 import inspect
 import json
 import multiprocessing
@@ -16,7 +17,7 @@ import psutil
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import DataDomain, PipelineState, Stage, StageContract
+from lftomo.pipeline import DataDomain, Stage, StageContract
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, ProjectionStage, StageParams
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.storage import LocalArray, ManagedBuffer, PipelineRunContext, StorageBackend
@@ -24,14 +25,17 @@ from lftomo.util.mem import FileBackedNPArray, SharedNPArray, SharedNPManager
 from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder
 
 
-def _scan() -> Scan:
+from tests.sample_data import attach_source_geometry
+
+
+def _scan(theta=2) -> Scan:
 	return Scan(
 		energy_keV=24,
 		pixel_size_um=1.3,
-		n_projections=2,
+		n_projections=theta,
 		degrees_per_fov=180,
 		detector=Detector(pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=2, rotation_end_deg=180),
+		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
 		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 	)
 
@@ -84,7 +88,7 @@ def test_projection_declared_work_is_retired_after_dispatch_even_on_failure(exec
 			np.empty(shape.as_tuple(), dtype=np.float32), shape,
 		)
 		buffer.array().fill(7)
-		state = PipelineState(
+		state = attach_source_geometry(
 			buffer, _scan(), _recon(), storage=context.storage if managed else None,
 			executor=context.executor if managed else None,
 		)
@@ -118,8 +122,8 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 	if layout is SinoOrder:
 		values = values.transpose(1, 0, 2).copy()
 	shape = layout(*values.shape)
-	serial = PipelineState(
-		LocalArray(values.copy(), shape), _scan(), _recon(), domain=DataDomain.TRANSMISSION,
+	serial = attach_source_geometry(
+		LocalArray(values.copy(), shape), _scan(theta=shape.Theta), _recon(), domain=DataDomain.TRANSMISSION,
 	)
 	ZingerFilterStage().run(serial)
 	expected = np.asarray(serial.working_array).copy()
@@ -130,8 +134,8 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 		with PipelineRunContext(max_workers=workers) as context:
 			buffer = context.storage.allocate(shape, values.dtype)
 			buffer.array()[...] = values
-			state = PipelineState(
-				buffer, _scan(), _recon(), storage=context.storage, executor=context.executor,
+			state = attach_source_geometry(
+				buffer, _scan(theta=shape.Theta), _recon(), storage=context.storage, executor=context.executor,
 				domain=DataDomain.TRANSMISSION,
 			)
 			result = context.executor.run_stage(state, ZingerFilterStage())
@@ -189,8 +193,8 @@ def test_per_worker_requests_reuse_one_scratch_per_worker_between_stages():
 	with PipelineRunContext(max_workers=2) as context:
 		buffer = context.storage.allocate(ProjOrder(3, 7, 11), values.dtype)
 		buffer.array()[...] = values
-		state = PipelineState(
-			buffer, _scan(), _recon(), storage=context.storage, executor=context.executor,
+		state = attach_source_geometry(
+			buffer, _scan(theta=buffer.shape.Theta), _recon(), storage=context.storage, executor=context.executor,
 			domain=DataDomain.TRANSMISSION,
 		)
 		state = context.executor.run_stage(state, ZingerFilterStage())
@@ -229,7 +233,7 @@ class _UntypedBuffer(ManagedBuffer):
 
 
 def _run_increment(buffer, scan, recon):
-	_IncrementStage().run(PipelineState(buffer, scan, recon))
+	_IncrementStage().run(attach_source_geometry(buffer, scan, recon))
 
 
 def _crashing_run(connection, directory, retain):
@@ -280,8 +284,11 @@ def test_existing_shared_types_directly_implement_storage_contracts():
 
 
 def test_pipeline_state_rejects_an_untyped_managed_buffer_at_the_storage_seam():
+	state = attach_source_geometry(
+		LocalArray(np.empty((2, 3, 4), dtype=np.float32), ProjOrder(2, 3, 4)), _scan(), _recon(),
+	)
 	with pytest.raises(TypeError, match="TypedBuffer.shape must be a DataShape"):
-		PipelineState(_UntypedBuffer(), _scan(), _recon())
+		replace(state, working_array=_UntypedBuffer())
 
 
 def test_shared_basic_view_keeps_named_extents_without_loading_shape_from_numpy():

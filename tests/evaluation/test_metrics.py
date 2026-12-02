@@ -18,10 +18,11 @@ from lftomo.evaluation import (
 	validate_experiment_metric_references,
 )
 from lftomo.experiment import ExperimentConfig
-from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineState, PRESERVE
+from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PRESERVE
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.reference import NumericalTolerance, compare_slice
 from lftomo.util.shapes import ReconOrder
+from tests.sample_data import attach_source_geometry
 
 
 def _scan(slices=3, size=24):
@@ -37,7 +38,7 @@ def _scan(slices=3, size=24):
 
 
 def _state(array, *, artifacts=None):
-	return PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
 		scan=_scan(*array.shape[:1], size=array.shape[2]),
 		recon=Recon(pipeline=[StageConfig(kind="evaluate", algorithm="metrics")]),

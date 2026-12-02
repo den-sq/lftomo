@@ -10,7 +10,7 @@ from lftomo.calibration import (
 	BeamBandShiftModel, CalibrationBuildSession, CalibrationBundle, CalibrationManifest, stream_sha256,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, PipelineRunContext, PipelineState
+from lftomo.pipeline import LocalArray, PipelineRunContext
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import BeamBandShiftNormalizeStage, create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder
@@ -67,10 +67,10 @@ def _assert_only_calibration_run_artifacts(artifacts):
 
 def _state(data, scan, ref, layout=ProjOrder, **geometry):
 	values = data.copy() if layout is ProjOrder else data.transpose(1, 0, 2).copy()
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		LocalArray(values, layout(*values.shape)), scan, Recon(pipeline=[]),
 		artifacts={"calibration_bundle": ref}, domain=DataDomain.RAW,
-	), physical_y=scan.detector.rows, **geometry)
+	physical_y=scan.detector.rows, **geometry)
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])

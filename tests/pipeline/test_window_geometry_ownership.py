@@ -29,7 +29,7 @@ _POSITIONAL_SHAPE_CEILINGS = {
 	"pipeline/stages/phase.py": 1,  # BAC QC row blocks; #394 owns the loop migration.
 	"pipeline/stages/read.py": 4,  # HDF5 file-byte advice and calibration datasets.
 	"pipeline/stages/super_resolve.py": 11,  # Library adapters and DRHT scratch/rows (#394).
-	"pipeline/stages/write.py": 3,  # Writer rows (#394) and CloudVolume block boundary.
+	"pipeline/stages/write.py": 2,  # Neuroglancer rows and CloudVolume block boundary.
 }
 
 # Exact modules, rather than package exemptions: these adapt public selection

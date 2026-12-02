@@ -19,7 +19,8 @@ import psutil
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineState
 from lftomo.pipeline.stages import VoDeadStripeStage, VoLargeStripeStage, VoSortStripeStage
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
 @dataclass(frozen=True)
@@ -92,11 +93,16 @@ def _allocate(shape: tuple[int, int, int], scratch: Path | None, arm: str) -> np
 
 
 def _state(array: np.ndarray, layout: type) -> PipelineState:
-	theta = array.shape[0] if layout is ProjOrder else array.shape[1]
+	shape = layout(*array.shape).to(ProjOrder)
 	return PipelineState(
-		working_array=LocalArray(array, layout(*array.shape)), scan=_scan(theta),
+		working_array=LocalArray(array, layout(*array.shape)), scan=_scan(shape.Theta),
 		recon=Recon(pipeline=[StageConfig(kind="benchmark")]),
 		domain=DataDomain.ATTENUATION,
+		dataset=TomoDataSet.from_range(
+			CTFov(shape.Theta, 180, 1), shape, Y(shape.Y), dtype=array.dtype,
+			angles=np.linspace(0, np.pi, shape.Theta, endpoint=False),
+		),
+		source_window=TomoWindow.from_bounds(shape, dtype=array.dtype),
 	)
 
 

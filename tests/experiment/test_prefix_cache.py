@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import make_dataclass
+from dataclasses import make_dataclass, replace
 import inspect
 import json
 import multiprocessing
@@ -37,11 +37,14 @@ from lftomo.experiment import (
 from lftomo.experiment.runner import ExperimentInputs, TrialExecution
 from lftomo.experiment.prefix_cache import _fingerprint, _hash_document
 from lftomo.util.converter import CONVERTER
-from lftomo.pipeline import Pipeline, PipelineRunContext, PipelineState, Stage, StageContract
+from lftomo.pipeline import Pipeline, PipelineRunContext, Stage, StageContract
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, buffer_view
 from lftomo.util.shapes import ProjOrder, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+
+
+from tests.sample_data import attach_source_geometry
 
 
 class SourceStage(Stage):
@@ -226,12 +229,12 @@ def scan():
 	)
 
 
-def state(configs=()):
-	return PipelineState(
-		working_array=np.empty((0,), dtype=np.float32),
-		scan=scan(),
-		recon=Recon(pipeline=list(configs)),
+def state(configs, values):
+	initial = attach_source_geometry(
+		LocalArray(values, ProjOrder(*values.shape)), scan(), Recon(pipeline=list(configs)),
+		physical_theta=values.shape[0],
 	)
+	return replace(initial, working_array=np.empty((0,), dtype=np.float32))
 
 
 def config(stage_id, algorithm, **params):
@@ -303,7 +306,7 @@ def _crashing_cached_trial(connection, scratch):
 	policy, candidates, plan = planned_pair(scratch, values=values)
 	executor = PrefixCachingPipelineExecutor(policy)
 	with PipelineRunContext(max_workers=1) as context:
-		initial = state(candidates[0].configs)
+		initial = state(candidates[0].configs, values)
 		initial.storage = context.storage
 		initial.executor = context.executor
 		working = context.storage.allocate(
@@ -388,7 +391,7 @@ def test_cached_forks_are_concurrent_deeply_isolated_and_failure_safe(tmp_path):
 
 	def run(candidate_id, factor, failure=None, **callbacks):
 		configs = (shared, config("tail", "multiply", factor=factor))
-		initial = state(configs)
+		initial = state(configs, values)
 		initial.dataset, initial.source_window = dataset, source_window
 		return executor.execute(
 			decisions[candidate_id],
@@ -455,7 +458,7 @@ def test_nonmutating_suffix_uses_read_only_map_and_unknown_identity_bypasses(tmp
 
 	result, event = executor.execute(
 		decision,
-		state(configs),
+		state(configs, values),
 		(SourceStage(values), ReadOnlyTailStage()),
 		configs,
 		runtime_identity={"dataset": "read-only"},
@@ -464,7 +467,7 @@ def test_nonmutating_suffix_uses_read_only_map_and_unknown_identity_bypasses(tmp
 	assert not np.asarray(result.working_array).flags.writeable
 	assert result.artifacts["nested"]["history"] == ["source", "read-only"]
 
-	unsafe_state = state(configs)
+	unsafe_state = state(configs, values)
 	unsafe_state.artifacts["uncontracted"] = object()
 	timeline = []
 	result, event = executor.execute(
@@ -497,7 +500,7 @@ def test_cache_fork_is_manager_issued_and_identity_ignores_buffer_name(tmp_path)
 
 	with PipelineRunContext(max_workers=1) as context:
 		def execute(role):
-			initial = state(configs)
+			initial = state(configs, values)
 			initial.storage = context.storage
 			initial.executor = context.executor
 			working = context.storage.allocate(
@@ -550,7 +553,7 @@ def test_declared_large_artifact_uses_mutability_aware_managed_handles(tmp_path)
 	with PipelineRunContext(max_workers=1) as context:
 		results = []
 		for candidate, decision in zip(candidates, plan.decisions, strict=True):
-			initial = state(candidate.configs)
+			initial = state(candidate.configs, values)
 			initial.storage = context.storage
 			initial.executor = context.executor
 			result, event = executor.execute(
@@ -628,7 +631,7 @@ def test_declared_artifacts_are_cached_and_declared_but_absent_ones_skipped(tmp_
 	with PipelineRunContext(max_workers=1) as context:
 		events = []
 		for shift, candidate, decision in zip((1, 2), candidates, plan.decisions, strict=True):
-			initial = state(candidate.configs)
+			initial = state(candidate.configs, values)
 			initial.working_array = LocalArray(values.copy(), ProjOrder(*values.shape))
 			initial.domain = DataDomain.TRANSMISSION
 			initial.storage = context.storage
@@ -666,7 +669,7 @@ def test_cache_pin_blocks_alias_while_prefix_operation_retains_source(tmp_path):
 	with PipelineRunContext(max_workers=1) as context:
 		raw = context.storage.allocate(ProjOrder(*values.shape), values.dtype, role="raw_staging")
 		raw.array()[...] = values
-		initial = state(candidates[0].configs)
+		initial = state(candidates[0].configs, values)
 		initial.storage = context.storage
 		initial.executor = context.executor
 		initial = initial.with_array(raw)
@@ -739,8 +742,8 @@ def test_initial_working_array_content_is_part_of_cache_identity(tmp_path):
 	executor = PrefixCachingPipelineExecutor(policy)
 
 	def execute(values):
-		initial = state(candidates[0].configs)
 		working = np.asarray(values, dtype=np.float32).reshape(1, 1, -1)
+		initial = state(candidates[0].configs, working)
 		initial = initial.with_array(LocalArray(working, ProjOrder(*working.shape)))
 		return executor.execute(
 			decision,
@@ -781,7 +784,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 			))
 		result = executor.execute(
 			decision,
-			state(configs),
+			state(configs, values),
 			(SourceStage(values, calls), MutatingTailStage(2)),
 			configs,
 			runtime_identity={"dataset": {"content_hash": content_hash}},
@@ -841,7 +844,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 
 
 def _independent(stages, configs):
-	return Pipeline(list(stages)).run(state(configs))
+	return Pipeline(list(stages)).run(state(configs, stages[0].values))
 
 
 def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_path):
@@ -872,7 +875,7 @@ def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_p
 	executor = PrefixCachingPipelineExecutor(policy)
 	for candidate, decision in zip(candidates, plan.decisions):
 		cached, _event = executor.execute(
-			decision, state(candidate.configs), candidate.stages, candidate.configs,
+			decision, state(candidate.configs, candidate.stages[0].values), candidate.stages, candidate.configs,
 			runtime_identity=candidate.share_identity,
 		)
 		fresh_stages = (
@@ -905,7 +908,7 @@ def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_p
 	phase_executor = PrefixCachingPipelineExecutor(phase_policy)
 	for candidate, decision in zip(phase_candidates, phase_plan.decisions):
 		cached, _event = phase_executor.execute(
-			decision, state(candidate.configs), candidate.stages, candidate.configs,
+			decision, state(candidate.configs, candidate.stages[0].values), candidate.stages, candidate.configs,
 			runtime_identity=candidate.share_identity,
 		)
 		fresh = _independent((
@@ -975,7 +978,7 @@ class FullRunnerCachedExecutor:
 		configs = tuple(identity.resolved_recon.pipeline)
 		stages = tuple(create_stage(item) for item in configs)
 		working = self.source.copy()
-		initial = PipelineState(
+		initial = attach_source_geometry(
 			working_array=LocalArray(working, ProjOrder(*working.shape)),
 			scan=scan(), recon=identity.resolved_recon,
 			domain=DataDomain.TRANSMISSION,
@@ -1015,7 +1018,7 @@ class FullRunnerIndependentExecutor:
 		configs = tuple(identity.resolved_recon.pipeline)
 		stages = tuple(create_stage(item) for item in configs)
 		working = self.source.copy()
-		result = Pipeline(list(stages)).run(PipelineState(
+		result = Pipeline(list(stages)).run(attach_source_geometry(
 			working_array=LocalArray(working, ProjOrder(*working.shape)),
 			scan=scan(), recon=identity.resolved_recon,
 			domain=DataDomain.TRANSMISSION,
@@ -1115,6 +1118,7 @@ def test_full_runner_metrics_outputs_leaderboard_and_identity_are_equivalent(tmp
 
 def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path, monkeypatch):
 	from click.testing import CliRunner
+	import tifffile
 	import yaml
 
 	from lftomo.experiment import cli
@@ -1136,6 +1140,7 @@ def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path,
 	monkeypatch.setattr(reconstruction_runner, "load_scan", record_load)
 	monkeypatch.setattr(cli, "validate_pipeline", record_validation)
 
+	tifffile.imwrite(tmp_path / "projections", shape=(8, 3, 16), dtype=np.uint16, photometric="minisblack")
 	scan_document = scan().model_dump(mode="json")
 	scan_document["metadata"] = {
 		"dataset_content_hash": "3" * 64,
@@ -1201,6 +1206,7 @@ def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path,
 	assert len(loaded_scans) == 1
 	assert validated_scans and all(scan is loaded_scans[0] for scan in validated_scans)
 	payload = json.loads(result.output)
+	assert not payload["validation_failures"]
 	plan = payload["prefix_cache"]
 	assert plan["enabled"] is True
 	assert len(plan["decisions"]) == 2

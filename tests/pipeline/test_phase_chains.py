@@ -11,7 +11,6 @@ from lftomo.pipeline import (
 	DomainCompatibilityError,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import (
@@ -51,12 +50,12 @@ def _fixture(layout):
 
 def _run(stages, data, layout):
 	config = StageConfig(kind="phase", algorithm="negative_log")
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(data, layout(*data.shape)),
 		scan=_scan(),
 		recon=Recon(pipeline=[config]),
 		domain=DataDomain.TRANSMISSION,
-	))
+	)
 	return Pipeline(
 		stages,
 		initial_layout=layout,
@@ -250,7 +249,7 @@ def test_disabled_correction_is_a_domain_preserving_noop():
 	data = _fixture(ProjOrder)
 	before = data.copy()
 	stage = BronnikovAidedCorrectionFilterStage(alpha=2.0, enabled=False)
-	state = PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(data, ProjOrder(*data.shape)), scan=_scan(),
 		recon=Recon(pipeline=[StageConfig(kind="phase", algorithm="bac_correction")]),
 		domain=DataDomain.ATTENUATION,

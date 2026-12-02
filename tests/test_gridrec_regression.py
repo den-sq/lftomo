@@ -5,7 +5,7 @@ import pytest
 from numpy.testing import assert_allclose
 
 
-pytestmark = pytest.mark.gridrec_fixed
+pytestmark = [pytest.mark.system, pytest.mark.gridrec_fixed]
 
 
 @pytest.fixture(scope="module")

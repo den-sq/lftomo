@@ -37,42 +37,46 @@ class NoopStage(Stage):
 
 
 def _state(projection_dir, count, size, config):
-	return PipelineState(
-		working_array=np.empty(0),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1.0,
-			n_projections=count,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
-			acquisition=Acquisition(n_projections=count, rotation_end_deg=180),
-			projections=TIFFStackProjections(
-				format="tiff_stack", path=projection_dir, pattern="projection_*.tif"
-			),
+	scan = Scan(
+		energy_keV=20,
+		pixel_size_um=1.0,
+		n_projections=count,
+		degrees_per_fov=180,
+		detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
+		acquisition=Acquisition(n_projections=count, rotation_end_deg=180),
+		projections=TIFFStackProjections(
+			format="tiff_stack", path=projection_dir, pattern="projection_*.tif"
 		),
+	)
+	dataset = resolve_streaming_plan([create_stage(config)], scan)
+	return PipelineState(
+		working_array=np.empty(0), scan=scan,
 		recon=Recon(pipeline=[config]),
+		dataset=dataset, source_window=next(iter(dataset)),
 	)
 
 
-def _irregular_state(projection_dir, scanlog, size, configs):
-	return PipelineState(
-		working_array=np.empty(0),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1.0,
-			n_projections=5,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
-			acquisition=Acquisition(
-				n_projections=6,
-				rotation_end_deg=180,
-				angle_source=HardwareTimestampAngleSource(path=scanlog),
-			),
-			projections=TIFFStackProjections(
-				format="tiff_stack", path=projection_dir, pattern="projection_*.tif"
-			),
+def _irregular_state(projection_dir, scanlog, size, configs, *, count=5):
+	scan = Scan(
+		energy_keV=20,
+		pixel_size_um=1.0,
+		n_projections=count,
+		degrees_per_fov=180,
+		detector=Detector(pixel_size_um=1.0, rows=size, columns=size),
+		acquisition=Acquisition(
+			n_projections=6,
+			rotation_end_deg=180,
+			angle_source=HardwareTimestampAngleSource(path=scanlog),
 		),
+		projections=TIFFStackProjections(
+			format="tiff_stack", path=projection_dir, pattern="projection_*.tif"
+		),
+	)
+	dataset = resolve_streaming_plan([create_stage(configs[0])], scan)
+	return PipelineState(
+		working_array=np.empty(0), scan=scan,
 		recon=Recon(pipeline=configs),
+		dataset=dataset, source_window=next(iter(dataset)),
 	)
 
 
@@ -96,9 +100,6 @@ def _write_irregular_fixture(tmp_path, size=4):
 
 
 def _run(state, *stages):
-	if state.dataset is None:
-		state.dataset = resolve_streaming_plan(stages, state.scan)
-		state.source_window = next(iter(state.dataset))
 	with PipelineRunContext() as context:
 		state.storage = context.storage
 		result = Pipeline(list(stages), backend=NumpyBackend()).run(state)
@@ -190,7 +191,10 @@ def test_tiff_stack_stage_reads_strided_theta_window_with_matching_angles(tmp_pa
 	result = _run(_state(projection_dir, count, size, config), create_stage(config))
 
 	np.testing.assert_array_equal(result.working_array, stack[1:6:2])
-	planned = _read_spec(create_stage(config), result.scan)
+	planned = _read_spec(
+		create_stage(config), result.scan,
+		dataset=result.dataset, source_window=result.source_window,
+	)
 	read_window = result.dataset.full_window().with_pad(["Y"])
 	assert planned.shape == read_window.frange.length.to(ProjOrder)
 	assert planned.dtype == read_window.dtype
@@ -259,10 +263,6 @@ def test_irregular_angles_reach_center_and_reconstruction(tmp_path, monkeypatch)
 		state = _irregular_state(
 			projection_dir, scanlog, 4, [read_config, center_config, recon_config],
 		)
-		state.dataset = resolve_streaming_plan(
-			[create_stage(read_config)], state.scan,
-		)
-		state.source_window = next(iter(state.dataset))
 		state.storage = context.storage
 		state = Pipeline([create_stage(read_config)], backend=NumpyBackend()).run(state)
 		state.domain = DataDomain.ATTENUATION
@@ -281,11 +281,8 @@ def test_irregular_angles_reach_center_and_reconstruction(tmp_path, monkeypatch)
 def test_irregular_source_count_mismatch_is_still_rejected(tmp_path):
 	projection_dir, scanlog, _stack = _write_irregular_fixture(tmp_path)
 	config = StageConfig(kind="read", algorithm="tiff_stack")
-	state = _irregular_state(projection_dir, scanlog, 4, [config])
-	state.scan.n_projections = 4
-
 	with pytest.raises(ValueError, match="scan declares 4.*source contains 5"):
-		_run(state, create_stage(config))
+		_run(_irregular_state(projection_dir, scanlog, 4, [config], count=4), create_stage(config))
 
 
 def test_legacy_tiff_chunk_parameters_are_not_runtime_stage_state():

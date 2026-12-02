@@ -108,8 +108,6 @@ class BeamBandShiftNormalizeStage(Stage):
 	def prepare(self, state: PipelineState) -> None:
 		if state.backend.name != "numpy":
 			raise TypeError(f"{self.name} requires the NumPy backend")
-		if state.source_window is None or state.dataset is None:
-			raise RuntimeError(f"{self.name} requires canonical source geometry")
 		ref = state.artifacts.get("calibration_bundle")
 		if not isinstance(ref, CalibrationBundleRef):
 			raise ValueError(f"{self.name} requires a selected calibration bundle")

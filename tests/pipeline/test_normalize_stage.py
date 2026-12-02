@@ -77,11 +77,11 @@ def test_weighted_normalize_stage_matches_classic_function_in_pipeline():
 	], dtype=np.float32)
 	expected = _classic(source, flats)
 	working = source.copy()
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(working, SinoOrder(*working.shape)),
 		scan=_scan(flats),
 		recon=Recon(pipeline=[StageConfig(kind="normalize")]),
-	))
+	)
 
 	result = Pipeline([
 		PassThroughStage("read"),
@@ -138,12 +138,12 @@ def test_float32_normalization_replaces_raw_handle_after_successful_handoff():
 	with PipelineRunContext() as context:
 		buffer = context.storage.allocate(SinoOrder(Y=2, Theta=3, X=2), np.float32)
 		buffer.array()[...] = 10
-		state = attach_source_geometry(PipelineState(
+		state = attach_source_geometry(
 			working_array=buffer,
 			scan=_scan(flats),
 			recon=Recon(pipeline=[StageConfig(kind="normalize")]),
 			storage=context.storage,
-		))
+		)
 
 		result = WeightedNormalizeStage().run(state)
 
@@ -165,11 +165,11 @@ def test_taper_normalize_projection_batch_uses_global_theta_weights():
 	]).astype(np.float32)
 	scan = _scan(flats)
 	scan.n_projections = 4
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		working_array=LocalArray(working, ProjOrder(*working.shape)),
 		scan=scan,
 		recon=Recon(pipeline=[StageConfig(kind="normalize")]),
-	), theta_start=2, physical_theta=4)
+	theta_start=2, physical_theta=4)
 	stage = TaperBlendedNormalizeStage()
 
 	result = stage.run(state)

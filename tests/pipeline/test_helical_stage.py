@@ -1,7 +1,7 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Helical, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import BufferSpec, Pipeline, PipelineState
+from lftomo.pipeline import BufferSpec, Pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.planning import stage_output_spec
 from lftomo.pipeline.stages import HelicalIndexRemapStage, STAGE_REGISTRY, create_stage
@@ -9,8 +9,8 @@ from lftomo.util.shapes import SinoOrder
 from tests.sample_data import attach_source_geometry
 
 
-def _state(array, config, pitch_um=1):
-	return attach_source_geometry(PipelineState(
+def _state(array, config, pitch_um=1, **geometry):
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -23,7 +23,8 @@ def _state(array, config, pitch_um=1):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
-	))
+		**geometry,
+	)
 
 
 def test_planning_and_execution_call_the_same_output_geometry(monkeypatch):
@@ -95,9 +96,8 @@ def test_helical_remap_uses_strided_global_theta_positions():
 		params={"pitch_px_per_projection": 1, "crop_valid": False, "fill_value": -1},
 	)
 	working = np.broadcast_to(np.arange(8)[:, None, None], (8, 3, 1)).copy()
-	state = _state(working, config)
-	attach_source_geometry(
-		state, theta_start=1, theta_stride=2, physical_theta=6,
+	state = _state(
+		working, config, theta_start=1, theta_stride=2, physical_theta=6,
 	)
 
 	result = create_stage(config).run(state)

@@ -11,7 +11,7 @@ from lftomo.calibration import (
 	optimal_transport_interp,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, NumpyBackend, PipelineState, validate_pipeline
+from lftomo.pipeline import LocalArray, NumpyBackend, validate_pipeline
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import (
 	BeamTrackingNormalizeStage,
@@ -77,10 +77,10 @@ def test_beam_tracking_preserves_layout_and_removes_nonlinear_drift(layout):
 			"transport_sigma": 3, "schedule": schedule.__dict__,
 		}},
 	]})
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		LocalArray(data, layout(*data.shape)), _scan(flats), recon, backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	result = BeamTrackingNormalizeStage(
 		transport_sigma=3, schedule=schedule.__dict__,
 	).run(state)
@@ -92,18 +92,18 @@ def test_beam_tracking_preserves_layout_and_removes_nonlinear_drift(layout):
 def test_tracking_beats_weighted_normalization():
 	projections, flats, schedule = _fixture()
 	tracked = projections.copy()
-	tracked_state = attach_source_geometry(PipelineState(
+	tracked_state = attach_source_geometry(
 		LocalArray(tracked, ProjOrder(*tracked.shape)), _scan(flats), Recon.model_validate({"pipeline": []}),
 		backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	BeamTrackingNormalizeStage(transport_sigma=3, schedule=schedule.__dict__).run(tracked_state)
 	weighted = projections.copy()
-	weighted_state = attach_source_geometry(PipelineState(
+	weighted_state = attach_source_geometry(
 		LocalArray(weighted, ProjOrder(*weighted.shape)), _scan(flats), Recon.model_validate({"pipeline": []}),
 		backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	WeightedNormalizeStage().run(weighted_state)
 	assert np.std(tracked - 1) < np.std(weighted - 1) / 20
 
@@ -113,11 +113,11 @@ def test_stage_reads_four_maps_from_bundle_at_runtime(tmp_path):
 	scan = _scan(flats)
 	scan.metadata.pop("flat_fields")
 	data = projections.copy()
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		LocalArray(data, ProjOrder(*data.shape)), scan, Recon.model_validate({"pipeline": []}), backend=NumpyBackend(),
 		domain=DataDomain.RAW,
 		artifacts={"calibration_bundle": _bundle(tmp_path, flats)},
-	))
+	)
 	BeamTrackingNormalizeStage(transport_sigma=3, schedule=schedule.__dict__).run(state)
 	assert np.std(np.asarray(state.working_array) - 1) < 2e-6
 
@@ -125,11 +125,11 @@ def test_stage_reads_four_maps_from_bundle_at_runtime(tmp_path):
 def test_strided_theta_window_uses_global_projection_coordinates():
 	projections, flats, schedule = _fixture()
 	data = projections[2:7:2].copy()
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		LocalArray(data, ProjOrder(*data.shape)), _scan(flats), Recon.model_validate({"pipeline": []}),
 		backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	), theta_start=2, theta_stride=2, physical_theta=9)
+	theta_start=2, theta_stride=2, physical_theta=9)
 	stage = BeamTrackingNormalizeStage(transport_sigma=3, schedule=schedule.__dict__)
 	stage.run(state)
 	assert np.std(data - 1) < 2e-6
@@ -149,11 +149,11 @@ def test_extrapolated_schedule_clamps_dark_fields_to_measured_endpoints():
 		(post_gain - post_dark) * 0.5 + post_dark,
 	]).astype(np.float32)
 	schedule = BeamSchedule(alpha=-1, beta=3)
-	state = attach_source_geometry(PipelineState(
+	state = attach_source_geometry(
 		LocalArray(data, ProjOrder(*data.shape)), _scan(flats, count=2), Recon.model_validate({"pipeline": []}),
 		backend=NumpyBackend(),
 		domain=DataDomain.RAW,
-	))
+	)
 	BeamTrackingNormalizeStage(schedule=schedule.__dict__).run(state)
 	np.testing.assert_allclose(data, 0.5, atol=1e-6)
 

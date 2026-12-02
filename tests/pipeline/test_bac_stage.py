@@ -5,7 +5,7 @@ import sys
 from types import ModuleType
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, PRESERVE, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, DataDomain, PRESERVE, Pipeline
 from lftomo.pipeline.stages import (
 	BronnikovAidedCorrectionFilterStage, BronnikovAidedCorrectionStage,
 	STAGE_REGISTRY, create_stage,
@@ -16,9 +16,9 @@ from lftomo.storage import PipelineRunContext
 from tests.sample_data import attach_source_geometry
 
 
-def _state(array, config, layout=SinoOrder):
+def _state(array, config, layout=SinoOrder, **geometry):
 	shape = layout(*array.shape)
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, shape),
 		scan=Scan(
 			energy_keV=20,
@@ -30,7 +30,8 @@ def _state(array, config, layout=SinoOrder):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
-	))
+		**geometry,
+	)
 
 
 @pytest.fixture
@@ -176,13 +177,14 @@ def test_bac_failure_keeps_all_window_counts_and_source_indices(managed):
 	values = np.repeat(np.arange(1, 4, dtype=np.float32)[:, None, None], 4, axis=2)
 	stage = _NonFiniteBAC(alpha=2)
 	with PipelineRunContext(max_workers=2) as context:
-		state = _state(values.copy(), config, ProjOrder)
+		state = _state(
+			values.copy(), config, ProjOrder, theta_start=1, theta_stride=2, physical_theta=7,
+		)
 		if managed:
 			buffer = context.storage.allocate(ProjOrder(*values.shape), np.float32)
 			buffer.array()[...] = values
 			state = state.with_array(buffer)
 			state.storage = context.storage
-		state = attach_source_geometry(state, theta_start=1, theta_stride=2, physical_theta=7)
 		with pytest.raises(BACNonFiniteError, match="projection 3 .*2 pixels") as caught:
 			if managed:
 				context.executor.run_stage(state, stage)

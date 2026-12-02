@@ -209,41 +209,10 @@ def _nbytes(spec: BufferSpec | None) -> int:
 def _read_spec(
 	stage: Stage,
 	scan: Any,
-	dataset: TomoDataSet | None = None,
-	source_window: TomoWindow | None = None,
+	dataset: TomoDataSet,
+	source_window: TomoWindow,
 ) -> BufferSpec | None:
-	if dataset is not None and source_window is None:
-		raise ValueError("read planning with a dataset requires its source_window")
-	if source_window is None:
-		physical_shape = scan.projection_shape()
-	# A canonical window is sufficient for metadata-only experiment preflight;
-	# creating the acquisition dataset remains execution-time source resolution.
-	dtype = None if source_window is None else source_window.dtype
-	dtype = scan.metadata.get("raw_dtype") if dtype is None else dtype
-	if dtype is None:
-		source = scan.projections
-		path = source.path
-		if getattr(source, "format", None) == "hdf5_dxchange" and path.exists():
-			import h5py
-
-			with h5py.File(path, "r") as handle:
-				if source.data_path in handle:
-					dtype = handle[source.data_path].dtype
-		elif getattr(source, "format", None) == "tiff_stack" and path.exists():
-			from natsort import natsorted
-			import tifffile as tf
-
-			files = natsorted(path.glob(source.pattern)) if path.is_dir() else [path]
-			if files:
-				with tf.TiffFile(files[0]) as handle:
-					dtype = handle.series[0].dtype
-	dtype = np.dtype("uint16" if dtype is None else dtype)
-	if source_window is None:
-		from lftomo.pipeline.streaming import _read_source_window
-
-		window = _read_source_window(stage, physical_shape, dtype=dtype)
-	else:
-		window = source_window.with_pad()
+	window = source_window.with_pad()
 	layout = stage.contract.output_layout(ProjOrder)
 	shape = window.frange.length.to(layout)
 	from lftomo.pipeline.stages.read import read_output_dtype
@@ -256,8 +225,8 @@ def stage_output_spec(
 	input_spec: BufferSpec | None,
 	scan: Any,
 	*,
-	dataset: TomoDataSet | None = None,
-	source_window: TomoWindow | None = None,
+	dataset: TomoDataSet,
+	source_window: TomoWindow,
 ) -> BufferSpec | None:
 	"""Resolve the concrete BufferSpec transition for one known Stage."""
 
@@ -269,11 +238,7 @@ def stage_output_spec(
 	layout = stage.contract.output_layout(input_spec.layout)
 	dtype = input_spec.dtype
 	if stage.name.startswith("normalize.") or stage.name == "weighted-normalize":
-		# Fragment validation has no run geometry; the canonical run path derives
-		# this dtype from the source window rather than storing a parallel setting.
-		dtype = np.dtype(
-			np.float32 if source_window is None else source_window.internal.dtype
-		)
+		dtype = np.dtype(source_window.internal.dtype)
 	elif stage.name == "layout.convert":
 		shape = shape.to(layout)
 	elif stage.name == "geometry.affine_skew_movement" and getattr(stage, "target_layout", None) is not None:
@@ -283,8 +248,6 @@ def stage_output_spec(
 		if pitch is None and scan.helical.pitch_um_per_projection is not None:
 			pitch = scan.helical.pitch_um_per_projection / scan.pixel_size_um
 		if pitch is not None:
-			if source_window is None:
-				raise RuntimeError("helical planning requires the canonical source window")
 			shape, _shifts, _start, _stop = stage.output_geometry(
 				shape, pitch, source_window,
 			)
@@ -302,7 +265,7 @@ def stage_output_spec(
 
 def stage_allocation_spec(
 	stage: Stage, input_spec: BufferSpec | None, output_spec: BufferSpec | None,
-	*, source_window: TomoWindow | None = None,
+	*, source_window: TomoWindow,
 ) -> BufferSpec | None:
 	"""Return the physical allocation spec when the published output is a view."""
 

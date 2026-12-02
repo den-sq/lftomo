@@ -237,8 +237,6 @@ def _advise_following_frames(path, data, theta: slice) -> None:
 
 
 def _read_window(state: PipelineState) -> TomoWindow:
-	if state.dataset is None or state.source_window is None:
-		raise RuntimeError("read stages require the plan-time dataset and source window")
 	return state.source_window.with_pad()
 
 
@@ -257,8 +255,6 @@ def _bind_source_state(
 	read_window: TomoWindow,
 	stage: Stage,
 ) -> PipelineState:
-	if state.dataset is None or state.source_window is None:
-		raise RuntimeError("read stages require the plan-time dataset and source window")
 	shape = read_window.frange.length.to(type(working.shape))
 	if working.shape != shape or np.dtype(working.dtype) != read_output_dtype(stage, read_window):
 		raise ValueError("read allocation disagrees with the planned source window")

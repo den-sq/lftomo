@@ -3,14 +3,14 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, Pipeline, PipelineState
+from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import BilateralFilterStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import SinoOrder
 from tests.sample_data import attach_source_geometry
 
 
 def _state(array, config):
-	return attach_source_geometry(PipelineState(
+	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
@@ -22,7 +22,7 @@ def _state(array, config):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
-	))
+	)
 
 
 def test_bilateral_stage_is_registered_and_filters_each_projection(monkeypatch):
