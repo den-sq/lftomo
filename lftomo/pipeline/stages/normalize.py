@@ -102,7 +102,7 @@ def _managed_flat_fields(state: PipelineState) -> np.ndarray:
 	data[:, source.internal.axis_slice("Y"), source.internal.axis_slice("X")] = field_buffer.array()[
 		:, source.rescope(pos=replace(source.pos, Y=source.pos.Y - first)).axis_slice("Y"), source.axis_slice("X"),
 	]
-	_fill_generated_edges(data, source, FlatFieldOrder)
+	_fill_generated_edges(data, source.internal, FlatFieldOrder)
 	state.artifacts["flat_fields"] = artifact
 	return data
 

@@ -185,7 +185,7 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 		)
 	target = buffer_view(envelope)
 	target[tuple(exist.internal.axis_slice(axis) for axis in state.working_array.shape.names)] = selected
-	_fill_generated_edges(target, exist, state.layout)
+	_fill_generated_edges(target, exist.internal, state.layout)
 	state.artifacts["phase_envelope"] = envelope
 	if state.storage is not None and hasattr(previous, "name"):
 		state.storage.retire(previous, role="phase_envelope")

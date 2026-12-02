@@ -247,17 +247,20 @@ def _read_window(state: PipelineState, window: TomoWindow | None = None) -> Tomo
 	)
 
 
-def _fill_generated_edges(target: np.ndarray, exist: TomoWindow, layout: type[DataShape]) -> None:
-	"""Copy detector edges into generated rows, then columns and corners."""
+def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[DataShape]) -> None:
+	"""Copy detector edges into generated rows, then columns and corners.
 
-	kept = exist.internal.axis_slice("Y")
+	``kept`` is the window of the rows and columns that exist, in ``target``'s own coordinates.
+	"""
+
+	rows_kept = kept.axis_slice("Y")
 	rows = np.moveaxis(target, layout.axis_of("Y"), 0)
-	rows[:kept.start] = rows[kept.start]
-	rows[kept.stop:] = rows[kept.stop - 1]
-	kept = exist.internal.axis_slice("X")
+	rows[:rows_kept.start] = rows[rows_kept.start]
+	rows[rows_kept.stop:] = rows[rows_kept.stop - 1]
+	columns_kept = kept.axis_slice("X")
 	columns = np.moveaxis(target, layout.axis_of("X"), 0)
-	columns[:kept.start] = columns[kept.start]
-	columns[kept.stop:] = columns[kept.stop - 1]
+	columns[:columns_kept.start] = columns[columns_kept.start]
+	columns[columns_kept.stop:] = columns[columns_kept.stop - 1]
 
 
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
@@ -469,9 +472,9 @@ class HDF5DxchangeReadStage(Stage):
 		try:
 			if self.params.noise is not None:
 				self._add_noise(result)
-			_fill_generated_edges(target, read_window, layout)
+			_fill_generated_edges(target, read_window.internal, layout)
 			for artifact_name, _path in calibration_inputs:
-				_fill_generated_edges(result.artifacts[artifact_name].array(), read_window, FlatFieldOrder)
+				_fill_generated_edges(result.artifacts[artifact_name].array(), read_window.internal, FlatFieldOrder)
 		finally:
 			if noise_dark_only:
 				_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
@@ -542,5 +545,5 @@ class TIFFStackReadStage(Stage):
 			distribute_tiff_read(files, memory, read_window, **kwargs)
 		else:
 			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
-		_fill_generated_edges(memory.array(), read_window, layout)
+		_fill_generated_edges(memory.array(), read_window.internal, layout)
 		return _bind_source_state(state, memory, read_window, self)

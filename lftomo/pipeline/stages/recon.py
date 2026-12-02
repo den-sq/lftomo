@@ -55,7 +55,6 @@ class GridrecStage(Stage):
 		ncore: PositiveInt | None = None
 		iterations: Literal[1] | None = None
 		edge_buffer_input: bool = False
-		angle_endpoint: bool = False
 
 		@model_validator(mode="before")
 		@classmethod

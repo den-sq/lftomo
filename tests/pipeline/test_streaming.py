@@ -294,8 +294,8 @@ def _selected_source(tmp_path, *, rows=12, theta=10, **selection):
 
 
 @pytest.mark.parametrize("stage", [
-	PaganinStage(slope=500),
-	PaganinFilterStage(slope=500),
+	PaganinStage(slope=1e-9),
+	PaganinFilterStage(slope=1e-9),
 	BronnikovAidedCorrectionStage(alpha=2),
 	BronnikovAidedCorrectionFilterStage(alpha=2),
 ])
@@ -318,7 +318,7 @@ def test_directional_phase_context_retains_requested_padding(stage, config, capl
 	})),
 ])
 def test_whole_plan_preserves_geometry_lifecycle_without_direction_boundaries(first):
-	segments = resolve_streaming_segments([first, PaganinStage(slope=500)], _scan())
+	segments = resolve_streaming_segments([first, PaganinStage(slope=1e-9)], _scan())
 	assert [(segment.start, segment.stop) for segment in segments] == [(0, 2)]
 	assert len(segments[0].dataset.frange) == 1
 	assert segments[0].dataset.full_window().shape == ProjOrder(4, 12, 8)
@@ -330,7 +330,7 @@ def test_directional_segments_preserve_authored_order_and_stage_defaults(tmp_pat
 	scan, read = _selected_source(tmp_path)
 	y_stage = _DirectionalStage()
 	y_stage.contract = StageContract(window_axes=("Y",))
-	phase = PaganinStage(slope=500)
+	phase = PaganinStage(slope=1e-9)
 	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	segments = resolve_streaming_segments(
 		[read, WeightedNormalizeStage(), phase, y_stage],
@@ -395,7 +395,7 @@ def test_multimaterial_holds_all_selected_angles_for_its_internal_reconstruction
 
 def test_downstream_padding_expands_prior_materialized_coverage(tmp_path):
 	scan, read = _selected_source(tmp_path, y_start=3, y_stop=9)
-	phase = PaganinStage(slope=500)
+	phase = PaganinStage(slope=1e-9)
 	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	segments = resolve_streaming_segments(
 		[read, phase, _AsymmetricStage()], scan,
@@ -463,7 +463,7 @@ def test_direction_planner_rejects_changed_geometry_before_boundary():
 		def output_window(self, source):
 			return source.with_output_padding(X(1))
 
-	phase = PaganinStage(slope=500)
+	phase = PaganinStage(slope=1e-9)
 	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	with pytest.raises(WindowPlanError, match="changes output geometry"):
 		resolve_streaming_segments(
@@ -473,7 +473,7 @@ def test_direction_planner_rejects_changed_geometry_before_boundary():
 
 def test_disabled_slope_phase_keeps_default_direction():
 	segment, = resolve_streaming_segments(
-		[PaganinStage(slope=500, enabled=False)], _scan(), WindowConfig(rows=3),
+		[PaganinStage(slope=1e-9, enabled=False)], _scan(), WindowConfig(rows=3),
 	)
 	assert segment.axis == "Y"
 

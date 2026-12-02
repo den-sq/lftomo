@@ -87,11 +87,8 @@ class ZingerFilterStage(ProjectionStage):
 			np.greater(row, threshold, out=mask)
 			np.copyto(row, local_median, where=mask)
 		# Duplicate edge rows can retain a hot pixel that the physical edge corrected.
-		source = _read_window(state, writes)
-		_fill_generated_edges(image[selection], replace(
-			source, pad_before=source.pad_before - writes.pad_before,
-			pad_after=source.pad_after - writes.pad_after,
-		), Proj)
+		kept = _read_window(state, writes).internal
+		_fill_generated_edges(image[selection], kept.rescope(pos=kept.pos - writes.internal.pos), Proj)
 
 
 class BilateralFilterStage(ProjectionStage):
