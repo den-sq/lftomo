@@ -441,7 +441,11 @@ class _DataRangeIter(DataRange):
 	conv: InitVar[callable] = None
 
 	def __post_init__(self, conv: callable):
-		self.__it = np.ndindex(self.length.as_tuple()) 			# nditerator
+		self.__it = (
+			((index,) for index in range(len(self)))
+			if len(self.step.names) == 1
+			else np.ndindex(self.length.as_tuple())
+		)
 		if conv is not None:
 			self.conv = conv(self)
 		else:
@@ -453,6 +457,18 @@ class _DataRangeIter(DataRange):
 
 	def __iter__(self):
 		return self
+
+	def __getitem__(self, index: int) -> int:
+		"""Read an integer position by absolute ordinal without advancing."""
+		if not isinstance(self.conv, IntIter):
+			raise TypeError("indexed access requires an IntIter conversion")
+		index = operator.index(index)
+		length = len(self)
+		if index < 0:
+			index += length
+		if not 0 <= index < length:
+			raise IndexError("iteration index out of range")
+		return self.conv((self.__step_start[0] + self.__step[0] * index,))
 
 	def __pos(self, step_pos):
 		return replace(self.start, **{self.__step_f[i]: step_pos[i] for i in range(len(self.__step_f))})

@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from functools import partial
 import numpy as np
 import pytest
@@ -204,25 +204,45 @@ def test_tomo_window():
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
 def test_window_maps_packed_buffer_positions_to_strided_source_with_halo(layout):
-	physical = layout(Theta=12, Y=10, X=8)
+	physical = layout(Theta=18, Y=8, X=5)
 	window = TomoWindow.from_bounds(
-		physical, y=(2, 6), theta=(2, 11, 3), halo=(Y(1), Y(3)),
+		physical, y=(2, 6), theta=(9, 18, 3), halo=(Y(1), Y(2)), dtype=np.uint16,
 	)
 	source = np.arange(physical.prod()).reshape(physical.as_tuple())
 	buffer = source[window.with_pad().index]
 
-	assert [window.source_index("Theta", index) for index in range(3)] == [2, 5, 8]
-	assert [window.source_index("Y", index) for index in range(8)] == list(range(1, 9))
-	assert [window.source_index("Y", index, include_padding=False) for index in range(4)] == [2, 3, 4, 5]
-	assert list(window.internal.int_iter("Theta")) == [0, 3, 6]
-	for theta in range(3):
-		for row in range(8):
+	assert list(window.int_iter("Theta")) == [9, 12, 15]
+	assert list(window.internal.int_iter("Theta")) == [0, 1, 2]
+	assert window.internal.with_pad().shape == layout(Theta=3, Y=7, X=5)
+	assert window.internal.index == layout.point_index(
+		Theta=slice(0, 3, 1), Y=slice(1, 5, 1), X=slice(0, 5, 1),
+	)
+	assert list(window.with_pad().int_iter("Y")) == list(range(1, 8))
+	assert list(window.internal.with_pad().int_iter("Y")) == list(range(7))
+	for theta, source_theta in zip(
+		window.internal.with_pad().int_iter("Theta"), window.with_pad().int_iter("Theta"),
+	):
+		for row, source_row in zip(
+			window.internal.with_pad().int_iter("Y"), window.with_pad().int_iter("Y"),
+		):
 			np.testing.assert_array_equal(
 				buffer[layout.point_index(Theta=theta, Y=row)],
-				source[layout.point_index(
-					Theta=window.source_index("Theta", theta), Y=window.source_index("Y", row),
-				)],
+				source[layout.point_index(Theta=source_theta, Y=source_row)],
 			)
+
+
+@pytest.mark.parametrize("axis", ["Theta", "Y", "X"])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_window_rejects_padding_on_a_thinned_axis(axis, side):
+	shape = ProjOrder(9, 8, 5)
+	step = replace(shape.make_with(1), **{axis: 2})
+	padding = replace(shape.make_with(0), **{axis: 1})
+	with pytest.raises(ValueError, match="padding on a thinned axis"):
+		TomoWindow(
+			shape, padding if side == "before" else shape.make_with(0),
+			shape.make_with(0), step, np.float32,
+			pad_after=padding if side == "after" else shape.make_with(0),
+		)
 
 
 def test_window_from_bounds_records_edge_clamped_halo_and_theta_stride():
@@ -485,6 +505,14 @@ def test_data_ref_iters():
 	int_iter_list = list(drange_int_iter)
 	assert list(df.int_iter()) == list(range(1024, 1048, 1))
 	assert int_iter_list == list(df.int_iter())
+
+	theta_iter = df.int_iter("Theta")
+	assert theta_iter.step.names == theta_iter.start.names == theta_iter.stop.names == ("Theta",)
+	theta_positions = list(theta_iter)
+	assert theta_positions == list(range(df.shape.Theta))
+	assert all(type(position) is int for position in theta_positions)
+	with pytest.raises(ValueError, match="exactly one stepped axis"):
+		replace(df, pos=Proj(Y=df.pos.Y, X=0), step=Proj(Y=1, X=1)).int_iter()
 
 	slice_iter_list = list(drange_slice_iter)
 	assert list(df.slice_iter()) == list([np.s_[:, x, :] for x in range(1024, 1048, 1)])

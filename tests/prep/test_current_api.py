@@ -26,8 +26,8 @@ def _window(shape):
 	pytest.param(ProjOrder, 2, 4, 0, 0, 2, False, 1, 1, id="proj-subset-strided"),
 	pytest.param(SinoOrder, 3, 2, 1, 2, 1, False, 1, 1, id="sino-subset-halo"),
 	pytest.param(ProjOrder, 3, 2, 1, 2, 1, True, 1, 1, id="proj-subset-halo-presub"),
-	pytest.param(SinoOrder, 0, 8, 0, 0, 1, False, 2, 2, id="sino-theta-strided"),
-	pytest.param(ProjOrder, 0, 8, 0, 0, 1, True, 2, 2, id="proj-theta-strided-presub"),
+	pytest.param(SinoOrder, 0, 8, 0, 0, 1, False, 2, 1, id="sino-theta-strided"),
+	pytest.param(ProjOrder, 0, 8, 0, 0, 1, True, 2, 1, id="proj-theta-strided-presub"),
 ])
 def test_weighted_normalize_uses_current_memory_and_window_api(
 	monkeypatch, order, y_start, y_size, before, after, y_step, pre_sub, theta_step, projection,
@@ -61,7 +61,7 @@ def test_weighted_normalize_uses_current_memory_and_window_api(
 		expected = output.array().copy()
 		dark = 1 + projection
 		gain = 20 + 2 * projection + rows[y_start:y_start + y_size:y_step] - (0 if pre_sub else dark)
-		local_rows = slice(before, before + y_size, y_step)
+		local_rows = window.internal.axis_slice("Y")
 		expected[local_rows, projection, :] = (source.array()[local_rows, projection, :] - dark) / gain
 
 		weighted_normalize(output, flats, source, window, projection=projection, pre_sub=pre_sub)

@@ -825,7 +825,7 @@ def _run_directional_pipeline(
 				coverage = coverage.rescope(dtype=outgoing.dtype)
 			window = state.source_window
 			target_index = coverage.packed_index(window, state.layout)
-			source_index = window.with_pad().packed_index(window, state.layout)
+			source_index = tuple(window.internal.axis_slice(axis) for axis in state.layout.names)
 			runs = distribute_npy_write(outgoing, target_index, state.working_array, source_index) or []
 			# Start writeback of this window's pages, and drop the previous
 			# window's, which are written by now.

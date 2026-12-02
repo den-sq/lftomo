@@ -153,6 +153,7 @@ class WeightedNormalizeStage(Stage):
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
 		)
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_index in state.work_indices("Theta"):
 			image = working[layout.point_index(Theta=local_index)]
 			_weighted_normalize_projection(
@@ -160,7 +161,7 @@ class WeightedNormalizeStage(Stage):
 				image,
 				flats,
 				writes.rescope(
-					pos=Theta(state.source_window.source_index("Theta", local_index)),
+					pos=Theta(held[local_index]),
 					shape=Theta(1),
 				),
 				scope,
@@ -271,15 +272,14 @@ class BeamTrackingNormalizeStage(Stage):
 		)
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		projection_count = state.dataset.physical_shape.Theta
+		held = state.source_window.with_pad().int_iter("Theta")
 		fit = getattr(self, "_dispatch_schedule_fit", None)
 		if fit is None and self.params.fit_schedule:
 			assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
 			indices = assigned[np.unique(
 				np.linspace(0, len(assigned) - 1, self.params.schedule_sample_count).astype(int),
 			)]
-			fractions = np.asarray([
-				state.source_window.source_index("Theta", int(index)) for index in indices
-			]) / max(projection_count - 1, 1)
+			fractions = np.asarray([held[int(index)] for index in indices]) / max(projection_count - 1, 1)
 			fit = calibrate_schedule(
 				np.stack([data[layout.point_index(Theta=int(index))] for index in indices]),
 				fractions, pre_gain, post_gain,
@@ -289,7 +289,7 @@ class BeamTrackingNormalizeStage(Stage):
 			pre_gain, post_gain, transport_sigma=self.params.transport_sigma, schedule=schedule,
 		)
 		for local_index in state.work_indices("Theta"):
-			global_index = state.source_window.source_index("Theta", local_index)
+			global_index = held[local_index]
 			fraction = global_index / max(projection_count - 1, 1)
 			beam_time = float(schedule(fraction))
 			gain = gain_at(fraction)
@@ -356,9 +356,10 @@ class BeamKeyframesNormalizeStage(Stage):
 			self.params.dark_component, y_start=start, y_stop=stop,
 		)
 		maximum_seen_gap = 0.0
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_index in state.work_indices("Theta"):
 			time = (
-				float(state.source_window.source_index("Theta", local_index))
+				float(held[local_index])
 				if times is None else times[local_index]
 			)
 			bracket = bundle.read_time_bracket(
@@ -573,8 +574,9 @@ class ThetaSwitchNormalizeStage(Stage):
 		pre_gain, post_gain, pre_dark, post_dark = flats
 		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 		total_count = state.dataset.physical_shape.Theta
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_projection in state.work_indices("Theta"):
-			projection = state.source_window.source_index("Theta", local_projection)
+			projection = held[local_projection]
 			if self.params.gain_averaging:
 				weight = projection / total_count
 				gain = pre_gain * (1 - weight) + post_gain * weight
@@ -625,13 +627,12 @@ def prepare_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 	)
 	data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
 	projection_count = state.dataset.physical_shape.Theta
+	held = state.source_window.with_pad().int_iter("Theta")
 	assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
 	indices = assigned[np.unique(
 		np.linspace(0, len(assigned) - 1, stage.params.schedule_sample_count).astype(int),
 	)]
-	fractions = np.asarray([
-		state.source_window.source_index("Theta", int(index)) for index in indices
-	]) / max(projection_count - 1, 1)
+	fractions = np.asarray([held[int(index)] for index in indices]) / max(projection_count - 1, 1)
 	stage._dispatch_schedule_fit = calibrate_schedule(
 		np.stack([data[layout.point_index(Theta=int(index))] for index in indices]),
 		fractions, pre_gain, post_gain,

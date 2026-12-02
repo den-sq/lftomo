@@ -565,8 +565,9 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		data = np.asarray(state.working_array)
 		writes = self._window(state)
 		projections = []
+		held = state.source_window.with_pad().int_iter("Theta")
 		for local_index in state.work_indices("Theta"):
-			source_index = state.source_window.source_index("Theta", local_index)
+			source_index = held[local_index]
 			image = data[state.layout.point_index(
 				Theta=local_index, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 			)]

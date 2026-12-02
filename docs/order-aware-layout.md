@@ -289,8 +289,10 @@ parallelism. TomoPy's `remove_all_stripe` works this way internally.
 Each invocation retains the full working-buffer handle and held source window.
 Its `PipelineState.work_range` assigns packed buffer ordinals on the fan-out
 axis. Numerical views and matching scratch planes derive from that assignment;
-source positions derive through `TomoWindow.source_index`, including source
-offsets, sampling stride, and halo. The row view passed to `run_sinogram` is a
+`window.with_pad().int_iter(axis)` gives the source positions corresponding to
+`window.internal.with_pad().int_iter(axis)`, including source offsets, sampling
+stride, and halo. Collect the source iteration once before the loop and index
+it with the assigned packed ordinal. The row view passed to `run_sinogram` is a
 numerical boundary, not a separate source window. This contract also applies
 to serial execution and projection-local kernels.
 

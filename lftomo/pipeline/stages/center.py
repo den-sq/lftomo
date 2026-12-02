@@ -115,8 +115,9 @@ class ManualCenterStage(Stage):
 		writes = self._window(state)
 		assigned = state.assigned_range("Y")
 		indices = range(assigned.start.Y, assigned.stop.Y, assigned.step.Y)
+		held = state.source_window.with_pad().int_iter("Y")
 		rows = np.asarray([
-			state.source_window.source_index("Y", index)
+			held[index]
 			for index in writes.internal.int_iter("Y")
 			if index in indices
 		], dtype=np.float32)
@@ -195,7 +196,7 @@ class EntropyLocalCenterStage(Stage):
 			raise ValueError("center.entropy_local slice_index is outside the sinogram window")
 		current_start = data.shape[layout.axis_of("X")] / 2 if self.params.start is None else self.params.start
 		angles = _angles(state, data.shape[layout.axis_of("Theta")])
-		source_slice = writes.source_index("Y", index, include_padding=False)
+		source_slice = writes.int_iter("Y")[index]
 		sinogram = data[layout.point_index(Y=index)]
 		diagnostic_root = self._diagnostic_root(state) if self.params.diagnostic_images else None
 
