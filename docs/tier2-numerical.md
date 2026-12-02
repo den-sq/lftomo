@@ -24,18 +24,13 @@ builds cannot share a numerical comparison identity merely because both report
 TomoPy 1.15.3. Test gates, acceptance checks, and provenance all use
 `lftomo.pipeline.runtime.collect_libtomo_identity`.
 
-The harness bounds memory in three ways:
-
-- it reads only the selected rows plus the producer's recorded processing halo;
-- for projection-domain producers, it retains that row window in projection
-  order, reads and processes bounded Theta batches, and assembles them in a
-  temporary disk-backed array rather than materializing the full volume in RAM;
-- it crops away that halo before center finding and reconstruction;
-- it hashes files in 8 MiB blocks and computes comparison metrics in 256-row
-  image tiles; and
-- it caps producer-era process/core settings at two workers, which does not
-  change the algorithms but avoids replicating large buffers across 12–32
-  workers.
+The comparisons use the normal `run_reconstruction` planner and executor with
+selected rows and the producer's halo expressed by `TomoWindow`. AAA523 uses
+bounded Theta batches, the runner's direction-change intermediate, and one-row
+reconstruction windows. Generated TIFF slices are compared from a temporary
+directory; frozen references are never rewritten. Producer-era process/core
+settings remain capped at two workers. Hashing uses 8 MiB blocks and comparison
+metrics use 256-row image tiles.
 
 Each reference TIFF must first match its `recon.sha256` entry. Numerical output
 then passes only when all of these scale-independent conditions hold:
@@ -56,7 +51,8 @@ projection order; Fourier-wavelet stripe removal is applied one sinogram at a
 time without transposing the full array. Reconstruction receives only the ten
 selected rows. The reference runner defaults to four projections per batch;
 `LFTOMO_REFERENCE_THETA_BATCH` may tune that bounded batch size without changing
-the result, and `LFTOMO_TIER2_SCRATCH` selects the temporary-array filesystem.
+the result, and `LFTOMO_TIER2_SCRATCH` selects the filesystem for intermediate
+arrays and generated TIFFs.
 
 The 2026-07-14 mounted AAA523 validation used eight-projection batches and
 passed all 10 selected slices. NRMSE ranged from `0.00456` to `0.00499`, Pearson

@@ -159,7 +159,6 @@ class ExperimentLifecycle:
 			bundle.inputs,
 			root,
 			executor,
-			validator=getattr(executor, "validate", None),
 			identity_validator=getattr(executor, "validate_identity", None),
 			policy=bundle.run_policy,
 			path_resources=path_resources or PathResourceRequest.model_validate(

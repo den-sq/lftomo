@@ -167,7 +167,7 @@ def run(arm: str, shape: tuple[int, int, int], workers: int = 1,
 		started = time.perf_counter()
 		if arm == "bounded":
 			Pipeline(
-				stages, scan=_scan(shape[0]), initial_layout=ProjOrder,
+				stages, initial_layout=ProjOrder,
 				initial_domain=DataDomain.ATTENUATION, bounded_workers=workers,
 			).run(_state(projection, ProjOrder))
 			result = projection

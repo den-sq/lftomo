@@ -659,7 +659,7 @@ class Pipeline:
 	"""Sequential Pipeline over an ordered list of Stages."""
 
 	def __init__(self, stages: list[Stage], backend: Backend | None = None,
-			scan: Scan | None = None, validate: bool = True,
+			validate: bool = True,
 			validation_mode: str = "fragment",
 			initial_layout: type[Any] | None = None,
 			initial_domain: DataDomain | None = None,
@@ -691,22 +691,12 @@ class Pipeline:
 		self.execution_observer = execution_observer
 		self.checkpoint = checkpoint
 		self.plan = None
-		self._validated = False
-		if validate and scan is not None:
-			from lftomo.pipeline.validation import validate_pipeline
-
-			self.plan = validate_pipeline(
-				self.stages, scan, self.backend, mode=self.validation_mode,
-				initial_layout=self.initial_layout,
-				initial_domain=self.initial_domain,
-			)
-			self._validated = True
 
 	def run(self, state: PipelineState) -> PipelineState:
 		"""Run each Stage sequentially; individual Stages own concurrency."""
 
 		state.backend = self.backend
-		if self.validate and not self._validated:
+		if self.validate and self.plan is None:
 			from lftomo.pipeline.validation import validate_pipeline
 
 			self.plan = validate_pipeline(
@@ -722,7 +712,6 @@ class Pipeline:
 				dataset=state.dataset,
 				source_window=state.source_window,
 			)
-			self._validated = True
 		segments = () if self.plan is None else self.plan.segments
 		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
 		if not segments:

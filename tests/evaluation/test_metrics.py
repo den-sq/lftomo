@@ -195,7 +195,6 @@ def test_evaluation_stage_preserves_array_contract_and_emits_json_artifact(monke
 	state = _state(working, artifacts={"evaluation_reference": reference})
 	result = Pipeline(
 		[stage],
-		scan=state.scan,
 		initial_layout=ReconOrder,
 		initial_domain=DataDomain.RECON,
 	).run(state)

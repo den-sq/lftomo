@@ -160,7 +160,6 @@ def test_fused_process_span_returns_bounded_member_aggregates_once():
 		state = _state(working, storage=context.storage, executor=context.executor)
 		pipeline = Pipeline(
 			[_AddSinogramStage("test.first", 1), _AddSinogramStage("test.second", 2)],
-			scan=state.scan,
 			initial_layout=ProjOrder,
 			initial_domain=DataDomain.ATTENUATION,
 			execution_observer=events.append,

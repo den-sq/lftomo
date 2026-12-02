@@ -65,7 +65,7 @@ def test_valid_noop_pipeline_builds_for_numpy_and_dask_stub():
 	]
 
 	for backend in (NumpyBackend(), DaskStubBackend()):
-		pipeline = Pipeline(stages, backend=backend, scan=scan_config())
+		pipeline = Pipeline(stages, backend=backend, )
 		result = pipeline.run(state_for(backend))
 		assert result.backend.name == backend.name
 

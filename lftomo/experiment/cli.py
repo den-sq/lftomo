@@ -13,11 +13,10 @@ import click
 import numpy as np
 
 from lftomo.config import CALIBRATION_RESOLUTION_FIELDS, Recon
-from lftomo.pipeline import NumpyBackend, Pipeline, validate_pipeline
+from lftomo.pipeline import Pipeline
 from lftomo.pipeline.stages import create_stage, dispatch_for_stage
-from lftomo.pipeline.streaming import WindowConfig, _dataset_for_axis, _source_geometry
 from lftomo.review import CandidateReport, ExperimentCandidateResolver
-from lftomo.runner import ResolvedScan, resolve_scan, run_reconstruction
+from lftomo.runner import ResolvedScan, plan_run, resolve_scan, run_reconstruction
 from lftomo.util.window import TomoWindow
 
 from .models import (
@@ -152,7 +151,6 @@ class PipelineTrialExecutor:
 		self.prefix_cache_policy = prefix_cache_policy or PrefixCachePolicy()
 		self.prefix_executor = PrefixCachingPipelineExecutor(self.prefix_cache_policy)
 		self._prefix_decisions: dict[str, PrefixCacheDecision] = {}
-		self._source_metadata = None
 
 	@property
 	def scan_path(self) -> Path:
@@ -165,7 +163,6 @@ class PipelineTrialExecutor:
 
 		state = self.__dict__.copy()
 		state.pop("prefix_executor", None)
-		state["_source_metadata"] = None
 		return state
 
 	def __setstate__(self, state: dict[str, Any]) -> None:
@@ -195,14 +192,6 @@ class PipelineTrialExecutor:
 		)
 		return cls(config, scan_path, policy)
 
-	def validate(self, recon: Recon) -> None:
-		resolved = recon.model_copy(deep=True)
-		for stage in resolved.pipeline:
-			for name in CALIBRATION_RESOLUTION_FIELDS:
-				stage.params.pop(name, None)
-		stages = [create_stage(config) for config in resolved.pipeline]
-		validate_pipeline(stages, self.resolved_scan.scan, NumpyBackend(), mode="complete")
-
 	def _window_recon(self, identity, window_id: str, window: TomoWindow, output_root: Path) -> Recon:
 		recon = identity.resolved_recon.model_copy(deep=True)
 		read = next((stage for stage in recon.pipeline if stage.kind == "read"), None)
@@ -226,26 +215,13 @@ class PipelineTrialExecutor:
 			recon.output_path = output_root / "output"
 		return recon
 
-	def validate_identity(self, identity) -> None:
+	def validate_identity(self, identity, output_root: Path) -> None:
 		for window_id, window in identity.fidelity.windows.items():
-			recon = self._window_recon(identity, window_id, window, Path("validation") / window_id)
-			for stage in recon.pipeline:
-				for name in CALIBRATION_RESOLUTION_FIELDS:
-					stage.params.pop(name, None)
-			stages = [create_stage(config) for config in recon.pipeline]
-			selected = window.with_pad(["Y"])
-			if self._source_metadata is None:
-				self._source_metadata, _ = _source_geometry(stages, self.resolved_scan.scan, selected)
-			config = WindowConfig()
-			dataset = _dataset_for_axis(
-				stages, self.resolved_scan.scan, config, self._source_metadata, selected, config.axis,
-			)
-			validate_pipeline(
-				stages, self.resolved_scan.scan, NumpyBackend(), mode="complete",
-				dataset=dataset, source_window=next(iter(dataset)),
-				enable_aliasing=recon.buffer_aliasing,
-				enable_engine_aliasing=recon.tomopy_input_aliasing,
-				workers=recon.process_workers or min(4, os.cpu_count() or 1),
+			window_root = output_root / "windows" / window_id
+			recon = self._window_recon(identity, window_id, window, window_root)
+			plan_run(
+				recon, self.resolved_scan, pipeline_root=window_root,
+				source_window=window.with_pad(["Y"]), whole_selection=True,
 			)
 
 	@staticmethod
@@ -387,7 +363,7 @@ class PipelineTrialExecutor:
 				decision = self._prefix_decisions.get(
 					self._prefix_candidate_id(identity, window_id)
 				)
-			def execute_state(state, stages, configs, *, _decision=decision):
+			def execute_state(state, stages, configs, plan, *, _decision=decision):
 				observer = self._execution_observer(configs)
 				if _decision is not None and _decision.action == "cache":
 					result, event = self.prefix_executor.execute(
@@ -395,7 +371,7 @@ class PipelineTrialExecutor:
 						state,
 						stages,
 						configs,
-						runtime_identity=self._prefix_runtime_identity(identity),
+						plan=plan, runtime_identity=self._prefix_runtime_identity(identity),
 						execution_observer=observer,
 						cache_build_execution_observer=self._execution_observer(
 							configs, cache_state="cache_build",
@@ -410,22 +386,19 @@ class PipelineTrialExecutor:
 					)
 					result.artifacts["prefix_cache"] = event.model_dump(mode="json")
 					return result
-				return Pipeline(
+				pipeline = Pipeline(
 					list(stages),
 					backend=state.backend,
 					validation_mode="complete",
 					execution_observer=observer,
 					checkpoint=None if context is None else context.checkpoint,
-				).run(state)
-			if context is None and (decision is None or decision.action != "cache"):
-				result = run_reconstruction(
-					pipeline_path, self.resolved_scan, source_window=window.with_pad(["Y"]),
-				)[0]
-			else:
-				result = run_reconstruction(
-					pipeline_path, self.resolved_scan, state_executor=execute_state,
-					source_window=window.with_pad(["Y"]),
-				)[0]
+				)
+				pipeline.plan = plan
+				return pipeline.run(state)
+			result = run_reconstruction(
+				pipeline_path, self.resolved_scan, state_executor=execute_state,
+				source_window=window.with_pad(["Y"]),
+			)[0]
 			window_artifacts = dict(result.artifacts)
 			raw_previews = window_artifacts.pop("preview_images", {})
 			artifact = window_artifacts.get("metrics", {})
@@ -564,7 +537,6 @@ def _runner(
 		build_experiment_inputs(resolved_scan, environment=runtime_report.environment),
 		root,
 		executor,
-		validator=executor.validate,
 		identity_validator=executor.validate_identity,
 		policy=ExperimentRunPolicy(
 			override_limits=override_limits,

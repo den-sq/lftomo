@@ -1145,19 +1145,19 @@ def test_cli_dry_run_exposes_real_prefix_plan_without_creating_scratch(tmp_path,
 
 	loaded_scans, validated_scans = [], []
 	load = reconstruction_runner.load_scan
-	validate = cli.validate_pipeline
+	validate = cli.plan_run
 
 	def record_load(path):
 		loaded = load(path)
 		loaded_scans.append(loaded[0])
 		return loaded
 
-	def record_validation(stages, scan, *args, **kwargs):
-		validated_scans.append(scan)
-		return validate(stages, scan, *args, **kwargs)
+	def record_validation(recon, resolved_scan, *args, **kwargs):
+		validated_scans.append(resolved_scan.scan)
+		return validate(recon, resolved_scan, *args, **kwargs)
 
 	monkeypatch.setattr(reconstruction_runner, "load_scan", record_load)
-	monkeypatch.setattr(cli, "validate_pipeline", record_validation)
+	monkeypatch.setattr(cli, "plan_run", record_validation)
 
 	tifffile.imwrite(tmp_path / "projections", shape=(8, 3, 16), dtype=np.uint16, photometric="minisblack")
 	scan_document = scan().model_dump(mode="json")
