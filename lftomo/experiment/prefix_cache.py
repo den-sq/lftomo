@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
-from dataclasses import dataclass, is_dataclass
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 import fcntl
@@ -32,6 +32,7 @@ from lftomo.pipeline import (
 	StageObserver,
 )
 from lftomo.pipeline.domains import DataDomain
+from lftomo.pipeline.planning import PipelinePlan
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, TypedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.shapes import DataRange, DataShape, Interval
@@ -554,10 +555,11 @@ def _run_stages(
 	*,
 	execution_observer: ExecutionSpanObserver | None = None,
 	stage_index_offset: int = 0,
+	plan: PipelinePlan | None = None,
 ) -> PipelineState:
 	if not stages:
 		return state
-	return Pipeline(
+	pipeline = Pipeline(
 		list(stages),
 		backend=state.backend,
 		validation_mode="fragment",
@@ -567,7 +569,20 @@ def _run_stages(
 		execution_observer=execution_observer,
 		stage_indices=tuple(range(stage_index_offset, stage_index_offset + len(stages))),
 		checkpoint=checkpoint,
-	).run(state)
+	)
+	if plan is not None:
+		start, stop = stage_index_offset, stage_index_offset + len(stages)
+		pipeline.plan = plan if (start, stop) == (0, len(plan.steps)) else replace(
+			plan,
+			steps=tuple(replace(step, index=step.index - start) for step in plan.steps[start:stop]),
+			segments=tuple(replace(
+				segment, start=max(start, segment.start) - start, stop=min(stop, segment.stop) - start,
+				stage_names=segment.stage_names[max(start - segment.start, 0):min(stop, segment.stop) - segment.start],
+			) for segment in plan.segments if segment.start < stop and start < segment.stop),
+			allocation_schedule=tuple(replace(event, stage_index=event.stage_index - start)
+				for event in plan.allocation_schedule if start <= event.stage_index < stop),
+		)
+	return pipeline.run(state)
 
 
 def _clone_initial_state(state: PipelineState) -> PipelineState:
@@ -1031,6 +1046,7 @@ class PrefixCacheStore:
 		configs: Sequence[StageConfig],
 		*,
 		runtime_identity: Any,
+		plan: PipelinePlan | None = None,
 		observer: StageObserver | None = None,
 		execution_observer: ExecutionSpanObserver | None = None,
 		cache_build_execution_observer: ExecutionSpanObserver | None = None,
@@ -1054,6 +1070,7 @@ class PrefixCacheStore:
 			))
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
@@ -1066,6 +1083,7 @@ class PrefixCacheStore:
 			))
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
@@ -1086,6 +1104,7 @@ class PrefixCacheStore:
 			))
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
@@ -1122,6 +1141,7 @@ class PrefixCacheStore:
 			))
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
@@ -1165,6 +1185,7 @@ class PrefixCacheStore:
 					):
 						built = _run_stages(
 							_clone_initial_state(state), prefix_stages, observer, checkpoint,
+							plan=plan,
 							execution_observer=(
 								cache_build_execution_observer or execution_observer
 							),
@@ -1197,6 +1218,7 @@ class PrefixCacheStore:
 			))
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
@@ -1206,6 +1228,7 @@ class PrefixCacheStore:
 			):
 				check = _run_stages(
 					_clone_initial_state(state), prefix_stages, observer, checkpoint,
+					plan=plan,
 					execution_observer=(
 						cache_verify_execution_observer or execution_observer
 					),
@@ -1240,6 +1263,7 @@ class PrefixCacheStore:
 				))
 				return _run_stages(
 					check, suffix_stages, observer, checkpoint,
+					plan=plan,
 					execution_observer=execution_observer,
 					stage_index_offset=decision.stage_count,
 				), event
@@ -1263,6 +1287,7 @@ class PrefixCacheStore:
 		))
 		return _run_stages(
 			fork, suffix_stages, observer, checkpoint,
+			plan=plan,
 			execution_observer=execution_observer,
 			stage_index_offset=decision.stage_count,
 		), event
@@ -1289,6 +1314,7 @@ class PrefixCachingPipelineExecutor:
 		configs: Sequence[StageConfig],
 		*,
 		runtime_identity: Any,
+		plan: PipelinePlan | None = None,
 		observer: StageObserver | None = None,
 		execution_observer: ExecutionSpanObserver | None = None,
 		cache_build_execution_observer: ExecutionSpanObserver | None = None,
@@ -1307,11 +1333,12 @@ class PrefixCachingPipelineExecutor:
 				cache_observer(event)
 			result = _run_stages(
 				state, stages, observer, checkpoint,
+				plan=plan,
 				execution_observer=execution_observer,
 			)
 			return result, event
 		return self.store.execute(
-			decision, state, stages, configs, runtime_identity=runtime_identity,
+			decision, state, stages, configs, runtime_identity=runtime_identity, plan=plan,
 			observer=observer,
 			execution_observer=execution_observer,
 			cache_build_execution_observer=cache_build_execution_observer,

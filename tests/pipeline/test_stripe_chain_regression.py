@@ -65,7 +65,6 @@ def _state(array: np.ndarray, layout: type, **geometry) -> PipelineState:
 def _pipeline(stages, layout, *, workers=1):
 	return Pipeline(
 		stages,
-		scan=_scan(32),
 		initial_layout=layout,
 		initial_domain=DataDomain.ATTENUATION,
 		bounded_workers=workers,
@@ -228,7 +227,7 @@ def _managed_vo_chain(workers: int):
 			y_start=7, physical_y=11,
 		)
 		result = Pipeline(
-			stages, scan=scan, initial_layout=ProjOrder,
+			stages, initial_layout=ProjOrder,
 			initial_domain=DataDomain.ATTENUATION, bounded_workers=workers,
 		).run(state)
 		return (

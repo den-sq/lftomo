@@ -12,6 +12,7 @@ from lftomo.pipeline import (
 	Pipeline,
 	Stage,
 	StageContract,
+	validate_pipeline,
 )
 from lftomo.pipeline.stages import VoDeadStripeStage, VoSortStripeStage
 from lftomo.pipeline.execution import run_bounded_sinogram_segment
@@ -77,7 +78,7 @@ class BarrierStage(Stage):
 
 def pipeline(stages, workers=1):
 	return Pipeline(
-		stages, scan=scan_config(), initial_layout=ProjOrder,
+		stages, initial_layout=ProjOrder,
 		initial_domain=DataDomain.ATTENUATION, bounded_workers=workers,
 	)
 
@@ -89,7 +90,7 @@ def test_planner_groups_adjacent_bounded_stages_and_stops_at_barrier():
 		BarrierStage(),
 		AddSinogramStage("third", 3),
 	]
-	plan = pipeline(stages).plan
+	plan = validate_pipeline(stages, scan_config(), initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION)
 
 	assert [(item.start, item.stop, item.kind) for item in plan.segments] == [
 		(0, 2, ExecutionKind.BOUNDED_SINOGRAM),
@@ -151,11 +152,11 @@ def test_real_vo_chain_matches_contiguous_sinogram_execution():
 	]
 
 	Pipeline(
-		stages_sino, scan=scan_config(24), initial_layout=SinoOrder,
+		stages_sino, initial_layout=SinoOrder,
 		initial_domain=DataDomain.ATTENUATION,
 	).run(state(sino, SinoOrder))
 	proj_pipeline = Pipeline(
-		stages_proj, scan=scan_config(24), initial_layout=ProjOrder,
+		stages_proj, initial_layout=ProjOrder,
 		initial_domain=DataDomain.ATTENUATION,
 	)
 	proj_pipeline.run(state(projection, ProjOrder))

@@ -211,7 +211,6 @@ def _lifecycle(
 		),
 		tmp_path / result_name,
 		executor,
-		validator=executor.validate,
 		identity_validator=executor.validate_identity,
 	)
 	return ExperimentLifecycle(runner), executor

@@ -67,7 +67,7 @@ from lftomo.util.window import TomoDataSet, TomoWindow
 
 
 PipelineStateExecutor = Callable[
-	[PipelineState, tuple[Stage, ...], tuple[StageConfig, ...]],
+	[PipelineState, tuple[Stage, ...], tuple[StageConfig, ...], PipelinePlan],
 	PipelineState,
 ]
 
@@ -440,21 +440,6 @@ def resolve_calibration(
 	)
 
 
-def _resolve_flat_fields(scan: Scan, recon: Recon, source_window: TomoWindow) -> None:
-	"""Retain the private reference-generation compatibility path.
-
-	Reference archives predate separate scan/pipeline roots and keep legacy map
-	paths beside their projection source. New callers should use
-	:func:`resolve_calibration` and pass both roots explicitly.
-	"""
-
-	root = Path(scan.projections.path).parent
-	resolve_calibration(
-		scan, recon, source_window=source_window,
-		pipeline_root=root, scan_root=root,
-	)
-
-
 def _estimated_output_bytes(recon: Recon, dataset: TomoDataSet) -> int:
 	"""Estimate float32 reconstructed-volume output without reading projection data."""
 
@@ -547,7 +532,6 @@ def _planned_pipeline(
 		stage_indices=tuple(range(stage_index_offset, stage_index_offset + len(stages))),
 	)
 	pipeline.plan = plan
-	pipeline._validated = True
 	return pipeline
 
 
@@ -926,23 +910,15 @@ def _plan_intermediate_storage(
 	return result
 
 
-def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | ResolvedScan,
-			output_path: str | Path | None = None, backend: Backend | None = None, *,
+def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
+			backend: Backend | None = None, *, pipeline_root: str | Path = ".",
 			calibration_bundle: CalibrationBundleRef | None = None,
 			verify_calibration_hashes: bool = True,
-			state_executor: PipelineStateExecutor | None = None,
-			stage_observer: StageObserver | None = None,
-			execution_observer: ExecutionSpanObserver | None = None,
 			window_config: WindowConfig | None = None,
-			source_window: TomoWindow | None = None) -> list[RunResult]:
-	"""Execute runs, optionally using a canonical window instead of read bounds."""
-	recon, resolved_pipeline_path = load_recon(pipeline_path)
+			source_window: TomoWindow | None = None, whole_selection: bool = False):
+	"""Resolve and validate every candidate before execution; return plans and workers."""
 	resolved_scan = resolve_scan(scan_path)
 	scan = resolved_scan.scan
-	if output_path is not None:
-		recon.output_path = Path(output_path).resolve()
-	elif recon.output_path is not None and not recon.output_path.is_absolute():
-		recon.output_path = (Path.cwd() / recon.output_path).resolve()
 	backend = backend or NumpyBackend()
 	window_config = window_config or WindowConfig()
 	runs = expand_recon_sweeps(recon)
@@ -968,7 +944,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		# Candidates may add metadata keys but must treat shared detector-sized
 		# arrays as immutable. Copy only the mapping.
 		run_scan.metadata = dict(scan.metadata)
-		if state_executor is None:
+		if not whole_selection:
 			segments = resolve_streaming_segments(
 				planning_stages, run_scan, window_config, source_window=source_window,
 			)
@@ -996,13 +972,12 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 			"or raise the configured limit explicitly"
 		)
 	prepared = []
-	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
 			source_window=segments[0].dataset.full_window(),
-			pipeline_root=resolved_pipeline_path.parent,
+			pipeline_root=pipeline_root,
 			scan_root=resolved_scan.path.parent,
 			seeded_bundle=calibration_bundle,
 			verify_hashes=verify_calibration_hashes,
@@ -1095,6 +1070,34 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,
 			tuple(resolved_segments), tuple(buffer_plans),
 		))
+	return prepared, workers
+
+
+def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | ResolvedScan,
+			output_path: str | Path | None = None, backend: Backend | None = None, *,
+			calibration_bundle: CalibrationBundleRef | None = None,
+			verify_calibration_hashes: bool = True,
+			state_executor: PipelineStateExecutor | None = None,
+			stage_observer: StageObserver | None = None,
+			execution_observer: ExecutionSpanObserver | None = None,
+			window_config: WindowConfig | None = None,
+			source_window: TomoWindow | None = None) -> list[RunResult]:
+	"""Execute runs, optionally using a canonical window instead of read bounds."""
+	recon, resolved_pipeline_path = load_recon(pipeline_path)
+	resolved_scan = resolve_scan(scan_path)
+	if output_path is not None:
+		recon.output_path = Path(output_path).resolve()
+	elif recon.output_path is not None and not recon.output_path.is_absolute():
+		recon.output_path = (Path.cwd() / recon.output_path).resolve()
+	backend = backend or NumpyBackend()
+	window_config = window_config or WindowConfig()
+	prepared, workers = plan_run(
+		recon, resolved_scan, backend, pipeline_root=resolved_pipeline_path.parent,
+		calibration_bundle=calibration_bundle, verify_calibration_hashes=verify_calibration_hashes,
+		window_config=window_config, source_window=source_window,
+		whole_selection=state_executor is not None,
+	)
+	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	libtomo = collect_libtomo_identity()
 	results = []
 	for (
@@ -1142,7 +1145,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 					dataset=dataset,
 					source_window=next(iter(dataset)),
 				)
-				state = state_executor(state, tuple(stages), tuple(concrete.pipeline))
+				state = state_executor(state, tuple(stages), tuple(concrete.pipeline), buffer_plans[0])
 				# Experiment-managed arrays belong to the run context. Do not return
 				# handles after its manager has shut down; only durable/ordinary
 				# artifacts cross the trial boundary.

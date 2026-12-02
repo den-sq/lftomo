@@ -221,7 +221,7 @@ def run(
 			source_window=TomoWindow.from_bounds(working.shape, dtype=working.dtype),
 		)
 		pipeline = Pipeline(
-			stages, scan=scan,
+			stages,
 			initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION,
 			bounded_workers=workers,
 		)

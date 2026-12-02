@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
@@ -14,21 +14,13 @@ import numpy as np
 import tifffile as tf
 import yaml
 
-from lftomo.pipeline import (
-	DataDomain,
-	NumpyBackend,
-	PipelineRunContext,
-	PipelineState,
-	resolve_streaming_plan,
-	validate_pipeline,
-)
+from lftomo.config import StageConfig
+from lftomo.pipeline import WindowConfig
 from lftomo.pipeline.runtime import tomopy_numpy_incompatible
-from lftomo.pipeline.stages import create_stage
-from lftomo.runner import _resolve_flat_fields, load_recon, load_scan
-from lftomo.storage import LocalArray
+from lftomo.runner import ResolvedScan, _LEGACY_COMPONENTS, _resolve_path, load_recon, load_scan, run_reconstruction
 from lftomo.util.converter import CONVERTER
-from lftomo.util.shapes import ChunkGrid, Interval, ProjOrder, Theta, Y
-from lftomo.util.window import TomoDataSet
+from lftomo.util.shapes import ChunkGrid, Interval, Y
+from lftomo.util.window import TomoWindow
 
 
 class ReferenceNotReproducible(RuntimeError):
@@ -233,81 +225,9 @@ def aligned_producer_window(selected: list[int] | tuple[int, ...], row_count: in
 	return Y.interval(window_start, window_stop), Y.interval(core_start, core_stop)
 
 
-def _run_phase_contrast_projection_order(
-		scan, recon, dataset: TomoDataSet, stages,
-		selected: list[int], theta_batch_size: int,
-) -> np.ndarray:
-	"""Execute AAA523 in bounded Theta batches backed by a projection-order memmap."""
-	if theta_batch_size < 1:
-		raise ValueError("Theta batch size must be positive")
-	configs = [config for config in recon.pipeline if config.kind != "write"]
-	source_window = dataset.full_window()
-	validate_pipeline(
-		stages, scan, NumpyBackend(),
-		dataset=dataset, source_window=source_window,
-	)
-	stripe_index = next(
-		(index for index, config in enumerate(configs) if config.kind == "stripe")
-	)
-	read_stage = stages[0]
-	if configs[0].kind != "read":
-		raise ValueError("phase-contrast pipeline must begin with a read Stage")
-	pre_stages = stages[1:stripe_index]
-	stripe_stage = stages[stripe_index]
-	post_stages = stages[stripe_index + 1:]
-	projection_count = scan.n_projections
-	y = source_window.axis_slice("Y")
-
-	scratch_root = Path(os.environ.get("LFTOMO_TIER2_SCRATCH", gettempdir()))
-	scratch_root.mkdir(parents=True, exist_ok=True)
-	with TemporaryDirectory(prefix=".lftomo-reference-", dir=scratch_root) as temporary:
-		volume = None
-		for theta_start in range(0, projection_count, theta_batch_size):
-			theta_stop = min(theta_start + theta_batch_size, projection_count)
-			window = source_window.rescope(
-				pos=Theta(theta_start), shape=Theta(theta_stop - theta_start),
-			)
-			with PipelineRunContext() as run_context:
-				state = PipelineState(
-					working_array=np.empty((0,), dtype=np.float32), scan=scan, recon=recon,
-					backend=NumpyBackend(), storage=run_context.storage,
-					dataset=dataset, source_window=window,
-				)
-				state = read_stage.run(state)
-				for stage in pre_stages:
-					state = stage.run(state)
-				batch = np.asarray(state.working_array).astype(np.float32, copy=True)
-			if volume is None:
-				shape = (projection_count, batch.shape[1], batch.shape[2])
-				volume = np.memmap(
-					Path(temporary) / "projection-order.float32", mode="w+",
-					dtype=np.float32, shape=shape,
-				)
-			volume[theta_start:theta_stop] = batch
-			volume.flush()
-
-		if volume is None:
-			raise ValueError("phase-contrast input contains no projections")
-		state = PipelineState(
-			working_array=LocalArray(volume, ProjOrder(*volume.shape)),
-			scan=scan, recon=recon, backend=NumpyBackend(),
-			domain=DataDomain.ATTENUATION,
-			dataset=dataset,
-			source_window=source_window,
-		)
-		state = stripe_stage.run(state)
-		volume.flush()
-		local_start = min(selected) - y.start
-		local_stop = max(selected) - y.start + 1
-		cropped = volume[:, local_start:local_stop, :]
-		state = state.with_array(LocalArray(cropped, ProjOrder(*cropped.shape)))
-		for stage in post_stages:
-			state = stage.run(state)
-		return np.asarray(state.working_array).astype(np.float32, copy=True)
-
-
 def _cap_parallelism(recon, workers: int = 2) -> None:
 	"""Avoid multiplying large row windows across producer-era worker counts."""
+	recon.process_workers = min(recon.process_workers or workers, workers)
 	for stage in recon.pipeline:
 		if isinstance(stage.params.get("processes"), int):
 			stage.params["processes"] = min(stage.params["processes"], workers)
@@ -347,7 +267,7 @@ def run_reference_archive(root: str | Path, producer: str,
 	except KeyError as error:
 		raise ValueError(f"no canonical template registered for producer {producer!r}") from error
 	recon, pipeline_path = load_recon(template)
-	scan, _ = load_scan(root / "scan.yaml")
+	scan, scan_path = load_scan(root / "scan.yaml")
 	_cap_parallelism(recon)
 	if producer == "phase_contrast":
 		read = next(config for config in recon.pipeline if config.kind == "read")
@@ -358,7 +278,7 @@ def run_reference_archive(root: str | Path, producer: str,
 		)
 		for config in recon.pipeline:
 			if config.kind == "geometry" and config.algorithm == "affine_skew":
-				config.params["center_y_px"] = -window.start.Y
+				config.params["center_y_px"] = -min(selected)
 	else:
 		halo = _processing_halo(recon)
 		window = Y.interval(
@@ -370,94 +290,66 @@ def run_reference_archive(root: str | Path, producer: str,
 			if config.kind == "read":
 				config.params["order"] = "sinogram"
 
-	configs = [config for config in recon.pipeline if config.kind != "write"]
-	stages = [create_stage(config) for config in configs]
-	dataset = resolve_streaming_plan(stages, scan)
-	window_length = window.length.Y
-	dataset = dataset.rescope(
-		pos=Y(window.start.Y), shape=Y(window_length),
+	source_window = TomoWindow.from_bounds(
+		scan.projection_shape(), y=(min(selected), max(selected) + 1),
+		halo=(min(selected) - window.start.Y, window.stop.Y - max(selected) - 1),
 	)
-	source_window = dataset.full_window()
-	_resolve_flat_fields(scan, recon, source_window)
-	for stage, config in zip(stages, configs, strict=True):
-		if config.kind == "read":
-			# Calibration resolution disables embedded fields after planning.
-			stage.params = stage.Params.model_validate(config.params)
-			stage.contract = replace(
-				type(stage).contract_for(stage.params), required_pad=stage.contract.required_pad,
-			)
-
-	if producer == "phase_contrast":
-		batch_size = theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))
-		generated = _run_phase_contrast_projection_order(
-			scan, recon, dataset, stages, selected, batch_size,
+	# Archives locate their legacy maps beside the projection source. Resolve
+	# those paths before writing the executable configuration to scratch.
+	for config in recon.pipeline:
+		if config.kind == "normalize":
+			for name in _LEGACY_COMPONENTS:
+				if config.params.get(name) is not None:
+					config.params[name] = str(_resolve_path(config.params[name], Path(scan.projections.path).parent))
+	recon.pipeline = [config for config in recon.pipeline if config.kind != "write"] + [
+		StageConfig(kind="write", algorithm="tiff_slices", params={"naming_template": "rec_{slice:05d}.tif"}),
+	]
+	batch_size = (theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))) if producer == "phase_contrast" else None
+	layout = "projection" if producer == "phase_contrast" else "sinogram"
+	scratch_root = Path(os.environ.get("LFTOMO_TIER2_SCRATCH", gettempdir()))
+	scratch_root.mkdir(parents=True, exist_ok=True)
+	with TemporaryDirectory(prefix=".lftomo-reference-", dir=scratch_root) as temporary:
+		output = Path(temporary) / "recon"
+		resolved_pipeline = Path(temporary) / "pipeline.yaml"
+		resolved_pipeline.write_text(recon.to_yaml(), encoding="utf-8")
+		run_reconstruction(
+			resolved_pipeline, ResolvedScan(scan, scan_path), output,
+			source_window=source_window,
+			window_config=WindowConfig(
+				axis="Theta" if batch_size is not None else "Y", theta=batch_size,
+				rows=1 if batch_size is not None else None, intermediate_root=scratch_root,
+			),
 		)
-		layout = "projection"
-	else:
-		validate_pipeline(
-			stages, scan, NumpyBackend(),
-			dataset=dataset, source_window=source_window,
+		tolerance = tolerance or NumericalTolerance()
+		manifest = checksum_manifest(archive / "recon.sha256")
+		comparisons = []
+		for slice_index in selected:
+			reference_path = _reference_file(archive, slice_index)
+			relative = str(reference_path.relative_to(archive))
+			expected_digest = manifest.get(relative)
+			if expected_digest is None:
+				raise ValueError(f"reference checksum missing for {relative}")
+			digest = sha256_file(reference_path)
+			if digest != expected_digest:
+				raise ValueError(f"reference checksum mismatch for {relative}")
+			comparison = compare_slice(tf.memmap(output / f"rec_{slice_index:05d}.tif", mode="r"), reference_path, tolerance)
+			comparisons.append(SliceComparison(
+				slice=slice_index,
+				file=comparison.file,
+				sha256=digest,
+				nrmse=comparison.nrmse,
+				correlation=comparison.correlation,
+				normalized_bias=comparison.normalized_bias,
+				passed=comparison.passed,
+			))
+		return ReferenceReport(
+			dataset=str(metadata["dataset"]),
+			producer=producer,
+			pipeline=str(pipeline_path),
+			window=window,
+			core_window=core_window,
+			layout=layout,
+			theta_batch_size=batch_size,
+			tolerance=tolerance,
+			comparisons=tuple(comparisons),
 		)
-		with PipelineRunContext() as run_context:
-			state = PipelineState(
-				working_array=np.empty((0,), dtype=np.float32),
-				scan=scan,
-				recon=recon,
-				backend=NumpyBackend(),
-				storage=run_context.storage,
-				dataset=dataset,
-				source_window=source_window,
-			)
-			cropped = False
-			for config, stage in zip(configs, stages, strict=True):
-				if not cropped and config.kind in {"center", "recon"}:
-					start = min(selected) - window.start.Y
-					stop = max(selected) - window.start.Y + 1
-					values = np.asarray(state.working_array)[start:stop].copy()
-					shape = type(state.working_array.shape)(**{
-						**state.working_array.shape.as_dict(), "Y": stop - start,
-					})
-					state = state.with_array(LocalArray(values, shape))
-					cropped = True
-				state = stage.run(state)
-			if not cropped:
-				raise ValueError("canonical pipeline has no reconstruction boundary")
-			generated = np.asarray(state.working_array).copy()
-		layout = "sinogram"
-		batch_size = None
-	if generated.shape[0] != len(selected):
-		raise ValueError(f"reconstruction returned {generated.shape[0]} rows for {len(selected)} selected rows")
-
-	tolerance = tolerance or NumericalTolerance()
-	manifest = checksum_manifest(archive / "recon.sha256")
-	comparisons = []
-	for local_index, slice_index in enumerate(selected):
-		reference_path = _reference_file(archive, slice_index)
-		relative = str(reference_path.relative_to(archive))
-		expected_digest = manifest.get(relative)
-		if expected_digest is None:
-			raise ValueError(f"reference checksum missing for {relative}")
-		digest = sha256_file(reference_path)
-		if digest != expected_digest:
-			raise ValueError(f"reference checksum mismatch for {relative}")
-		comparison = compare_slice(generated[local_index], reference_path, tolerance)
-		comparisons.append(SliceComparison(
-			slice=slice_index,
-			file=comparison.file,
-			sha256=digest,
-			nrmse=comparison.nrmse,
-			correlation=comparison.correlation,
-			normalized_bias=comparison.normalized_bias,
-			passed=comparison.passed,
-		))
-	return ReferenceReport(
-		dataset=str(metadata["dataset"]),
-		producer=producer,
-		pipeline=str(pipeline_path),
-		window=window,
-		core_window=core_window,
-		layout=layout,
-		theta_batch_size=batch_size,
-		tolerance=tolerance,
-		comparisons=tuple(comparisons),
-	)

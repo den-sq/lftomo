@@ -971,7 +971,6 @@ def _run_experiment(
 		build_experiment_inputs(scan_path),
 		result_root,
 		executor,
-		validator=executor.validate,
 		identity_validator=executor.validate_identity,
 		policy=ExperimentRunPolicy(failure="fail_fast"),
 		path_resources=path_resources,
