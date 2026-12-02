@@ -51,7 +51,7 @@ def test_skew_stage_rotates_each_projection(monkeypatch):
 
 	assert STAGE_REGISTRY["geometry.affine_skew"] is SkewCorrectStage
 	assert len(calls) == 3
-	assert calls[0][0] == ((3, 2), 0.25, 1.0)
+	assert calls[0][0] == ((3, 0), 0.25, 1.0)
 	assert calls[0][1] == (6, 4)
 	np.testing.assert_array_equal(result.working_array, 2)
 

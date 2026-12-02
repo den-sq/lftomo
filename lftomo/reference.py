@@ -276,9 +276,6 @@ def run_reference_archive(root: str | Path, producer: str,
 		window, core_window = aligned_producer_window(
 			selected, scan.detector.projection_shape().Y, chunk_size, overlap,
 		)
-		for config in recon.pipeline:
-			if config.kind == "geometry" and config.algorithm == "affine_skew":
-				config.params["center_y_px"] = -min(selected)
 	else:
 		halo = _processing_halo(recon)
 		window = Y.interval(

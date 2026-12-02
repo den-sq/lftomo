@@ -97,7 +97,7 @@ def transform_affine_projection(
 		center = (
 			(image.shape[1] / 2 if stage.params.center_px is None else stage.params.center_px)
 			+ left_padding,
-			row_count / 2 if stage.params.center_y_px is None else stage.params.center_y_px,
+			-reads.pos.Y,
 		)
 		matrix = cv2.getRotationMatrix2D(center, stage.params.skew_degrees, 1.0)
 		try:
@@ -145,7 +145,6 @@ class SkewCorrectStage(Stage):
 		center_px: float | None = None
 		interpolation: Literal["nearest", "linear", "cubic", "lanczos"] = "cubic"
 		enabled: bool = True
-		center_y_px: float | None = None
 
 		@model_validator(mode="before")
 		@classmethod
@@ -176,7 +175,7 @@ class SkewCorrectStage(Stage):
 		width = writes.internal.shape.X
 		center = (
 			width / 2 if self.params.center_px is None else self.params.center_px,
-			height / 2 if self.params.center_y_px is None else self.params.center_y_px,
+			-writes.pos.Y,
 		)
 		matrix = cv2.getRotationMatrix2D(center, self.params.degrees, 1.0)
 		for projection in state.work_indices("Theta"):
@@ -275,7 +274,6 @@ class AffineSkewMovementStage(Stage):
 		transition_to: Literal["projection", "sinogram"] | None = None
 		pad_x: int = Field(default=0, ge=0)
 		pad_mode: Literal["edge", "constant", "reflect", "symmetric"] = "edge"
-		center_y_px: float | None = None
 
 		@model_validator(mode="before")
 		@classmethod
@@ -335,7 +333,7 @@ class AffineSkewMovementStage(Stage):
 			)
 			skew = SkewCorrectStage(
 				degrees=self.params.skew_degrees, center_px=self.params.center_px,
-				center_y_px=self.params.center_y_px, interpolation=self.params.interpolation,
+				interpolation=self.params.interpolation,
 			)
 			for stage in (movement, skew):
 				stage.contract = replace(stage.contract, required_pad=replace(
