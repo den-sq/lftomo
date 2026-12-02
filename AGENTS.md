@@ -36,8 +36,8 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   worked chain of Stages. Make that window where it is used, and do not store it.
 - Index a buffer only with `internal`. Scan rows are not buffer rows.
 - A Stage reads only the rows the Stage before it wrote. It does not read every row the buffer holds.
-- `packed_index` finds a window's rows in an array that holds the whole selection of a run. It has three
-  call sites, listed on the page. Ask the owner before adding one. Do not use it on a window's own buffer.
+- `packed_index` finds a window's rows in an array that holds the whole selection of a run. It has four
+  places, listed on the page. Ask the owner before adding one. Do not use it on a window's own buffer.
 - A Stage always has a window. Do not write a path for `source_window is None`.
 - Do not make a second window, `DataRef` or range for the same region. Do not store or pass copies of start,
   stop, pad, shape or offset numbers, pass the window.
@@ -45,7 +45,6 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   `DataShape` or `PipelineState` unless the issue quotes the owner asking for that name.
   `tests/util/test_window_surface.py` pins the list.
 - Loop bounds and scratch sizes come from the window, not from the shape of the buffer.
-- The page marks the rules that are decided and not built yet. Build one only in an issue that quotes it.
 - Use the names in the code. If the window cannot give you what you need, stop and ask the owner.
 
 ### Managed storage and work planes
