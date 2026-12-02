@@ -375,6 +375,9 @@ class TomoWindowIter(TFIter):
 		pad_before, pad_after = _resolved_padding(
 			pos, winshape, self.pad_before, self.pad_after, self.physical_shape,
 		)
+		if "Y" in self.pad_before.names:
+			pad_before = replace(pad_before, Y=self.pad_before.Y)
+			pad_after = replace(pad_after, Y=self.pad_after.Y)
 		return TomoWindow(winshape, pad_before, pos, self.substep, self.dtype, self.work_dtype,
 						pad_after=pad_after)
 
@@ -503,7 +506,7 @@ class TomoDataSet(DataRef):
 
 	def iter_with(self, *, wsize: DataShape = None, substep: DataShape = None,
 					pad: DataShape = None, pad_after: DataShape = None):
-		"""Iterate output windows with padding realized against ``physical_shape``."""
+		"""Iterate output windows, retaining Y padding for the read to generate outside the scan."""
 		window = self.step_shape
 		if wsize is not None:
 			window = replace(window, **wsize.as_dict())

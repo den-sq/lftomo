@@ -25,7 +25,7 @@ from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import _read_spec
 from lftomo.util.mem import SharedNPArray
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 
 
 class NoopStage(Stage):
@@ -154,9 +154,11 @@ def test_tiff_stack_stage_reads_bounded_y_window(tmp_path):
 		kind="read", algorithm="tiff_stack", params={"y_start": 2, "y_stop": 4}
 	)
 
-	result = _run(_state(projection_dir, count, size, config), create_stage(config))
+	state = _state(projection_dir, count, size, config)
+	state.source_window = next(state.dataset.iter_with(pad=Y(3)))
+	result = _run(state, create_stage(config))
 
-	np.testing.assert_array_equal(result.working_array, stack[:, 2:4, :])
+	np.testing.assert_array_equal(result.working_array, np.pad(stack, ((0, 0), (1, 1), (0, 0)), mode="edge"))
 
 
 def test_tiff_stack_stage_reads_bounded_theta_and_y_window(tmp_path):

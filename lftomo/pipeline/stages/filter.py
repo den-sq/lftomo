@@ -12,6 +12,7 @@ from lftomo.pipeline.core import (
 	ProjectionStage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
 from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
 
@@ -85,6 +86,12 @@ class ZingerFilterStage(ProjectionStage):
 			np.multiply(local_median, 1.5, out=threshold)
 			np.greater(row, threshold, out=mask)
 			np.copyto(row, local_median, where=mask)
+		# Duplicate edge rows can retain a hot pixel that the physical edge corrected.
+		source = _read_window(state, writes)
+		_fill_generated_edges(image[selection], replace(
+			source, pad_before=source.pad_before - writes.pad_before,
+			pad_after=source.pad_after - writes.pad_after,
+		), Proj)
 
 
 class BilateralFilterStage(ProjectionStage):

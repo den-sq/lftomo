@@ -31,6 +31,7 @@ from lftomo.prep.phase import (
 )
 from lftomo.storage import buffer_view
 from lftomo.util.shapes import ImgSlice, IntIter, ProjOrder, Y
+from .read import _fill_generated_edges, _read_window
 
 
 @dataclass(frozen=True)
@@ -168,20 +169,25 @@ def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 		if state.storage is not None and hasattr(previous, "name"):
 			state.storage.retire(previous, role="phase_envelope")
 		return
-	window = state.source_window
 	physical = state.dataset.physical_shape
+	exist = _read_window(state)
 	full = np.broadcast_to(value, physical.as_tuple())
-	selected = full[tuple(window.with_pad().axis_slice(axis) for axis in ("Theta", "Y", "X"))]
+	selected = full[tuple(exist.axis_slice(axis) for axis in ("Theta", "Y", "X"))]
 	selected = selected.transpose(tuple(ProjOrder.axis_of(axis) for axis in state.working_array.shape.names))
 	if state.storage is None:
-		state.artifacts["phase_envelope"] = np.asarray(selected, dtype=np.float32)
-		return
-	envelope = state.storage.allocate(
-		state.working_array.shape, np.float32, role="phase_envelope", reuse_from=("phase_envelope",),
-	)
-	envelope.array()[...] = selected
+		if exist.pad_before.Y == 0 and exist.pad_after.Y == 0:
+			state.artifacts["phase_envelope"] = np.asarray(selected, dtype=np.float32)
+			return
+		envelope = np.empty(state.working_array.shape.as_tuple(), dtype=np.float32)
+	else:
+		envelope = state.storage.allocate(
+			state.working_array.shape, np.float32, role="phase_envelope", reuse_from=("phase_envelope",),
+		)
+	target = buffer_view(envelope)
+	target[tuple(exist.internal.axis_slice(axis) for axis in state.working_array.shape.names)] = selected
+	_fill_generated_edges(target, exist, state.layout)
 	state.artifacts["phase_envelope"] = envelope
-	if hasattr(previous, "name"):
+	if state.storage is not None and hasattr(previous, "name"):
 		state.storage.retire(previous, role="phase_envelope")
 
 

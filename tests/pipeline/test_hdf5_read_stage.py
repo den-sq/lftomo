@@ -102,7 +102,7 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 	baseline = np.asarray(whole.working_array)
 	selected = StageConfig(kind="read", algorithm="hdf5_dxchange", params={
 		"noise": {"seed": 135}, "order": order,
-		"theta_start": 1, "theta_stop": 7, "theta_stride": 2, "y_start": 1, "y_stop": 8,
+		"theta_start": 1, "theta_stop": 7, "theta_stride": 2, "y_start": 0, "y_stop": 9,
 	})
 	stage = create_stage(selected)
 	state = _state(path, count, size, selected)
@@ -115,7 +115,9 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 		planned = _read_spec(stage, state.scan, state.dataset, window)
 		assert planned.shape == result.working_array.shape
 		assert planned.dtype == result.working_array.dtype
-		expected = baseline[window.with_pad().index]
+		expected = np.take(baseline[window.axis_slice("Theta")], np.clip(
+			np.fromiter(window.with_pad().int_iter("Y"), dtype=np.intp), 0, size - 1,
+		), axis=1)
 		if order == "sinogram":
 			expected = expected.transpose(1, 0, 2)
 		np.testing.assert_array_equal(result.working_array, expected)

@@ -14,6 +14,7 @@ from lftomo.storage import TypedBuffer, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _finish_normalization, _normalization_output
+from .read import _read_window
 
 
 _ROW_BLOCK = 64
@@ -221,17 +222,19 @@ class BeamBandShiftNormalizeStage(Stage):
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
 			writes = self._window(state)
+			source = _read_window(state, writes)
 			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"))]
 			# The executor hands each worker its own per-worker blocks.
 			work = buffer_view(state.artifacts[_WORK])[0]
 			rows = min(_ROW_BLOCK, writes.shape.Y)
 			acc, tap = work[:rows], work[rows:2 * rows]
 			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)
-			selection = writes.axis_slice("Y"), writes.axis_slice("X")
+			selection = source.axis_slice("Y"), source.axis_slice("X")
 			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
 			# np.take on a strided view copies the whole plane per row block.
 			columns = np.ascontiguousarray(buffer_view(prepared.buffers["spline"])[:, selection[1]])
 			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
+			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos).axis_slice("Y")
 			held = state.source_window.with_pad().int_iter("Theta")
 			for index in state.work_indices("Theta"):
 				source_index = held[index]
@@ -244,13 +247,13 @@ class BeamBandShiftNormalizeStage(Stage):
 					raise ValueError(f"invalid beam shift/stretch for projection {projection}")
 				spline = _RowSpline(
 					columns, 1 / magnification,
-					model.source_y(writes.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-					writes.shape.Y, acc, tap,
+					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
+					source.shape.Y, acc, tap,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
 				image = data[state.layout.point_index(Theta=index)]
-				for lo in range(0, writes.shape.Y, _ROW_BLOCK):
-					hi = min(writes.shape.Y, lo + _ROW_BLOCK)
+				for lo in range(0, source.shape.Y, _ROW_BLOCK):
+					hi = min(source.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
 					spline(lo, hi, block)
 					np.subtract(block, texture[lo:hi], out=block)
@@ -261,9 +264,11 @@ class BeamBandShiftNormalizeStage(Stage):
 						np.exp(line, out=line)
 						np.multiply(block, line, out=block)
 					np.multiply(block, gain[lo:hi], out=block)
-					rows = image[lo:hi]
+					rows = image[kept][lo:hi]
 					np.subtract(rows, dark[lo:hi], out=rows)
 					np.divide(rows, block, out=rows)
+				image[:kept.start] = image[kept.start]
+				image[kept.stop:] = image[kept.stop - 1]
 		finally:
 			_release_bounded_work(state, requests)
 			if owned_preparation:

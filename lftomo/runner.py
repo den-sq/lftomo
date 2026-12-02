@@ -58,7 +58,7 @@ from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, basic_view_shape, buffer_view
+from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -637,19 +637,24 @@ def _run_streaming_pipeline(
 			)
 			if incoming is not None:
 				from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
+				from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
 
 				layout = type(incoming.shape)
-				index = incoming_window.packed_index(window.with_pad(), layout)
+				exist = _read_window(state)
+				index = incoming_window.packed_index(exist, layout)
 				working = run_context.storage.allocate(
-					basic_view_shape(incoming.shape, [index]), incoming.dtype, role="raw_staging",
+					window.internal.with_pad().shape.to(layout), incoming.dtype, role="raw_staging",
 					reuse_from=("raw_staging", "normalized", "reconstruction"),
 				)
 				# Each intermediate region is read once.
-				advise_runs(incoming.path, distribute_npy_read(incoming, index, working), "dontneed")
+				advise_runs(incoming.path, distribute_npy_read(
+					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
+				), "dontneed")
+				_fill_generated_edges(buffer_view(working), exist, layout)
 				if following is not None:
 					# The next window's gather then copies from the page cache.
 					advise_runs(incoming.path, selection_runs(
-						incoming_window.packed_index(following.with_pad(), layout),
+						incoming_window.packed_index(_read_window(replace(state, source_window=following)), layout),
 						shape=incoming.shape, dtype=incoming.dtype, offset=incoming.data_offset,
 					), "willneed", background=True)
 				state = state.with_array(working, domain=incoming_domain)
