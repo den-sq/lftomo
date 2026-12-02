@@ -96,9 +96,9 @@ gives a generated row the white value of its edge row. Index a buffer only with
 `internal`. A scan row such as -12 is a legal numpy index, and it picks the
 wrong rows without an error.
 
-One Stage fills again after the read. The owner's decision of 1 December 2026:
-"have zinger refill after its done." When zinger is done, its generated rows,
-columns and corners are copies of the edge it has just corrected.
+The zinger stage refills again after the read as the projection-plane zinger 
+removal otherwise fails as edge zingers repeated in the padded area are not
+removed.
 
 ### Rule 3. A thinned read
 
