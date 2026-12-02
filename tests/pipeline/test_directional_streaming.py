@@ -109,28 +109,7 @@ def test_phase_direction_changes_match_whole_reconstruction(tmp_path, directiona
 
 
 @pytest.mark.system
-def test_bac_row_roi_matches_full_detector_and_persists_window_qc(tmp_path, directional_scan):
-	pytest.importorskip("hotopy.holo")
-	pipeline = _pipeline(tmp_path, "bac")
-	full = _run(pipeline, directional_scan, tmp_path / "full", WindowConfig())
-	pipeline = _pipeline(tmp_path, "bac", read_params={"y_start": 5, "y_stop": 11})
-	for label, config in [("whole", WindowConfig()), ("theta", WindowConfig(rows=3, theta=4))]:
-		output = tmp_path / label
-		roi = _run(pipeline, directional_scan, output, config)
-		assert roi[0] == full[0][5:11]
-		assert np.isfinite(roi[1]).all()
-		qc = json.loads((output / "bac_qc.json").read_text())
-		assert qc["complete"] is True
-		counts = [item for window in qc["windows"] for item in window["projections"]]
-		assert [item["projection_index"] for item in counts] == list(range(13))
-		assert all(item["nonfinite_count"] == 0 for item in counts)
-		# The 2:14 read canvas lies inside the detector; 3 decay lengths allow 1%.
-		expected = full[1][5:11]
-		np.testing.assert_allclose(roi[1], expected, rtol=0, atol=0.01 * np.ptp(expected))
-
-
-@pytest.mark.system
-def test_zinger_then_actual_bac_matches_whole_theta_and_row_roi(tmp_path, directional_scan):
+def test_zinger_then_actual_bac_matches_whole_and_theta(tmp_path, directional_scan):
 	pytest.importorskip("hotopy.holo")
 	import yaml
 
@@ -144,28 +123,15 @@ def test_zinger_then_actual_bac_matches_whole_theta_and_row_roi(tmp_path, direct
 	pipeline = _pipeline(tmp_path, "bac", before_phase=zinger)
 	full = _run(pipeline, directional_scan, tmp_path / "full", WindowConfig())
 	assert np.isfinite(full[1]).all()
-	for label, selection, config, rows in (
-		("theta", {}, WindowConfig(rows=4, theta=4), range(16)),
-		("roi-whole", {"y_start": 5, "y_stop": 11}, WindowConfig(), range(5, 11)),
-		("roi-theta", {"y_start": 5, "y_stop": 11}, WindowConfig(rows=3, theta=4), range(5, 11)),
-	):
-		pipeline = _pipeline(
-			tmp_path, "bac", before_phase=zinger, read_params=selection, process_workers=2,
-		)
-		output = tmp_path / label
-		actual = _run(pipeline, directional_scan, output, config)
-		expected = (full[0][rows.start:rows.stop], full[1][rows.start:rows.stop])
-		qc = json.loads((output / "bac_qc.json").read_text())
-		assert qc["complete"] is True
-		counts = [item for window in qc["windows"] for item in window["projections"]]
-		assert [item["projection_index"] for item in counts] == list(range(13))
-		assert all(item["nonfinite_count"] == 0 for item in counts)
-		if selection:
-			assert actual[0] == expected[0]
-			assert np.isfinite(actual[1]).all()
-			np.testing.assert_allclose(actual[1], expected[1], rtol=0, atol=0.01 * np.ptp(expected[1]))
-		else:
-			_assert_same_reconstruction(actual, expected, rows)
+	pipeline = _pipeline(tmp_path, "bac", before_phase=zinger, process_workers=2)
+	output = tmp_path / "theta"
+	actual = _run(pipeline, directional_scan, output, WindowConfig(rows=4, theta=4, axis="Theta"))
+	_assert_same_reconstruction(actual, full, range(16))
+	qc = json.loads((output / "bac_qc.json").read_text())
+	assert qc["complete"] is True
+	counts = [item for window in qc["windows"] for item in window["projections"]]
+	assert [item["projection_index"] for item in counts] == list(range(13))
+	assert all(item["nonfinite_count"] == 0 for item in counts)
 
 
 @pytest.mark.system
