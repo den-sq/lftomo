@@ -212,7 +212,9 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	monkeypatch.setattr(runner_module, "collect_libtomo_identity", lambda: native)
 
 	plans, checked_peaks, reservations, loaded_scans, planned_scans = [], [], [], [], []
+	planned_stages, ran_stages = [], {}
 	validate = runner_module.validate_pipeline
+	resolve_segments = runner_module.resolve_streaming_segments
 	check_capacity = runner_module.SharedNPManager.check_capacity
 	reserve = runner_module.SharedNPManager.reserve
 	def record_scan(path):
@@ -230,8 +232,14 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	def record_reservation(manager, role, size):
 		reservations.append((role, size))
 		reserve(manager, role, size)
+	def record_segments(stages, *args, **kwargs):
+		planned_stages.extend(stages)
+		return resolve_segments(stages, *args, **kwargs)
+	def record_stage(event, index, stage, _error, _window):
+		ran_stages.setdefault(index, stage)
 	monkeypatch.setattr(runner_module, "validate_pipeline", record_plan)
 	monkeypatch.setattr(runner_module, "load_scan", record_scan)
+	monkeypatch.setattr(runner_module, "resolve_streaming_segments", record_segments)
 	monkeypatch.setattr(runner_module.SharedNPManager, "check_capacity", staticmethod(record_capacity))
 	monkeypatch.setattr(runner_module.SharedNPManager, "reserve", record_reservation)
 	data_path = tmp_path / "scan.h5"
@@ -260,7 +268,7 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	scan_input = resolve_scan(scan_path)
 	assert resolve_scan(scan_input) is scan_input
 	scan_path.unlink()
-	results = run_reconstruction(pipeline_path, scan_input, output)
+	results = run_reconstruction(pipeline_path, scan_input, output, stage_observer=record_stage)
 
 	assert len(loaded_scans) == 1
 	assert planned_scans[0].detector is loaded_scans[0].detector
@@ -279,6 +287,12 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	assert "dark_fields" not in results[0].artifacts
 	assert checked_peaks == [plans[0].shared_memory_peak_bytes]
 	assert reservations == [(event.role, event.bytes) for event in plans[0].allocation_schedule]
+	# Each Stage that ran carries the padding the plan gave the Stage it was planned as.
+	planned = [stage.contract.required_pad.future_pad for stage in planned_stages]
+	assert any(before.Y or after.Y for before, after in planned)
+	assert {index: stage.contract.required_pad.future_pad for index, stage in ran_stages.items()} == {
+		index: planned[index] for index in ran_stages
+	}
 
 
 @pytest.mark.system

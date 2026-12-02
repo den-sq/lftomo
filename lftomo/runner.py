@@ -650,7 +650,7 @@ def _run_streaming_pipeline(
 				advise_runs(incoming.path, distribute_npy_read(
 					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
 				), "dontneed")
-				_fill_generated_edges(buffer_view(working), exist, layout)
+				_fill_generated_edges(buffer_view(working), exist.internal, layout)
 				if following is not None:
 					# The next window's gather then copies from the page cache.
 					advise_runs(incoming.path, selection_runs(
