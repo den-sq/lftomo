@@ -135,7 +135,7 @@ drop silently. Every item, with its owning issue:
 
 Neither hatmehyt nor lfreview imports the geometry internals — the geometry
 migration is consumer-safe. Must stay stable: `lftomo.pipeline.Y` identical
-object to `util.shapes.Y`; `WindowConfig(rows=, extra_pad=)`;
+object to `util.shapes.Y`; `WindowConfig(rows=)`;
 `runner.run_reconstruction(..., window_config=)` signature + RunResult attrs;
 `STAGE_REGISTRY` keys / `create_stage` / `StageConfig`;
 `config.models.Scan/Recon` schemas; the `lftomo.experiment` / `.review` /

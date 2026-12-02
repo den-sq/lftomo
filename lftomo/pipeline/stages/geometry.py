@@ -61,27 +61,30 @@ _BORDER_MODE = {
 def transform_affine_projection(
 	stage: "AffineSkewMovementStage",
 	image: np.ndarray,
-	source_window: TomoWindow,
+	state: PipelineState,
 	local_projection: int,
-	physical_shape,
-	row_count: int,
 	target: np.ndarray | None = None,
 ) -> np.ndarray:
-	"""Return one fused affine projection for serial or process dispatch."""
+	"""Transform the Stage's read rows and publish only its write rows."""
 
 	import cv2
 
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
+	source = image
+	destination = target
+	if target is not None:
+		target = target[reads.internal.axis_slice("Y")]
+	image = image[reads.internal.axis_slice("Y")]
+	row_count = reads.internal.shape.Y
 	if stage.params.movement_enabled and (stage.params.movement_y != 0 or stage.params.movement_x != 0):
-		fraction = source_window.source_index("Theta", local_projection) / physical_shape.Theta
+		fraction = state.source_window.source_index("Theta", local_projection) / state.dataset.physical_shape.Theta
 		image = shift(
 			image,
 			(stage.params.movement_y * fraction, stage.params.movement_x * fraction),
 			order=3, mode="constant", cval=0.0,
 		)
-	if target is None:
-		width = stage.output_shape(ProjOrder(1, row_count, image.shape[1])).X
-		target = np.empty((row_count, width), dtype=image.dtype)
-	cv2.copyMakeBorder(
+	target = cv2.copyMakeBorder(
 		image, 0, 0, stage.params.pad_x, stage.params.pad_x,
 		getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=target, value=0,
 	)
@@ -106,7 +109,19 @@ def transform_affine_projection(
 		target[...] = cv2.warpAffine(
 			target, matrix, (width, row_count), flags=interpolation,
 		)
-	return target
+	if destination is None:
+		return target
+	# The unpublished destination was the read canvas; restore its off-write rows.
+	for rows in (
+		slice(None, writes.internal.axis_slice("Y").start),
+		slice(writes.internal.axis_slice("Y").stop, None),
+	):
+		if source[rows].size:
+			cv2.copyMakeBorder(
+				source[rows], 0, 0, stage.params.pad_x, stage.params.pad_x,
+				getattr(cv2, _BORDER_MODE[stage.params.pad_mode]), dst=destination[rows], value=0,
+			)
+	return destination
 
 
 class SkewCorrectStage(Stage):
@@ -146,7 +161,8 @@ class SkewCorrectStage(Stage):
 			return state
 		import cv2
 
-		height = data.shape[layout.axis_of("Y")]
+		writes = self._window(state)
+		height = writes.internal.shape.Y
 		width = data.shape[layout.axis_of("X")]
 		center = (
 			width / 2 if self.params.center_px is None else self.params.center_px,
@@ -154,7 +170,7 @@ class SkewCorrectStage(Stage):
 		)
 		matrix = cv2.getRotationMatrix2D(center, self.params.degrees, 1.0)
 		for projection in state.work_indices("Theta"):
-			image = data[layout.point_index(Theta=projection)]
+			image = data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))]
 			image[:] = cv2.warpAffine(
 				image,
 				matrix,
@@ -209,16 +225,20 @@ class MovementCorrectStage(Stage):
 		layout = state.layout
 		if not self.params.enabled or (self.params.y == 0 and self.params.x == 0):
 			return state
+		writes = self._window(state)
+		reads = self._window(state, read=True)
+		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
 		for projection in state.work_indices("Theta"):
 			fraction = state.source_window.source_index("Theta", projection) / state.dataset.physical_shape.Theta
-			image = data[layout.point_index(Theta=projection)]
-			image[:] = shift(
+			image = data[layout.point_index(Theta=projection, Y=reads.internal.axis_slice("Y"))]
+			result = shift(
 				image,
 				(self.params.y * fraction, self.params.x * fraction),
 				order=self.params.order,
 				mode=self.params.mode,
 				cval=self.params.cval,
 			)
+			data[layout.point_index(Theta=projection, Y=writes.internal.axis_slice("Y"))] = result[selected.axis_slice("Y")]
 		return state
 
 
@@ -300,6 +320,10 @@ class AffineSkewMovementStage(Stage):
 				degrees=self.params.skew_degrees, center_px=self.params.center_px,
 				center_y_px=self.params.center_y_px, interpolation=self.params.interpolation,
 			)
+			for stage in (movement, skew):
+				stage.contract = replace(stage.contract, required_pad=replace(
+					stage.contract.required_pad, future_pad=self.contract.required_pad.future_pad,
+				))
 			return skew.run(movement.run(state))
 		if state.backend.name != "numpy":
 			raise TypeError("geometry.affine_skew_movement currently requires the NumPy backend")
@@ -312,7 +336,6 @@ class AffineSkewMovementStage(Stage):
 		if input_layout is self.target_layout:
 			raise ValueError("fused affine transition must change layout")
 		source_shape = state.working_array.shape
-		row_count = source_shape.Y
 		shape = self.output_shape(source_shape)
 		output_buffer, output = allocate_output(
 			state, shape, data.dtype, role="fused_geometry",
@@ -320,8 +343,7 @@ class AffineSkewMovementStage(Stage):
 		for projection in state.work_indices("Theta"):
 			image = data[input_layout.point_index(Theta=projection)]
 			transform_affine_projection(
-				self, image, state.source_window, projection,
-				state.dataset.physical_shape, row_count,
+				self, image, state, projection,
 				target=output[self.target_layout.point_index(Theta=projection)],
 			)
 		result = commit_output(

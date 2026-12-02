@@ -10,7 +10,6 @@ import pytest
 from lftomo.config import Recon, Scan
 from lftomo.pipeline import WindowConfig
 from lftomo.runner import _json_result, run_reconstruction
-from lftomo.util.shapes import Y
 from tests.fixtures.phase_multimaterial import compact_multimaterial_case
 
 
@@ -51,7 +50,7 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 	pipeline_path = tmp_path / "pipeline.yaml"
 	pipeline_path.write_text(recon.to_yaml(), encoding="utf-8")
 	result, = run_reconstruction(
-		pipeline_path, scan_path, window_config=WindowConfig(rows=2, extra_pad=Y(rows)),
+		pipeline_path, scan_path, window_config=WindowConfig(rows=2),
 	)
 	assert "Extent-sensitive" in caplog.text
 	assert "phase.multimaterial" in caplog.text

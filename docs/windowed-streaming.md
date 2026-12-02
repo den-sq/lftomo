@@ -1,14 +1,14 @@
 # Windowed streaming contract
 
 Windowing is runner/machine configuration, not candidate configuration. Use
-`--window-rows`, `--window-theta`, `--window-columns`, and `--extra-pad-y` on
+`--window-rows`, `--window-theta`, and `--window-columns` on
 the runner CLI, or pass `WindowConfig` to `run_reconstruction()`. Omitting all
 three size limits produces one full-selection window through the same driver.
 
 Programmatic callers may pass an already resolved `source_window=TomoWindow`
 to `run_reconstruction` or either streaming planner. That window supplies the
 selection, sampling, and realized padding instead of the read Stage's scalar
-bounds; the planner combines its padding with the Stage and operator context
+bounds; the planner combines its padding with the Stage context
 requirements. Experiment execution passes each fidelity window's
 `with_pad(["Y"])` extent, preserving the historical reconstructed halo rows
 and the evaluator's interior slice offsets. Fidelity identities and records
@@ -81,7 +81,7 @@ It uses the same real phase context as the Theta plan. The lower-level
 `resolve_streaming_plan` remains an explicit single-direction API for existing
 callers; it does not segment a run.
 
-Three quantities remain separate in the resolved plan:
+Two quantities remain separate in the resolved plan:
 
 1. Each Stage declares an algorithm requirement with
    `StageContract.required_pad`. Slope and affine Paganin require all physical
@@ -91,8 +91,6 @@ Three quantities remain separate in the resolved plan:
    `DataShape` values; `fixed` is symmetric unless `fixed_after` is supplied.
 2. `WindowConfig.rows`, `theta`, and `columns` select core samples per window
    along their respective axes.
-3. `WindowConfig.extra_pad` is the optional operator override. It is symmetric
-   unless `extra_pad_after` is supplied.
 
 Before and after requirements compose independently by componentwise addition
 through the streaming segment.
@@ -100,7 +98,7 @@ For example, filters requiring two and three Y rows require five rows when
 chained; `max(2, 3)` is insufficient because the second filter consumes the
 first filter's neighborhood-dependent output. The requested padding stored on
 `TomoDataSet` is the componentwise maximum of each composed side and the
-corresponding user padding. The dataset realizes that request against physical
+padding on a supplied source window. The dataset realizes that request against physical
 source bounds when it emits each window; the resolver does not calculate or
 carry a second "effective" value. The dataset's serialized document in
 `recon_run.yaml` records the selection, sampling stride, window schedule, and
@@ -108,8 +106,8 @@ padding request as the single replayable streaming geometry for each segment.
 Downstream halo coverage propagates backward: an earlier segment materializes
 the complete source interval needed by the next segment, including real
 neighbors outside the requested output selection. It never replaces missing
-intermediate neighbors with edge filling. Operator `extra_pad` applies to each
-segment; parity comparisons must use the same resulting phase extent.
+intermediate neighbors with edge filling. Parity comparisons must use the same
+resulting phase extent.
 
 Source-context padding and generated output padding are distinct. Source
 padding is carried as `TomoWindow.pad_before` / `pad_after`, and is realized

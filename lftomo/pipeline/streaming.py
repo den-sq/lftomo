@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 from typing import Any, Literal, Sequence
@@ -10,7 +10,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 
 from lftomo.pipeline.core import _canonical_pad, Stage
-from lftomo.util.shapes import DataRange, DataShape, ProjOrder, Theta, X, Y
+from lftomo.util.shapes import DataRange, ProjOrder, Theta, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
@@ -24,14 +24,9 @@ class WindowPlanError(ValueError):
 
 @dataclass(frozen=True)
 class WindowConfig:
-	"""Machine/runner window selection, deliberately outside Recon YAML.
-
-	``extra_pad`` is symmetric unless ``extra_pad_after`` is supplied.
-	"""
+	"""Machine/runner window selection, deliberately outside Recon YAML."""
 
 	rows: int | None = None
-	extra_pad: DataShape = field(default_factory=lambda: Y(0))
-	extra_pad_after: DataShape | None = None
 	theta: int | None = None
 	columns: int | None = None
 	axis: Literal["Theta", "Y", "X"] = "Y"
@@ -47,9 +42,6 @@ class WindowConfig:
 			raise ValueError("window axis must be Theta, Y, or X")
 		if self.intermediate_root is not None:
 			object.__setattr__(self, "intermediate_root", Path(self.intermediate_root))
-		_canonical_pad(self.extra_pad)
-		if self.extra_pad_after is not None:
-			_canonical_pad(self.extra_pad_after)
 
 
 @dataclass(frozen=True)
@@ -143,9 +135,8 @@ def _dataset_for_axis(
 	pad_before = ProjOrder(0, 0, 0)
 	pad_after = ProjOrder(0, 0, 0)
 	multiple = window_samples < getattr(selected_samples, axis)
-	sensitive = []
-	seen_sensitive = set()
-	for stage in stages:
+	sensitive = {}
+	for stage in reversed(stages):
 		if not whole_direction_preferences and stage.contract.required_window_axis not in (None, axis):
 			raise WindowPlanError(
 				f"{stage.name} requires window axis {stage.contract.required_window_axis}, "
@@ -153,7 +144,8 @@ def _dataset_for_axis(
 			)
 		if multiple and stage.contract.window_axes and axis not in stage.contract.window_axes:
 			raise WindowPlanError(f"{stage.name} does not support {axis} windows")
-		requirement = stage.contract.required_pad
+		requirement = replace(stage.contract.required_pad, future_pad=(pad_before, pad_after))
+		stage.contract = replace(stage.contract, required_pad=requirement)
 		# A selected detector interval remains an ROI even when it is not split
 		# in Y. Its phase context must come from real neighboring detector rows.
 		stage_before, stage_after = requirement.resolve(
@@ -166,21 +158,14 @@ def _dataset_for_axis(
 				f"{stage.name} requires the full {axis} axis and cannot run with "
 				f"{axis} window size {window_samples}; select whole-volume mode",
 			)
-		if (
-			multiple and axis in (stage.contract.extent_sensitive_axes or ())
-			and stage.name not in seen_sensitive
-		):
-			sensitive.append(stage.name)
-			seen_sensitive.add(stage.name)
-	extra = _canonical_pad(config.extra_pad)
-	extra_after = extra if config.extra_pad_after is None \
-		else _canonical_pad(config.extra_pad_after)
-	pad_before = ProjOrder.param_max(pad_before, extra, _canonical_pad(selected.pad_before))
-	pad_after = ProjOrder.param_max(pad_after, extra_after, _canonical_pad(selected.pad_after))
+		if multiple and axis in (stage.contract.extent_sensitive_axes or ()):
+			sensitive[stage.name] = None
+	pad_before = ProjOrder.param_max(pad_before, _canonical_pad(selected.pad_before))
+	pad_after = ProjOrder.param_max(pad_after, _canonical_pad(selected.pad_after))
 	if sensitive:
 		message = (
 			"Extent-sensitive windowed Stages use fixed window+padding parity, "
-			"not whole-volume equivalence: " + ", ".join(sensitive)
+			"not whole-volume equivalence: " + ", ".join(reversed(sensitive))
 		)
 		LOGGER.warning(message)
 	return TomoDataSet.from_range(

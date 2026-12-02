@@ -112,9 +112,13 @@ class ManualCenterStage(Stage):
 			raise ValueError("center.manual expects a three-dimensional tomography array")
 		if self.params.tilt == 0:
 			return _store_center(state, self.params.value_px)
+		writes = self._window(state)
+		assigned = state.assigned_range("Y")
+		indices = range(assigned.start.Y, assigned.stop.Y, assigned.step.Y)
 		rows = np.asarray([
 			state.source_window.source_index("Y", index)
-			for index in state.work_indices("Y")
+			for index in writes.internal.int_iter("Y")
+			if index in indices
 		], dtype=np.float32)
 		return _store_center(state, self.params.values_at_rows(rows))
 
@@ -183,14 +187,15 @@ class EntropyLocalCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		row_count = data.shape[layout.axis_of("Y")]
+		writes = self._window(state)
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		row_count = writes.internal.frange.length.Y
 		index = row_count // 2 if self.params.slice_index is None else self.params.slice_index
 		if not 0 <= index < row_count:
 			raise ValueError("center.entropy_local slice_index is outside the sinogram window")
 		current_start = data.shape[layout.axis_of("X")] / 2 if self.params.start is None else self.params.start
 		angles = _angles(state, data.shape[layout.axis_of("Theta")])
-		window = state.source_window.with_pad()
-		source_slice = int(window.pos.Y + index * window.step.Y)
+		source_slice = writes.source_index("Y", index, include_padding=False)
 		sinogram = data[layout.point_index(Y=index)]
 		diagnostic_root = self._diagnostic_root(state) if self.params.diagnostic_images else None
 
@@ -381,13 +386,15 @@ class VoCenterStage(Stage):
 		return coefficients, residuals, mask, iterations, clipping_limited
 
 	def _tilt_center(self, state: PipelineState, data: np.ndarray, layout: type) -> np.ndarray:
-		row_count = data.shape[layout.axis_of("Y")]
+		writes = self._window(state)
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		row_count = writes.internal.frange.length.Y
 		count = min(self.params.tilt_samples, row_count)
 		local_rows = np.unique(np.linspace(0, row_count - 1, count).round().astype(int))
 		if len(local_rows) <= self.params.fit_degree:
 			raise ValueError("center.vo needs more sampled rows than the polynomial degree")
-		window = state.source_window.with_pad()
-		source_rows = window.pos.Y + local_rows * window.step.Y
+		evaluation_rows = np.fromiter(writes.int_iter("Y"), dtype=np.int64)
+		source_rows = evaluation_rows[local_rows]
 		centers = np.asarray([
 			self._find(data[layout.point_index(Y=local)])
 			for local in local_rows
@@ -395,7 +402,6 @@ class VoCenterStage(Stage):
 		coefficients, residuals, inliers, iterations, clipping_limited = self._robust_fit(
 			source_rows.astype(np.float64), centers,
 		)
-		evaluation_rows = window.pos.Y + np.arange(row_count) * window.step.Y
 		unquantized = np.polyval(coefficients, evaluation_rows)
 		center = unquantized
 		if self.params.tilt_quantization_px is not None:
@@ -445,11 +451,13 @@ class VoCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		row_count = data.shape[layout.axis_of("Y")]
 		try:
 			if self.params.tilt_fit == "polynomial":
 				center = self._tilt_center(state, data, layout)
 			else:
+				writes = self._window(state)
+				data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+				row_count = writes.internal.frange.length.Y
 				index = row_count // 2 if self.params.ind is None else self.params.ind
 				if not 0 <= index < row_count:
 					raise ValueError("center.vo ind is outside the sinogram window")
@@ -462,7 +470,11 @@ class VoCenterStage(Stage):
 				error,
 				exc_info=True,
 			)
-			return EntropyLocalCenterStage(**self.params.fallback_params.model_dump()).run(state)
+			fallback = EntropyLocalCenterStage(**self.params.fallback_params.model_dump())
+			fallback.contract = replace(fallback.contract, required_pad=replace(
+				fallback.contract.required_pad, future_pad=self.contract.required_pad.future_pad,
+			))
+			return fallback.run(state)
 		return _store_center(state, center)
 
 
@@ -482,7 +494,9 @@ class PhaseCorrelationCenterStage(Stage):
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data, layout = _sinograms(state)
-		projection_count = data.shape[layout.axis_of("Theta")]
+		writes = self._window(state)
+		data = data[layout.point_index(Y=writes.internal.axis_slice("Y"))]
+		projection_count = writes.internal.frange.length.Theta
 		if projection_count < 2:
 			raise ValueError("center.pc requires at least two projections")
 

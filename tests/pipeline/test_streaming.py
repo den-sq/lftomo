@@ -30,6 +30,7 @@ from lftomo.pipeline.stages import (
 	PaganinPhaseAbsorptionStage,
 	PaganinStage,
 	WeightedNormalizeStage,
+	ZingerFilterStage,
 	create_stage,
 )
 from lftomo.prep.phase import _phase_pad, _wavelength
@@ -68,38 +69,69 @@ class _AsymmetricStage(Stage):
 		return state
 
 
-def test_stage_and_operator_padding_compose_into_the_canonical_dataset():
+def test_stage_padding_composes_into_the_canonical_dataset():
 	stages = [
 		BilateralFilterStage(diameter=5),
 		BilateralFilterStage(diameter=5),
 		MovementCorrectStage(y=3),
 	]
 	dataset = resolve_streaming_plan(
-		stages, _scan(), WindowConfig(rows=3, extra_pad=Y(5)),
+		stages, _scan(), WindowConfig(rows=3),
 	)
 	assert dataset.step == Y(3)
 	assert dataset.pad_before == ProjOrder(Theta=0, Y=7, X=4)
 	assert dataset.pad_after == ProjOrder(Theta=0, Y=7, X=4)
+	assert [stage.contract.required_pad.future_pad for stage in stages] == [
+		(ProjOrder(0, 5, 2), ProjOrder(0, 5, 2)),
+		(ProjOrder(0, 3, 0), ProjOrder(0, 3, 0)),
+		(ProjOrder(0, 0, 0), ProjOrder(0, 0, 0)),
+	]
 
-	user_dataset = resolve_streaming_plan(
-		stages, _scan(), WindowConfig(rows=3, extra_pad=Y(10)),
-	)
-	assert user_dataset.pad_before.Y == 10
-	assert user_dataset.pad_after.Y == 10
+
+@pytest.mark.parametrize("rows", [16, 32])
+def test_stage_padding_chain_preserves_each_predecessors_output(rows):
+	scan = _scan(rows=133)
+	stages = [ZingerFilterStage(), PaganinFilterStage(), MovementCorrectStage(y=10)]
+	dataset = resolve_streaming_plan(stages, scan, WindowConfig(rows=rows))
+	zero = ProjOrder(0, 0, 0)
+	interior = 0
+	for window in dataset:
+		previous = window.with_pad()
+		for stage in stages:
+			requirement = stage.contract.required_pad
+			writes = window.rescope(
+				pad=ProjOrder.param_max(window.pad_before - requirement.future_pad[0], zero),
+				pad_after=ProjOrder.param_max(window.pad_after - requirement.future_pad[1], zero),
+			)
+			own = requirement.resolve(scan, dataset.step_shape, physical_shape=dataset.physical_shape)
+			reads = writes.rescope(
+				pad=ProjOrder.param_max(writes.pad_before - own[0], zero),
+				pad_after=ProjOrder.param_max(writes.pad_after - own[1], zero),
+			)
+			assert reads.index == previous.index
+			if isinstance(stage, PaganinFilterStage) and (
+				window.pad_before.Y == dataset.pad_before.Y and window.pad_after.Y == dataset.pad_after.Y
+				and window.shape.Y == rows
+			):
+				assert reads.shape.Y == writes.shape.Y + 2 * _phase_pad(writes.shape.Y, 1e-4, 10, 20)
+				interior += 1
+			previous = writes
+		assert writes.index == window.index
+	assert interior
 
 
-def test_asymmetric_stage_and_operator_requirements_compose_by_side():
+def test_asymmetric_stage_requirements_compose_by_side():
 	dataset = resolve_streaming_plan(
 		[_AsymmetricStage()], _scan(),
-		WindowConfig(rows=4, extra_pad=Y(2), extra_pad_after=Y(1)),
+		WindowConfig(rows=4),
 	)
 
-	assert dataset.pad_before == ProjOrder(Theta=0, Y=2, X=0)
+	assert dataset.pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert dataset.pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	windows = tuple(dataset)
 	assert windows[0].pad_before == ProjOrder(Theta=0, Y=0, X=0)
 	assert windows[0].pad_after == ProjOrder(Theta=0, Y=3, X=0)
-	assert windows[1].pad_before == ProjOrder(Theta=0, Y=2, X=0)
+	assert windows[1].pad_before == ProjOrder(Theta=0, Y=1, X=0)
 	assert windows[1].pad_after == ProjOrder(Theta=0, Y=3, X=0)
 	record = CONVERTER.unstructure(dataset)
 	assert CONVERTER.unstructure(CONVERTER.structure(record, DataRef)) == record

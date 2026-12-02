@@ -68,7 +68,7 @@ from lftomo.util.shapes import Y
 
 results = run_reconstruction(
 	"recon.yaml", "scan.yaml", "recon",
-	window_config=WindowConfig(rows=32, extra_pad=Y(0)),
+	window_config=WindowConfig(rows=32),
 )
 ```
 

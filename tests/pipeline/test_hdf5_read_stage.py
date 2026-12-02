@@ -18,7 +18,7 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.planning import _read_spec
 from lftomo.storage import LocalArray
-from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
+from lftomo.pipeline.stages import BilateralFilterStage, STAGE_REGISTRY, create_stage
 from lftomo.util.mem import SharedNPArray
 from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, Y
 
@@ -106,7 +106,9 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 	})
 	stage = create_stage(selected)
 	state = _state(path, count, size, selected)
-	state.dataset = resolve_streaming_plan([stage], state.scan, WindowConfig(rows=3, extra_pad=Y(1)))
+	state.dataset = resolve_streaming_plan(
+		[stage, BilateralFilterStage(diameter=3)], state.scan, WindowConfig(rows=3),
+	)
 	for window in state.dataset:
 		state.source_window = window
 		result = _run(state, stage)
@@ -207,7 +209,7 @@ def test_read_state_retains_the_planned_canonical_window(tmp_path):
 		kind="read", algorithm="hdf5_dxchange", params={"y_start": 2, "y_stop": 8},
 	))
 	state.dataset = resolve_streaming_plan(
-		[selection], state.scan, WindowConfig(rows=4, extra_pad=Y(2)),
+		[selection, BilateralFilterStage(diameter=5)], state.scan, WindowConfig(rows=4),
 	)
 	state.source_window = next(iter(state.dataset))
 	dataset = state.dataset

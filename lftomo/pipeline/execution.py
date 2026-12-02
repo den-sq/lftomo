@@ -28,7 +28,7 @@ from lftomo.pipeline.core import (
 from lftomo.pipeline.dispatch import DispatchKind
 from lftomo.storage import ManagedBuffer, buffer_view
 from lftomo.util.process import watch_parent_exit
-from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta
+from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta, Y
 from lftomo.util.window import TomoWindow
 
 
@@ -130,32 +130,47 @@ def _worker_state(
 	)
 
 
-def _work_ranges(state: PipelineState, axis: str) -> Iterator[DataRange]:
-	"""Assign one packed-buffer sample per task without deriving geometry."""
+def _work_ranges(state: PipelineState, axis: str, *, stage: Stage | None = None) -> Iterator[DataRange]:
+	"""Assign samples within the Stage's write window and worker assignment."""
 
 	assigned = state.assigned_range(axis)
 	axis_type = type(assigned.step)
-	for index in assigned.get_iter(IntIter):
+	indices = assigned.get_iter(IntIter)
+	if axis == "Y" and stage is not None:
+		rows = stage._write_rows(state)
+		indices = rows if state.work_range is None else (index for index in indices if index in rows)
+	for index in indices:
 		yield axis_type.drange(index, index + 1, 1)
 
 
 def _work_states(
-	state: PipelineState, axis: str, *, work_keys: tuple[str, ...] = (),
+	state: PipelineState, axis: str, *, stage: Stage, work_keys: tuple[str, ...] = (),
 ) -> Iterator[tuple[np.ndarray, PipelineState]]:
 	"""Derive numerical views while retaining the held window and full buffer."""
 
+	writes = stage._window(state).internal if axis == "Y" else None
 	data = np.asarray(state.working_array)
-	for work_range in _work_ranges(state, axis):
+	for work_range in _work_ranges(state, axis, stage=stage):
+		index = getattr(work_range.start, axis)
 		row_state = copy(state)
 		row_state.work_range = work_range
 		scoped_envelope = axis == "Theta" and "phase_envelope" in state.artifacts
 		scoped_keys = (*work_keys, *(("phase_envelope",) if scoped_envelope else ()))
 		row_state.artifacts = dict(state.artifacts) if scoped_keys else state.artifacts
-		_scope_bounded_work(row_state, work_keys)
+		if work_keys:
+			assigned = replace(
+				work_range,
+				start=work_range.start - writes.pos.extract(work_range.start),
+				stop=work_range.stop - writes.pos.extract(work_range.stop),
+			)
+			for key in work_keys:
+				handle = state.artifacts[key]
+				row_state.artifacts[key] = handle[assigned.slice_index(handle.shape)]
 		if scoped_envelope:
 			_scope_phase_envelope(row_state)
-		index = next(work_range.get_iter(IntIter))
-		yield data[state.layout.point_index(**{axis: index})], row_state
+		yield data[state.layout.point_index(**{
+			axis: index, **({"X": writes.axis_slice("X")} if axis == "Y" else {}),
+		})], row_state
 		if scoped_keys:
 			state.artifacts.update({
 				key: value for key, value in row_state.artifacts.items() if key not in scoped_keys
@@ -191,7 +206,7 @@ def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
 		raise TypeError(f"{stage.name} currently requires the NumPy backend")
 	if np.asarray(state.working_array).ndim != 3:
 		raise ValueError(f"{stage.name} expects a three-dimensional tomography array")
-	for sinogram, row_state in _work_states(state, "Y"):
+	for sinogram, row_state in _work_states(state, "Y", stage=stage):
 		result = stage.run_sinogram(sinogram, row_state)
 		if result is not None and result is not sinogram:
 			sinogram[...] = result
@@ -215,10 +230,15 @@ def _run_projection_views(stage: Stage, state: PipelineState) -> PipelineState:
 		raise TypeError(f"{stage.name} currently requires the NumPy backend")
 	if np.asarray(state.working_array).ndim != 3:
 		raise ValueError(f"{stage.name} expects a three-dimensional tomography array")
-	for image, projection_state in _work_states(state, "Theta"):
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
+	selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
+	for held, projection_state in _work_states(state, "Theta", stage=stage):
+		image = held[reads.internal.axis_slice("Y"), reads.internal.axis_slice("X")]
 		result = stage.run_projection(image, projection_state)
 		if result is not None and result is not image:
-			image[...] = result
+			index = selected.axis_slice("Y"), selected.axis_slice("X")
+			image[index] = result[index]
 	return state
 
 
@@ -267,6 +287,11 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 		raise TypeError("phase.multimaterial requires NumPy tomography data")
 	if not np.issubdtype(state.working_array.dtype, np.floating):
 		raise TypeError("phase.multimaterial requires floating-point transmission")
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
+	source = state.working_array[state.layout.point_index(
+		Y=reads.internal.axis_slice("Y"), X=reads.internal.axis_slice("X"),
+	)]
 	angles = np.rad2deg(state.dataset.angles[state.source_window.axis_slice("Theta")])
 	if len(angles) != state.working_array.shape.Theta:
 		raise ValueError("phase.multimaterial projection count disagrees with source angles")
@@ -275,7 +300,7 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 	from lftomo.pipeline.stages.phase import _resolved_slope_filter
 
 	_resolved_slope_filter(
-		state, (state.working_array.shape.Y, state.working_array.shape.X),
+		state, (reads.internal.shape.Y, reads.internal.shape.X),
 		slope=stage.params.line_fit["slope"], pad=stage.params.pad,
 	)
 	denominator = state.artifacts["phase_filter"]
@@ -291,11 +316,13 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 
 	requests = _prepare_bounded_work(state, (stage,))
 	work = state.artifacts
+	row_tasks = copy(state)
+	row_tasks.work_range = Y.drange(0, reads.frange.length.Y, 1)
 
 	try:
 		dispatch(run_material_retrieval_kernel, (
 			(
-				state.working_array, work["_multimaterial_baseline"], payload, stage, work_range, denominator,
+				source, work["_multimaterial_baseline"], payload, stage, work_range, denominator,
 			)
 			for work_range in _work_ranges(state, "Theta")
 		))
@@ -311,7 +338,7 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 					work["_multimaterial_synthesis"], work.get("_multimaterial_previous_labels"),
 					payload, stage, work_range, angles, iteration,
 				)
-				for work_range in _work_ranges(state, "Y")
+				for work_range in _work_ranges(row_tasks, "Y")
 			))
 			if iteration == stage.params.n_iter:
 				break
@@ -327,20 +354,16 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 			norms.append(float(np.sqrt(buffer_view(work["_multimaterial_psi"]).mean())))
 			if iteration:
 				changes.append(float(sum(counts) / work["_multimaterial_previous_labels"].shape.prod()))
-		np.asarray(state.working_array)[...] = buffer_view(work["_multimaterial_current"])
+		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
+		index = state.layout.point_index(
+			Y=selected.axis_slice("Y"), X=selected.axis_slice("X"),
+		)
+		buffer_view(source)[index] = buffer_view(work["_multimaterial_current"])[index]
 		state.artifacts["correction_norms"] = norms
 		state.artifacts["label_change"] = changes
 		return state
 	finally:
 		_release_bounded_work(state, requests)
-
-
-def _scope_bounded_work(state: PipelineState, work_keys: tuple[str, ...]) -> None:
-	"""Derive scratch views from the invocation's assigned range."""
-
-	for key in work_keys:
-		handle = state.artifacts[key]
-		state.artifacts[key] = handle[state.work_index(handle.shape)]
 
 
 def run_projection_kernel(
@@ -378,8 +401,10 @@ def run_sinogram_chain_kernel(
 
 	state = _worker_state(handle, payload, work_range)
 	timings = [0.0] * len(stages) if collect_timings else []
-	for working, row_state in _work_states(state, "Y", work_keys=work_keys):
+	for working, row_state in _work_states(state, "Y", stage=stages[0], work_keys=work_keys):
 		for index, stage in enumerate(stages):
+			if row_state.work_range.start.Y not in stage._write_rows(row_state):
+				continue
 			_limit_worker_cpu_threads(stage)
 			started = time.perf_counter() if collect_timings else None
 			result = stage.run_sinogram(working, row_state)
@@ -400,7 +425,12 @@ def _prepare_bounded_work(
 	no single dispatched axis to validate against every requested layout.
 	"""
 
-	requests = collect_bounded_work(stages, BufferSpec.from_buffer(state.working_array))
+	selected = stages[0]._window(state, read=axis != "Y")
+	input_spec = BufferSpec(
+		replace(selected.shape, **selected.frange.length.as_dict()).to(state.layout),
+		state.working_array.dtype,
+	)
+	requests = collect_bounded_work(stages, input_spec)
 	managed = isinstance(state.working_array, ManagedBuffer) and state.storage is not None
 	if not managed:
 		requests = tuple(request for request in requests if request.required_for_fallback)
@@ -414,7 +444,7 @@ def _prepare_bounded_work(
 	):
 		raise ValueError("per-worker bounded work must be one unit on a dispatched axis")
 	if axis is not None and any(
-		getattr(request.buffer_spec.shape, axis) != getattr(state.working_array.shape, axis)
+		getattr(request.buffer_spec.shape, axis) != getattr(input_spec.shape, axis)
 		for request in requests if not request.per_worker
 	):
 		raise ValueError(f"bounded work must preserve the dispatched {axis} extent")
@@ -440,9 +470,10 @@ def _prepare_bounded_work(
 		_release_bounded_work(state, tuple(allocated))
 		raise
 	if requests and state.storage is not None:
-		state.artifacts.setdefault("bounded_work_allocations", []).append(
-			_bounded_work_report(state, requests, axis),
-		)
+		state.artifacts.setdefault("bounded_work_allocations", []).append({
+			**_bounded_work_report(state, requests, axis),
+			"units": getattr(input_spec.shape, axis) if axis is not None else None,
+		})
 	return requests
 
 
@@ -472,7 +503,6 @@ def _bounded_work_report(
 	return {
 		"scope": "window",
 		"unit_axis": axis,
-		"units": getattr(state.working_array.shape, axis) if axis is not None else None,
 		"buffers": buffers,
 		"managed_bytes": sum(buffer["bytes"] for buffer in buffers),
 		"allocation_count": len(requests),
@@ -531,13 +561,13 @@ def run_affine_fill_kernel(
 	_limit_worker_cpu_threads(stage)
 	from lftomo.pipeline.stages.geometry import transform_affine_projection
 
+	state = _worker_state(source, payload, work_range)
 	source_values = source.array()
 	target_values = target.array()
-	row_count = source.shape.Y
 	for projection in work_range.get_iter(IntIter):
 		image = source_values[type(source.shape).point_index(Theta=projection)]
 		transform_affine_projection(
-			stage, image, payload.source_window, projection, payload.dataset.physical_shape, row_count,
+			stage, image, state, projection,
 			target=target_values[type(target.shape).point_index(Theta=projection)],
 		)
 
@@ -873,7 +903,9 @@ class PipelineExecutor:
 			stage.params = original_params.model_copy(update={
 				"ncore": min(self.max_workers, original_params.ncore or budget),
 			})
-			stage.contract = type(stage).contract_for(stage.params)
+			stage.contract = replace(
+				type(stage).contract_for(stage.params), required_pad=original_contract.required_pad,
+			)
 		try:
 			return stage.run(state)
 		finally:
@@ -924,7 +956,7 @@ def run_bounded_sinogram_segment(
 						state.working_array, tuple(stages), _payload(state), work_range,
 						timing_observer is not None, work_keys,
 					)
-					for work_range in _work_ranges(state, "Y")
+					for work_range in _work_ranges(state, "Y", stage=stages[0])
 				))
 			except BaseException as error:
 				if failure_observer is not None:
@@ -938,8 +970,10 @@ def run_bounded_sinogram_segment(
 						member_samples[member_index].append(elapsed)
 		else:
 			# ndarray-only hermetic execution is deliberately serial.
-			for working, row_state in _work_states(state, "Y", work_keys=work_keys):
+			for working, row_state in _work_states(state, "Y", stage=stages[0], work_keys=work_keys):
 				for member_index, stage in enumerate(stages):
+					if row_state.work_range.start.Y not in stage._write_rows(row_state):
+						continue
 					if checkpoint is not None:
 						checkpoint()
 					started = time.perf_counter() if timing_observer is not None else None

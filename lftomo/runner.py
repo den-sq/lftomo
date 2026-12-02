@@ -976,11 +976,11 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 				),
 			),)
 		planned.append((
-			run, concrete, resolved_document, run_scan, segments,
+			run, concrete, resolved_document, run_scan, segments, planning_stages,
 		))
 	estimates = [
 		_estimated_output_bytes(concrete, segments[-1].dataset)
-		for _run, concrete, _document, _scan, segments in planned
+		for _run, concrete, _document, _scan, segments, _stages in planned
 	]
 	total_output = sum(estimates)
 	limit = recon.candidate_limits.max_estimated_output_bytes
@@ -992,7 +992,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		)
 	prepared = []
 	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
-	for run, concrete, resolved_document, run_scan, segments in planned:
+	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
@@ -1010,6 +1010,8 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		if resolution.compatibility is not None:
 			initial_artifacts["calibration_compatibility"] = resolution.compatibility
 		stages = [create_stage(config) for config in concrete.pipeline]
+		for stage, planned_stage in zip(stages, planning_stages, strict=True):
+			stage.contract = replace(stage.contract, required_pad=planned_stage.contract.required_pad)
 		# Validate every selected complete structure before the first projection
 		# Stage runs. Candidate N cannot fail contract validation after candidate
 		# N-1 has already produced output.
@@ -1238,19 +1240,17 @@ def _json_result(result: RunResult) -> dict[str, Any]:
 @click.option("--intermediate-root", type=click.Path(file_okay=False, path_type=Path),
 	help="Directory for fresh run-owned intermediate arrays (defaults to system temporary storage).")
 @click.option("--retain-intermediates", is_flag=True, help="Keep intermediate arrays after success or failure.")
-@click.option("--extra-pad-y", type=click.IntRange(min=0), default=0,
-	help="Optional runner-level detector-row padding.")
 def main(pipeline_path: Path, scan_path: Path, output_path: Path | None,
 			gpu: bool, json_output: bool, window_rows: int | None,
 			window_theta: int | None, window_columns: int | None, window_axis: str,
-			intermediate_root: Path | None, retain_intermediates: bool, extra_pad_y: int) -> None:
+			intermediate_root: Path | None, retain_intermediates: bool) -> None:
 	"""Execute PIPELINE_PATH (or a bundled template name) for SCAN_PATH."""
 	backend = Backend(name="numpy", supports_gpu=True) if gpu else NumpyBackend()
 	results = run_reconstruction(
 		pipeline_path, scan_path, output_path, backend,
 		window_config=WindowConfig(
 			rows=window_rows, theta=window_theta, columns=window_columns, axis=window_axis,
-			extra_pad=Y(extra_pad_y), intermediate_root=intermediate_root,
+			intermediate_root=intermediate_root,
 			retain_intermediates=retain_intermediates,
 		),
 	)

@@ -13,7 +13,7 @@ from lftomo.config import Recon, Scan, StageConfig
 from lftomo.pipeline import LocalArray, PipelineRunContext
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import BeamBandShiftNormalizeStage, create_stage
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 from tests.sample_data import attach_source_geometry
 
 
@@ -89,9 +89,16 @@ def test_shift_stretch_and_residual_recover_object_transmission(tmp_path, layout
 def test_row_roi_and_strided_theta_use_full_calibration_context(tmp_path):
 	data, _transmission, scan, ref = _fixture(tmp_path)
 	full = BeamBandShiftNormalizeStage().run(_state(data, scan, ref))
-	selected = BeamBandShiftNormalizeStage().run(_state(data[1:7:2, 19:27], scan, ref,
-		theta_start=1, theta_stride=2, y_start=19))
-	np.testing.assert_array_equal(np.asarray(selected.working_array), np.asarray(full.working_array)[1:7:2, 19:27])
+	state = _state(data[1:7:2, 19:27], scan, ref, theta_start=1, theta_stride=2, y_start=19)
+	state.source_window = state.source_window.rescope(pad=Y(2), pad_after=Y(1))
+	stage = BeamBandShiftNormalizeStage()
+	stage.contract = replace(stage.contract, required_pad=replace(
+		stage.contract.required_pad, future_pad=(Y(1), Y(0)),
+	))
+	selected = stage.run(state)
+	expected = data[1:7:2, 19:27].copy()
+	expected[:, 1:7] = np.asarray(full.working_array)[1:7:2, 20:26]
+	np.testing.assert_array_equal(np.asarray(selected.working_array), expected)
 
 
 def test_hdf5_maps_are_loaded_in_bounded_rows_and_preserve_normalization(tmp_path, monkeypatch):
@@ -153,13 +160,22 @@ def test_schedule_queries_acquisition_slots_after_dropped_and_selected_frames(tm
 @pytest.mark.system
 def test_process_dispatch_matches_serial(tmp_path):
 	data, _transmission, scan, ref = _fixture(tmp_path)
-	expected = np.asarray(BeamBandShiftNormalizeStage().run(_state(data, scan, ref)).working_array)
+	stage = BeamBandShiftNormalizeStage()
+	serial = _state(data, scan, ref)
+	serial.source_window = serial.source_window.rescope(pad=Y(3), pad_after=Y(4))
+	stage.contract = replace(stage.contract, required_pad=replace(
+		stage.contract.required_pad, future_pad=(Y(1), Y(2)),
+	))
+	expected = np.asarray(stage.run(serial).working_array)
+	np.testing.assert_array_equal(expected[:, :2], data[:, :2])
+	np.testing.assert_array_equal(expected[:, -2:], data[:, -2:])
 	with PipelineRunContext(max_workers=2) as context:
 		buffer = context.storage.allocate(ProjOrder(*data.shape), np.float32, role="raw_staging")
 		buffer.array()[...] = data
 		state = _state(data, scan, ref)
+		state.source_window = serial.source_window
 		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
-		result = context.executor.run_stage(state, BeamBandShiftNormalizeStage())
+		result = context.executor.run_stage(state, stage)
 		np.testing.assert_array_equal(np.asarray(result.working_array), expected)
 		assert not any(key.startswith("_beam_band_shift") for key in state.artifacts)
 
