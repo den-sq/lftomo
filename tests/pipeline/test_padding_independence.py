@@ -15,7 +15,7 @@ from tests.pipeline.test_geometry_stages import _state
 @pytest.mark.parametrize("kind,algorithm,params,package", [
 	("phase", "negative_log", {}, None),
 	("phase", "beta_scale", {}, None),
-	("stripe", "vo_sort", {"size": 3}, "scipy"),
+	("stripe", "vo_sort", {"size": 3}, "lftomo.prep.stripe"),
 	("movement_correct", "linear_shift", {"x": 0.5, "order": 1}, "scipy"),
 	("helical_correct", "index_remap", {"pitch_px_per_projection": 0, "crop_valid": False}, None),
 	("filter", "zinger", {}, "cv2"),
@@ -23,7 +23,7 @@ from tests.pipeline.test_geometry_stages import _state
 ])
 def test_unused_y_padding_does_not_change_window_rows(layout, kind, algorithm, params, package):
 	if package:
-		pytest.importorskip(package)
+		pytest.importorskip(package, exc_type=ImportError)
 	config = StageConfig(kind=kind, algorithm=algorithm, params=params)
 	source = np.random.default_rng(0).uniform(0.2, 1.2, (6, 12, 9)).astype(np.float32)
 	full = _state(source, config, ProjOrder)
