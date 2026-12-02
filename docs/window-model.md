@@ -37,16 +37,15 @@ win = TomoWindow(ProjOrder(Theta=1900, Y=24, X=2048), Y(12), Y(1024), Y(1), np.u
 | Each buffer row | `win.internal.int_iter()` | 12, 13, ... 35 |
 | A numpy index for each buffer row | `win.internal.slice_iter()` | `(:, 12, :)`, `(:, 13, :)`, ... |
 | The same padded area with other padding | `win.rescope(pad=Y(1))` | Rows 1013:1059, padded 1012:1060 |
-| Every window of a scan | `for win in dataset` | One `TomoWindow` per step. For 24 rows and padding 12: rows 24:48, padded 12:60, `internal` 12:36. Today the padding is cut at the first and last rows of the scan. Rule 2 below changes that |
+| Every window of a scan | `for win in dataset` | One `TomoWindow` per step. For 24 rows and padding 12: rows 24:48, padded 12:60, `internal` 12:36. The first and last windows of the scan keep their padding. Rule 2 says where those rows come from |
 
-The owner's X = 2 is not in the table above, because master cuts X padding to
-nothing today. It is in rule 2.
+The owner's X = 2 is in rule 2.
 
 ## The rules
 
 The rules come from the owner's answers of 28 to 30 November 2026. The quoted
-sentences are the owner's. Most of this is not built yet, so each rule also says
-what master does today.
+sentences are the owner's. All five rules are built on master as of
+2 December 2026.
 
 ### Rule 1. The rows a Stage writes
 
@@ -73,8 +72,6 @@ above: Paganin reads `window.rescope(pad=Y(1)).internal`, buffer rows 1:73, and
 it does not read rows 0 and 73. The window is made where it is used and nothing
 stores it.
 
-**Not built yet.** Today master goes through all 74 rows in every Stage.
-
 ### Rule 2. The edges of the scan, and X
 
 > window is rows 0 to 24, internal is 12 to 36, padded is effectively "-12" to 36, internal padded 0 to 48, and the pipeline needs a way to handle that "negative" rows are generated from somewhere other than the source data.
@@ -99,9 +96,9 @@ gives a generated row the white value of its edge row. Index a buffer only with
 `internal`. A scan row such as -12 is a legal numpy index, and it picks the
 wrong rows without an error.
 
-**Not built yet.** Today the data set cuts the padding to the rows that exist:
-the first window is 0:24, padded 0:36, `internal` 0:24, and X padding is
-always 0.
+One Stage fills again after the read. The owner's decision of 1 December 2026:
+"have zinger refill after its done." When zinger is done, its generated rows,
+columns and corners are copies of the edge it has just corrected.
 
 ### Rule 3. A thinned read
 
@@ -111,15 +108,10 @@ For every third projection out of 9, `window.int_iter("Theta")` gives 0, 3, 6,
 the projections in the scan, and `window.internal.int_iter("Theta")` gives
 0, 1, 2, their places in the buffer.
 
-**Not built yet.** Today `internal` also gives 0, 3, 6, and `source_index`
-exists to go around that.
-
 > Yes, reject padding on a thinned axis for now.
 
 A window refuses padding on an axis that the read thins. Today that is only
 Theta, and no Stage asks for it.
-
-**Not built yet.** Master does not refuse it today.
 
 > Keep packed_index in those 3 places: that explanation is clear, the calculation is correct, and it's from the correct object.
 
@@ -132,10 +124,7 @@ the kernel to read them while the current window computes. The owner approved
 the fourth place on #401. It does not index the window's own buffer. That is
 `internal`.
 
-The four places are on master. Master has one call more today: `publish` in
-`lftomo/runner.py` calls `window.with_pad().packed_index(window, ...)` to find
-the window's rows in its own buffer, in place of `internal`. That call goes when
-`internal` counts the rows read.
+The four places are on master, and there is no other call.
 
 ### Rule 4. After reconstruction
 
@@ -149,8 +138,7 @@ says where rows are.
 The owner's words on 30 November 2026: "Yes, the non-window paths should be
 removed."
 
-**Not built yet.** Today `source_window` may be `None`, and 14 places have a
-second path for that case. They go.
+A `PipelineState` made without a data set or a window raises `TypeError`.
 
 ## Words
 
