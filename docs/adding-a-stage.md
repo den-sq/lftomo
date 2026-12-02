@@ -152,10 +152,10 @@ warning that fixed-window parity does not imply whole-volume equivalence.
 
 Declare supported iteration directions in `window_axes`. A Stage can specify
 `required_window_axis` or `preferred_window_axis`; both must belong to its
-supported axes and cannot name a required full axis. For example, a projection
-FFT can prefer `Theta` to retain complete detector images, while a sinogram
-operator supports `Y`. The runner groups directions into sweeps and materializes
-their boundaries. See [windowed streaming](windowed-streaming.md) for size limits,
+supported axes and cannot name a required full axis. For example, an external
+Stage that consumes complete detector images can prefer `Theta`, while another
+external Stage supports only `Y`. The runner groups directions into sweeps and
+materializes their boundaries. See [windowed streaming](windowed-streaming.md) for size limits,
 intermediate lifecycle, and boundary restrictions.
 
 The nested `Params` model owns configured values. `StageParams` rejects unknown

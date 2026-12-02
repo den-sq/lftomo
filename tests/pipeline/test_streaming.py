@@ -303,12 +303,12 @@ def _selected_source(tmp_path, *, rows=12, theta=10, **selection):
 def test_directional_phase_context_retains_requested_padding(stage, config, caplog):
 	segments = resolve_streaming_segments([stage], _scan(), config)
 	assert len(segments) == 1
-	assert segments[0].axis == ("Y" if config.rows is None else "Theta")
+	assert segments[0].axis == "Y"
 	dataset = segments[0].dataset
-	assert all(window.shape.Y == 12 for window in dataset)
+	assert all(window.shape.Y == min(12, config.rows or 12) for window in dataset)
 	assert all(window.pad_before == dataset.pad_before and window.pad_after == dataset.pad_after
 		for window in dataset)
-	assert "Extent-sensitive" not in caplog.text
+	assert ("Extent-sensitive" in caplog.text) is (config.rows is not None)
 
 
 @pytest.mark.parametrize("first", [
@@ -330,8 +330,10 @@ def test_directional_segments_preserve_authored_order_and_stage_defaults(tmp_pat
 	scan, read = _selected_source(tmp_path)
 	y_stage = _DirectionalStage()
 	y_stage.contract = StageContract(window_axes=("Y",))
+	phase = PaganinStage(slope=500)
+	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	segments = resolve_streaming_segments(
-		[read, WeightedNormalizeStage(), PaganinStage(slope=500), y_stage],
+		[read, WeightedNormalizeStage(), phase, y_stage],
 		scan, WindowConfig(rows=4),
 	)
 	assert [(segment.start, segment.stop, segment.axis) for segment in segments] == [
@@ -348,8 +350,10 @@ def test_directional_segments_preserve_authored_order_and_stage_defaults(tmp_pat
 	(WindowConfig(columns=3), [6, 4]),
 ])
 def test_theta_default_matches_row_batch_and_explicit_theta_overrides(config, expected):
+	stage = BronnikovAidedCorrectionStage(alpha=2)
+	stage.contract = replace(stage.contract, preferred_window_axis="Theta")
 	dataset = resolve_streaming_segments(
-		[BronnikovAidedCorrectionStage(alpha=2)], _scan(rows=6, theta=10), config,
+		[stage], _scan(rows=6, theta=10), config,
 	)[0].dataset
 	assert [window.frange.length.Theta for window in dataset] == expected
 
@@ -391,8 +395,10 @@ def test_multimaterial_holds_all_selected_angles_for_its_internal_reconstruction
 
 def test_downstream_padding_expands_prior_materialized_coverage(tmp_path):
 	scan, read = _selected_source(tmp_path, y_start=3, y_stop=9)
+	phase = PaganinStage(slope=500)
+	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	segments = resolve_streaming_segments(
-		[read, PaganinStage(slope=500), _AsymmetricStage()], scan,
+		[read, phase, _AsymmetricStage()], scan,
 		WindowConfig(rows=2, theta=3),
 	)
 	assert [segment.axis for segment in segments] == ["Y", "Theta", "Y"]
@@ -457,9 +463,11 @@ def test_direction_planner_rejects_changed_geometry_before_boundary():
 		def output_window(self, source):
 			return source.with_output_padding(X(1))
 
+	phase = PaganinStage(slope=500)
+	phase.contract = replace(phase.contract, preferred_window_axis="Theta")
 	with pytest.raises(WindowPlanError, match="changes output geometry"):
 		resolve_streaming_segments(
-			[ExpandedStage(), PaganinStage(slope=500)], _scan(), WindowConfig(rows=3),
+			[ExpandedStage(), phase], _scan(), WindowConfig(rows=3),
 		)
 
 
@@ -468,6 +476,13 @@ def test_disabled_slope_phase_keeps_default_direction():
 		[PaganinStage(slope=500, enabled=False)], _scan(), WindowConfig(rows=3),
 	)
 	assert segment.axis == "Y"
+
+
+def _prefer_theta(monkeypatch, stage_type):
+	contract_for = stage_type.contract_for.__func__
+	monkeypatch.setattr(stage_type, "contract_for", classmethod(
+		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
+	))
 
 
 def _write_yaml(path: Path, value):

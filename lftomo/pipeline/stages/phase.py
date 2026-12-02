@@ -364,7 +364,6 @@ class PaganinFilterStage(ProjectionStage):
 				return replace(
 					cls.contract,
 					required_pad=required_pad,
-					preferred_window_axis="Theta",
 					produces_artifacts=cls.contract.produces_artifacts + ("phase_envelope",),
 					managed_artifacts=cls.contract.managed_artifacts + (
 						("phase_envelope",) if isinstance(params.envelope_m, list) else ()
@@ -373,7 +372,6 @@ class PaganinFilterStage(ProjectionStage):
 			return replace(
 				cls.contract,
 				required_pad=required_pad,
-				preferred_window_axis="Theta" if params.slope is not None else None,
 			)
 		return replace(
 			cls.contract,
@@ -602,7 +600,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def contract_for(cls, params: Params) -> StageContract:
 		if params.enabled:
 			return replace(
-				cls.contract, preferred_window_axis="Theta",
+				cls.contract,
 				required_pad=BacPadRequirement(alpha=params.alpha),
 			)
 		return replace(

@@ -180,7 +180,7 @@ def test_streaming_bac_matches_current_driver_at_full_selected_extent(
 	monkeypatch.setattr(tomopy, "recon", tomopy_reconstruct)
 	result = run_reconstruction(
 		pipeline_path, scan_path, streaming_output,
-		window_config=WindowConfig(rows=window_rows, theta=2),
+		window_config=WindowConfig(rows=window_rows, theta=2, axis="Theta"),
 	)[0]
 
 	assert "Extent-sensitive" not in caplog.text
