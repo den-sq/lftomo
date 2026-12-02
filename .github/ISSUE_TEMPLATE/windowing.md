@@ -14,6 +14,9 @@ Removed: ...
 
 If "Added" is not "none", stop here and wait for the owner.
 
+"Names" does not include the creation of private helper functions or other non-public API not directly
+addressed in the issue.
+
 ## Call sites
 
 | File and line | Now | Change to |

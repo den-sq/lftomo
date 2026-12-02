@@ -10,7 +10,6 @@
 
 - Existing facilities inspected: `<module.symbol>` — relevance/result
 - Canonical seams used: `<module.symbol>` — reused or extended, and how
-- Seam gate: existing `<test>` covers it / extended / added
 - New overlapping mechanisms: none / approved deviation with link
 - Load-bearing implementation decisions: none / list with rationale and the
   issue or discussion where each was surfaced before implementation

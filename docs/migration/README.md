@@ -110,8 +110,7 @@ Every stage PR additionally carries **provenance evidence** in the PR body —
 the canonical seams it uses, the existing seams searched, and evidence that
 each was exercised (e.g. no `projection_start` key in the run's artifacts;
 compatibility-helper imports gone), not just output equivalence — plus the
-existing numerical tests unchanged. Durable enforcement is the seam's
-repository-wide gate (see `AGENTS.md`), not a per-PR test.
+existing numerical tests unchanged.
 
 ## Data-copy ledger
 
