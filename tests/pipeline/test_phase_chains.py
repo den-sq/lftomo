@@ -6,11 +6,13 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
+	Backend,
 	LocalArray,
 	DataDomain,
 	DomainCompatibilityError,
 	PRESERVE,
 	Pipeline,
+	PipelineRunContext,
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import (
@@ -93,6 +95,52 @@ def test_split_phase_algorithms_are_registered_with_true_domain_effects():
 	assert first.contract.produces_domain is PRESERVE
 	assert terminal.occurrence_id == "terminal-log"
 	assert terminal.contract.produces_domain is DataDomain.ATTENUATION
+
+
+@pytest.mark.parametrize("params", [
+	{"slope": 1e-9},
+	{"material_alpha": 1.0},
+	{"envelope_m": 0.1},
+])
+def test_cuda_paganin_rejects_unsupported_material_retrieval(params):
+	with pytest.raises(ValueError, match="CUDA Paganin supports the alpha filter only"):
+		PaganinFilterStage(device="cuda", **params)
+
+
+def test_cuda_paganin_rejects_terminal_variant_and_cpu_backend():
+	with pytest.raises(ValueError, match="only by phase.paganin_filter"):
+		PaganinStage(device="cuda")
+	with pytest.raises(ValueError, match="requires GPU"):
+		validate_pipeline(
+			[PaganinFilterStage(device="cuda")], _scan(),
+			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+		)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_paganin_matches_cpu_transmission(layout):
+	pytest.importorskip("cupy")
+	expected = _fixture(layout)
+	actual = expected.copy()
+	_run([PaganinFilterStage(alpha=2)], expected, layout)
+	config = StageConfig(
+		kind="phase", algorithm="paganin_filter", params={"alpha": 2, "device": "cuda"},
+	)
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(layout(*actual.shape), actual.dtype)
+		buffer.array()[...] = actual
+		state = attach_source_geometry(
+			working_array=buffer, scan=_scan(), recon=Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, storage=context.storage, executor=context.executor,
+		)
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.TRANSMISSION,
+		).run(state)
+
+		np.testing.assert_allclose(np.asarray(result.working_array), expected, rtol=2e-6, atol=2e-7)
+		assert result.domain is DataDomain.TRANSMISSION
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import numpy as np
 from pydantic import Field, model_validator
@@ -21,6 +21,7 @@ from lftomo.pipeline.core import (
 	run_artifact,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.prep.phase import (
 	_wavelength,
 	negative_log as _negative_log,
@@ -250,10 +251,11 @@ def _paganin_transfer(
 	return 1 / (1 + ssd_cm * alpha * wavelength * w2 / (4 * np.pi))
 
 
-def _paganin_filter(image: np.ndarray, transfer: np.ndarray) -> np.ndarray:
+def _paganin_filter(image, transfer, *, array_namespace=np):
 	"""Return the transmission-like result of the Paganin Fourier filter."""
 
-	return np.real(np.fft.ifft2(np.fft.fft2(image) * transfer))
+	xp = array_namespace
+	return xp.real(xp.fft.ifft2(xp.fft.fft2(image) * transfer))
 
 
 def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
@@ -340,6 +342,7 @@ class PaganinFilterStage(ProjectionStage):
 	class Params(StageParams):
 		alpha: float = Field(default=0.06, gt=0)
 		enabled: bool = True
+		device: Literal["cpu", "cuda"] = "cpu"
 		slope: float | None = Field(default=None, gt=0)
 		material_alpha: float = 0.0
 		envelope_m: float | list | None = None
@@ -347,6 +350,13 @@ class PaganinFilterStage(ProjectionStage):
 
 		@model_validator(mode="after")
 		def validate_material_line(self):
+			if self.device == "cuda" and (
+				self.slope is not None or self.material_alpha != 0 or self.envelope_m is not None
+			):
+				raise ValueError(
+					"CUDA Paganin supports the alpha filter only; "
+					"slope/material retrieval requires device='cpu'"
+				)
 			if self.material_alpha != 0 and (self.slope is None or self.envelope_m is None):
 				raise ValueError("nonzero material_alpha requires slope and envelope_m")
 			if self.envelope_m is not None and self.slope is None:
@@ -355,6 +365,19 @@ class PaganinFilterStage(ProjectionStage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
+		contract = cls.contract
+		if params.device == "cuda":
+			if cls.name != "phase.paganin_filter":
+				raise ValueError("CUDA execution is supported only by phase.paganin_filter")
+			if params.enabled:
+				contract = replace(
+					contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+					runtime_requirements=(RuntimeRequirement(
+						capability="cupy-cuda", package="cupy", module="cupy",
+						probe_attributes=("asarray", "asnumpy", "fft"),
+						corrective_action="install a CuPy build compatible with the CUDA runtime",
+					),),
+				)
 		if params.enabled:
 			required_pad = (
 				PaganinPadRequirement(slope=params.slope) if params.slope is not None
@@ -362,7 +385,7 @@ class PaganinFilterStage(ProjectionStage):
 			)
 			if params.material_alpha != 0:
 				return replace(
-					cls.contract,
+					contract,
 					required_pad=required_pad,
 					produces_artifacts=cls.contract.produces_artifacts + ("phase_envelope",),
 					managed_artifacts=cls.contract.managed_artifacts + (
@@ -370,7 +393,7 @@ class PaganinFilterStage(ProjectionStage):
 					),
 				)
 			return replace(
-				cls.contract,
+				contract,
 				required_pad=required_pad,
 			)
 		return replace(
@@ -383,6 +406,35 @@ class PaganinFilterStage(ProjectionStage):
 			managed_artifacts=(),
 			required_pad=PadRequirement(),
 		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.enabled and self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns transient CUDA arrays and cuFFT work",
+			)
+
+	def run(self, state: PipelineState) -> PipelineState:
+		if not self.params.enabled or self.params.device == "cpu":
+			return super().run(state)
+		if not state.backend.supports_gpu:
+			raise TypeError("CUDA Paganin requires a GPU-capable backend")
+		try:
+			import cupy
+		except ImportError as error:
+			raise RuntimeError("CUDA Paganin requires a CuPy build compatible with the CUDA runtime") from error
+		from lftomo.pipeline.execution import run_projection_stage
+
+		self.prepare_projections(state)
+		# The managed host artifact is authoritative. Its device adapter exists
+		# only for this Stage call; CuPy owns the temporary projection arrays,
+		# FFT output/workspace, and its normal allocator/FFT-plan caches.
+		self._cuda_filter = cupy.asarray(buffer_view(state.artifacts["phase_filter"]))
+		try:
+			return self.finish_projections(run_projection_stage(self, state))
+		finally:
+			del self._cuda_filter
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		if self.params.enabled:
@@ -399,6 +451,12 @@ class PaganinFilterStage(ProjectionStage):
 			return None
 		if self.params.slope is not None:
 			return _slope_filtered(self, state, image)
+		if self.params.device == "cuda":
+			import cupy
+
+			return cupy.asnumpy(_paganin_filter(
+				cupy.asarray(image), self._cuda_filter, array_namespace=cupy,
+			))
 		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
 		return _paganin_filter(image, transfer)
 

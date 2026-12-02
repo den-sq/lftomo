@@ -75,6 +75,16 @@ on a thinned read. Padding on a thinned axis is rejected. See rule 3 of
 [the window model](window-model.md). Row/image views at numerical boundaries do
 not create child windows or change the held window's identity.
 
+`normalize.beam_band_shift` accepts `device: cuda`; CPU process execution
+remains the default. CUDA requires a GPU-capable backend and CuPy, and executes
+in one coordinator. Full-detector calibration preparation and managed host
+artifacts are unchanged. Each call uploads derived map/spline views and uses
+one device projection plus row-block work. Float64 spline weights are computed
+by the existing host formula; interpolation and float32 normalization share
+the CPU operation sequence. Device arrays and one downloaded host-plane
+temporary are numerical-library allocations, additional to managed storage;
+they are not persistent calibration artifacts.
+
 ## Calibrated Paganin material lines
 
 `phase.paganin` and `phase.paganin_filter` accept an optional `slope` in metres
@@ -82,6 +92,14 @@ for the line `delta = material_alpha + slope * mu`. Their existing `alpha`
 parameter remains the historical delta/beta filter coefficient; it is not the
 material-line intercept. Omitting `slope` preserves the existing arithmetic,
 FFT extent, and defaults exactly.
+
+For the alpha filter, `phase.paganin_filter` accepts `device: cuda` with a
+GPU-capable backend and a compatible CuPy installation; `device: cpu` is the
+default. CUDA uses the same Fourier transfer and canonical read/write windows.
+One engine invocation owns its transient device arrays and uploads the managed
+host filter once per Stage call. CuPy owns FFT workspace and allocator caches;
+these are additional to managed host storage. CUDA does not support the
+slope/material path or the terminal `phase.paganin` variant.
 
 ```yaml
 - kind: phase

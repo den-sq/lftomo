@@ -10,7 +10,7 @@ from lftomo.calibration import (
 	BeamBandShiftModel, CalibrationBuildSession, CalibrationBundle, CalibrationManifest, stream_sha256,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, PipelineRunContext
+from lftomo.pipeline import Backend, LocalArray, Pipeline, PipelineRunContext
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import BeamBandShiftNormalizeStage, create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
@@ -140,11 +140,47 @@ def test_band_shift_model_roundtrips_as_component_authority(tmp_path):
 	assert model.yc == 32
 	assert model.residual_component == "residual"
 	stage = create_stage(StageConfig(kind="normalize", algorithm="beam_band_shift"))
-	assert stage.params.model_dump() == {"schedule_component": "beam_schedule"}
+	assert stage.params.model_dump() == {"schedule_component": "beam_schedule", "device": "cpu"}
 	assert stage.contract.accepts_domain == (DataDomain.RAW,)
 	assert stage.contract.produces_domain is DataDomain.TRANSMISSION
 	with pytest.raises(ValueError, match="nonzero dy_end"):
 		BeamBandShiftModel(yc=32, residual_component="residual")
+
+
+def test_cuda_band_shift_rejects_cpu_backend_before_preparation(tmp_path):
+	data, _transmission, scan, ref = _fixture(tmp_path)
+	stage = create_stage(StageConfig(
+		kind="normalize", algorithm="beam_band_shift", params={"device": "cuda"},
+	))
+	state = _state(data, scan, ref)
+	with pytest.raises(TypeError, match="GPU-capable backend"):
+		stage.run(state)
+	assert set(state.artifacts) == {"calibration_bundle"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_band_shift_recovers_object_transmission(tmp_path, layout):
+	pytest.importorskip("cupy")
+	data, transmission, scan, ref = _fixture(tmp_path)
+	state = _state(data, scan, ref, layout)
+	expected = np.broadcast_to(transmission, data.shape)
+	if layout is SinoOrder:
+		expected = expected.transpose(1, 0, 2)
+	config = StageConfig(
+		kind="normalize", algorithm="beam_band_shift", params={"device": "cuda"},
+	)
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(state.working_array.shape, state.working_array.dtype)
+		buffer.array()[...] = np.asarray(state.working_array)
+		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.RAW,
+		).run(state)
+
+		np.testing.assert_allclose(np.asarray(result.working_array), expected, rtol=2e-6, atol=2e-7)
+		assert result.domain is DataDomain.TRANSMISSION
 
 
 def test_schedule_queries_acquisition_slots_after_dropped_and_selected_frames(tmp_path):
