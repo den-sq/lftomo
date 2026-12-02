@@ -15,6 +15,8 @@ from tests.pipeline.test_geometry_stages import _state
 @pytest.mark.parametrize("kind,algorithm,params,package", [
 	("phase", "negative_log", {}, None),
 	("phase", "beta_scale", {}, None),
+	("phase", "paganin_filter", {}, None),
+	("phase", "bac_correction", {"alpha": 2.0}, None),
 	("stripe", "vo_sort", {"size": 3}, "lftomo.prep.stripe"),
 	("movement_correct", "linear_shift", {"x": 0.5, "order": 1}, "scipy"),
 	("helical_correct", "index_remap", {"pitch_px_per_projection": 0, "crop_valid": False}, None),
@@ -25,8 +27,9 @@ def test_unused_y_padding_does_not_change_window_rows(layout, kind, algorithm, p
 	if package:
 		pytest.importorskip(package, exc_type=ImportError)
 	config = StageConfig(kind=kind, algorithm=algorithm, params=params)
-	source = np.random.default_rng(0).uniform(0.2, 1.2, (6, 12, 9)).astype(np.float32)
+	source = np.random.default_rng(0).uniform(0.2, 1.2, (6, 60, 9)).astype(np.float32)
 	full = _state(source, config, ProjOrder)
+	full.scan.geometry.pixel_size_um, full.scan.geometry.ssd_cm = 0.65, 8.6
 	stage = create_stage(config)
 	before, after = stage.contract.required_pad.resolve(
 		full.scan, full.dataset.step_shape, physical_shape=full.dataset.physical_shape,
@@ -34,7 +37,7 @@ def test_unused_y_padding_does_not_change_window_rows(layout, kind, algorithm, p
 	outputs = []
 	for extra in (0, 2):
 		window = TomoWindow.from_bounds(
-			full.dataset.physical_shape, y=(4, 8),
+			full.dataset.physical_shape, y=(26, 34),
 			halo=(Y(before.Y + extra), Y(after.Y + extra)), dtype=np.float32,
 		)
 		values = source[window.with_pad().index].copy()
