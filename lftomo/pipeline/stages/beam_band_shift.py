@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from typing import Literal
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, spline_filter
 
 from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
-from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams, run_artifact
+from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams, run_artifact
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import TypedBuffer, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
@@ -30,8 +32,11 @@ class _RowSpline:
 	"""
 
 	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int,
-			acc: np.ndarray, tap: np.ndarray):
+			acc: np.ndarray, tap: np.ndarray, *, array_namespace=np):
 		self.columns = columns
+		self.xp = array_namespace
+		# Keep the existing float64 coordinate/weight arithmetic on the host;
+		# a device receives those exact coefficients, not another model evaluation.
 		y = np.arange(rows) * scale + offset
 		base = np.floor(y)
 		t = y - base
@@ -40,16 +45,20 @@ class _RowSpline:
 			(1 - t) ** 3 / 6, (3 * t**3 - 6 * t**2 + 4) / 6,
 			(-3 * t**3 + 3 * t**2 + 3 * t + 1) / 6, t**3 / 6,
 		)
+		if array_namespace is not np:
+			self.start = array_namespace.asarray(self.start)
+			self.weights = tuple(array_namespace.asarray(weight) for weight in self.weights)
 		self.acc, self.tap = acc, tap
 
 	def __call__(self, lo: int, hi: int, out: np.ndarray) -> None:
 		"""Write output rows ``lo:hi`` into ``out``."""
 
 		rows = self.columns.shape[0]
+		xp = self.xp
 		a, b = self.acc[:hi - lo], self.tap[:hi - lo]
 		for j, weight in enumerate(self.weights):
 			target = a if j == 0 else b
-			np.take(self.columns, np.clip(self.start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
+			xp.take(self.columns, xp.clip(self.start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
 			target *= weight[lo:hi, None]
 			if j:
 				a += b
@@ -93,8 +102,34 @@ class BeamBandShiftNormalizeStage(Stage):
 
 	class Params(StageParams):
 		schedule_component: str = "beam_schedule"
+		device: Literal["cpu", "cuda"] = "cpu"
+
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		if params.device == "cpu":
+			return cls.contract
+		return replace(
+			cls.contract,
+			resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(
+				capability="cupy-cuda", package="cupy", module="cupy",
+				probe_attributes=("asarray", "asnumpy", "take", "exp"),
+				corrective_action="install a CuPy build compatible with the CUDA runtime",
+			),),
+		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns transient CUDA calibration and projection arrays",
+			)
 
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if self.params.device == "cuda":
+			# Device blocks are numerical-library temporaries, not CPU worker work.
+			return ()
 		# Each projection is warped and applied in row blocks, so a worker needs
 		# one block, not a detector-sized warp plane per projection. One float64
 		# request holds the two spline accumulators and, as float32, the warp and
@@ -211,12 +246,20 @@ class BeamBandShiftNormalizeStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
+		xp = np
+		if self.params.device == "cuda":
+			if not state.backend.supports_gpu:
+				raise TypeError("CUDA beam normalization requires a GPU-capable backend")
+			try:
+				import cupy as xp
+			except ImportError as error:
+				raise RuntimeError("CUDA beam normalization requires a compatible CuPy build") from error
 		owned_preparation = _PREPARED not in state.artifacts
 		if owned_preparation:
 			self.prepare(state)
 		requests = ()
 		try:
-			if _WORK not in state.artifacts:
+			if xp is np and _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
 			output, data = _normalization_output(state)
 			prepared = state.artifacts[_PREPARED]
@@ -224,16 +267,21 @@ class BeamBandShiftNormalizeStage(Stage):
 			writes = self._window(state)
 			source = _read_window(state, writes)
 			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
-			# The executor hands each worker its own per-worker blocks.
-			work = buffer_view(state.artifacts[_WORK])[0]
 			rows = min(_ROW_BLOCK, writes.shape.Y)
+			# CPU workers receive managed blocks. CUDA owns one call-local block
+			# and projection, selected map adapters, and the full spline adapter.
+			# Host calibration artifacts remain authoritative and reusable.
+			work = (
+				buffer_view(state.artifacts[_WORK])[0] if xp is np
+				else xp.empty((3 * rows, writes.shape.X), dtype=xp.float64)
+			)
 			acc, tap = work[:rows, :source.shape.X], work[rows:2 * rows, :source.shape.X]
 			warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)[:, :, :source.shape.X]
 			selection = source.axis_slice("Y"), source.axis_slice("X")
-			gain, dark, texture = (buffer_view(prepared.buffers[key])[selection] for key in ("gain", "dark", "texture"))
+			gain, dark, texture = (xp.asarray(buffer_view(prepared.buffers[key])[selection]) for key in ("gain", "dark", "texture"))
 			# np.take on a strided view copies the whole plane per row block.
-			columns = np.ascontiguousarray(buffer_view(prepared.buffers["spline"])[:, selection[1]])
-			residual = None if "residual" not in prepared.buffers else buffer_view(prepared.buffers["residual"])[selection]
+			columns = xp.ascontiguousarray(xp.asarray(buffer_view(prepared.buffers["spline"])[:, selection[1]]))
+			residual = None if "residual" not in prepared.buffers else xp.asarray(buffer_view(prepared.buffers["residual"])[selection])
 			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos)
 			held = state.source_window.with_pad().int_iter("Theta")
 			for index in state.work_indices("Theta"):
@@ -248,31 +296,36 @@ class BeamBandShiftNormalizeStage(Stage):
 				spline = _RowSpline(
 					columns, 1 / magnification,
 					model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
-					source.shape.Y, acc, tap,
+					source.shape.Y, acc, tap, array_namespace=xp,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
-				image = data[state.layout.point_index(Theta=index)]
+				host_image = data[state.layout.point_index(Theta=index)]
+				image = host_image if xp is np else xp.asarray(host_image)
 				for lo in range(0, source.shape.Y, _ROW_BLOCK):
 					hi = min(source.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
 					spline(lo, hi, block)
-					np.subtract(block, texture[lo:hi], out=block)
-					np.exp(block, out=block)
+					xp.subtract(block, texture[lo:hi], out=block)
+					xp.exp(block, out=block)
 					if residual is not None:
 						line = lines[:hi - lo]
-						np.multiply(residual[lo:hi], scale, out=line)
-						np.exp(line, out=line)
-						np.multiply(block, line, out=block)
-					np.multiply(block, gain[lo:hi], out=block)
+						xp.multiply(residual[lo:hi], scale, out=line)
+						xp.exp(line, out=line)
+						xp.multiply(block, line, out=block)
+					xp.multiply(block, gain[lo:hi], out=block)
 					rows = image[kept.axis_slice("Y"), kept.axis_slice("X")][lo:hi]
-					np.subtract(rows, dark[lo:hi], out=rows)
-					np.divide(rows, block, out=rows)
+					xp.subtract(rows, dark[lo:hi], out=rows)
+					xp.divide(rows, block, out=rows)
 				rows = kept.axis_slice("Y")
 				image[:rows.start] = image[rows.start]
 				image[rows.stop:] = image[rows.stop - 1]
 				kept_columns = kept.axis_slice("X")
 				image[:, :kept_columns.start] = image[:, kept_columns.start:kept_columns.start + 1]
 				image[:, kept_columns.stop:] = image[:, kept_columns.stop - 1:kept_columns.stop]
+				if xp is not np:
+					# One host-plane temporary accommodates strided managed output
+					# views; no device array survives this Stage call.
+					host_image[...] = xp.asnumpy(image)
 		finally:
 			_release_bounded_work(state, requests)
 			if owned_preparation:

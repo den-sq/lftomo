@@ -79,6 +79,49 @@ resident within a bounded memory budget, including calibration, halos and
 external-library workspaces. Any required host staging must be explicit;
 whole-volume residency and a single upload/download are not assumed.
 
+## Initial CUDA stage checkpoint
+
+The first code checkpoint exposes `device: cuda` on
+`normalize.beam_band_shift` and the alpha-only `phase.paganin_filter`.
+CPU remains the default. These are per-stage accelerators: working buffers and
+calibration/filter artifacts remain managed host allocations, and projections
+are uploaded and downloaded within each stage. Device adapters and numerical
+workspaces last for the stage call; CuPy may retain allocator and FFT caches.
+This checkpoint does not implement managed device buffers or residency across
+stages, and does not integrate the separate Gridrec adapter or the experimental
+AAA592 pre/post beam-model extension.
+
+Configure the stages in an otherwise valid pipeline as follows, retaining the
+existing calibration bundle for beam normalization:
+
+```yaml
+- kind: normalize
+  algorithm: beam_band_shift
+  params: {device: cuda, schedule_component: beam_schedule}
+# Other selected preprocessing stages remain in their existing order.
+- kind: phase
+  algorithm: paganin_filter
+  params: {device: cuda, alpha: 0.06}
+```
+
+Select the actual scientific parameters independently of the device. The
+runner needs `--gpu` and a compatible CuPy installation. Programmatic callers
+use the existing `Backend(name="numpy", supports_gpu=True)` declaration. CUDA
+Paganin currently rejects slope/material retrieval and terminal phase variants.
+The shared CPU formulas still own spline coefficients and the Fourier transfer;
+their existing precision is preserved, including float64 intermediates.
+
+Portable GPU checks can run on either worker's configured CUDA environment:
+
+```bash
+LFTOMO_RUN_INTEGRATION=1 python -m pytest --run-integration -q \
+  tests/calibration/test_beam_band_shift.py \
+  tests/pipeline/test_phase_chains.py -k cuda
+```
+
+Inspect the result for skips: numerical CUDA tests require CuPy and working
+GPU access. Validation-only tests also run without CUDA hardware.
+
 ## Checkpoints and evidence
 
 Keep residency/performance changes separate from changes to calibration,

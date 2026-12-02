@@ -2,7 +2,7 @@
 
 from lftomo.config import StageConfig
 from lftomo.evaluation.stage import EvaluationStage
-from lftomo.pipeline.dispatch import STAGE_DISPATCH, dispatch_for_stage
+from lftomo.pipeline.dispatch import DispatchSpec, STAGE_DISPATCH, dispatch_for_stage
 
 from .center import EntropyLocalCenterStage, ManualCenterStage, PhaseCorrelationCenterStage, VoCenterStage
 from .filter import BilateralFilterStage, ZingerFilterStage
@@ -139,7 +139,8 @@ def create_stage(config: StageConfig):
 	from_config = getattr(stage_type, "from_config", None)
 	stage = from_config(config) if from_config is not None else stage_type(**config.params)
 	stage.occurrence_id = config.id
-	stage.dispatch = STAGE_DISPATCH[key]
+	if not isinstance(getattr(stage, "dispatch", None), DispatchSpec):
+		stage.dispatch = STAGE_DISPATCH[key]
 	return stage
 
 
