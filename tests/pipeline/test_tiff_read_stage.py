@@ -115,7 +115,7 @@ def test_registered_tiff_stack_stage_reads_natural_order_into_pipeline(tmp_path)
 	projection_dir.mkdir()
 	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
 	for index in (2, 0, 3, 1):
-		tf.imwrite(projection_dir / f"projection_{index}.tif", stack[index])
+		tf.imwrite(projection_dir / f"projection_{index}.tif", stack[index], rowsperstrip=2)
 	config = StageConfig(
 		kind="read", algorithm="tiff_stack", params={"order": "sinogram", "threads": 2}
 	)
@@ -167,7 +167,7 @@ def test_tiff_stack_stage_reads_bounded_theta_and_y_window(tmp_path):
 	projection_dir.mkdir()
 	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
 	for index, image in enumerate(stack):
-		tf.imwrite(projection_dir / f"projection_{index}.tif", image)
+		tf.imwrite(projection_dir / f"projection_{index}.tif", image, rowsperstrip=2)
 	config = StageConfig(
 		kind="read", algorithm="tiff_stack",
 		params={"theta_start": 1, "theta_stop": 4, "y_start": 2, "y_stop": 5},
