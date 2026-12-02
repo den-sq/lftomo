@@ -93,7 +93,7 @@ class ReplayableExecutor:
 	def validate(self, _recon):
 		return None
 
-	def validate_identity(self, _identity):
+	def validate_identity(self, _identity, _output_root):
 		return None
 
 	def replay_document(self):

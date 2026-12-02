@@ -364,7 +364,7 @@ class _SupervisedTrialExecution:
 
 TrialExecutor = Callable[[TrialIdentity, Path], TrialExecution]
 CandidateValidator = Callable[[Recon], None]
-IdentityValidator = Callable[[TrialIdentity], None]
+IdentityValidator = Callable[[TrialIdentity, Path], None]
 
 
 def _peak_memory_bytes() -> int:
@@ -591,16 +591,16 @@ class IndependentExperimentRunner:
 				))
 				continue
 			identity = self._identity(item)
+			trial_root = self.root / "trials" / identity.trial_id.value
 			if self.identity_validator is not None:
 				try:
-					self.identity_validator(identity.model_copy(deep=True))
+					self.identity_validator(identity.model_copy(deep=True), trial_root)
 				except Exception as error:
 					failures.append(ValidationFailure(
 						candidate_key=item.candidate_key,
 						message=f"{type(error).__name__}: {error}",
 					))
 					continue
-			trial_root = self.root / "trials" / identity.trial_id.value
 			prepared.append(PreparedTrial(
 				selected=item,
 				identity=identity,

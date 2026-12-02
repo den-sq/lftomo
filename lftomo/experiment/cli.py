@@ -215,10 +215,14 @@ class PipelineTrialExecutor:
 			recon.output_path = output_root / "output"
 		return recon
 
-	def validate_identity(self, identity) -> None:
+	def validate_identity(self, identity, output_root: Path) -> None:
 		for window_id, window in identity.fidelity.windows.items():
-			recon = self._window_recon(identity, window_id, window, Path("validation") / window_id)
-			plan_run(recon, self.resolved_scan, source_window=window.with_pad(["Y"]), whole_selection=True)
+			window_root = output_root / "windows" / window_id
+			recon = self._window_recon(identity, window_id, window, window_root)
+			plan_run(
+				recon, self.resolved_scan, pipeline_root=window_root,
+				source_window=window.with_pad(["Y"]), whole_selection=True,
+			)
 
 	@staticmethod
 	def _prefix_candidate_id(identity, window_id: str) -> str:
@@ -391,15 +395,10 @@ class PipelineTrialExecutor:
 				)
 				pipeline.plan = plan
 				return pipeline.run(state)
-			if context is None and (decision is None or decision.action != "cache"):
-				result = run_reconstruction(
-					pipeline_path, self.resolved_scan, source_window=window.with_pad(["Y"]),
-				)[0]
-			else:
-				result = run_reconstruction(
-					pipeline_path, self.resolved_scan, state_executor=execute_state,
-					source_window=window.with_pad(["Y"]),
-				)[0]
+			result = run_reconstruction(
+				pipeline_path, self.resolved_scan, state_executor=execute_state,
+				source_window=window.with_pad(["Y"]),
+			)[0]
 			window_artifacts = dict(result.artifacts)
 			raw_previews = window_artifacts.pop("preview_images", {})
 			artifact = window_artifacts.get("metrics", {})
