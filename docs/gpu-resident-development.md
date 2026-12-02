@@ -8,6 +8,8 @@ backend is already implemented.
 
 ## Branches and integration
 
+The [AAA592 GPU experiment plan](aaa592-gpu-experiment-plan.md) gives the implementation order, proposed division of work and reconstruction comparisons.
+
 - `experiment/gpu-resident` is the shared integration branch. The primary
   AAA592 reconstruction worker is its initial integrator and pushes coherent,
   checked milestones there.
