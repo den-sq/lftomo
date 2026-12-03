@@ -149,7 +149,8 @@ this width, and building it calls `free_all_blocks()` on the default pool).
 `run_artifact` builds arrays of a given shape and dtype, so a `GridrecGPU` plan
 needs either a stage-local cache keyed by a signature (angles, padded width,
 filter and parameters, `legacy_gain`, mode, ifft) or a new artifact kind with
-eviction under the VRAM budget.
+eviction under the VRAM budget. The CUDA sinogram span now keeps the plan
+across windows as a device artifact on the storage backend (decision 5).
 
 ### 5. Loops, batching and asynchrony
 
@@ -202,6 +203,14 @@ bitwise; record the block size.
 4. Host slab backend: full-slab pinning vs pinned ring; `cudaHostRegister` on
    shm; taking over the `packed_index` sites.
 5. Gridrec plan: stage-local cache vs managed device artifact; eviction.
+   Interim (owner, 2026-12-03): the plan stays a device artifact on the
+   storage backend (`StorageBackend.cuda_artifact`, key `gridrec_plan`),
+   reused while its signature holds, released when the run context exits and
+   never evicted. Longer term: a managed device artifact in a location-aware
+   allocation schedule (shared memory, page-locked host memory, device) that
+   reports a peak per location, so the plan, the CUDA spans' row blocks and
+   Gridrec buffers, and page-locked staging are planned with interfaces 1
+   and 3 rather than sized only at run time.
 6. Resume granularity and mechanism.
 7. Tolerance policy across strategies and versus the CPU path (Vo sort ties
    differ between CPU and GPU; compare those steps with the current CUDA path).
