@@ -1,5 +1,6 @@
 from dataclasses import FrozenInstanceError, replace
 from functools import partial
+from pathlib import Path
 import numpy as np
 import pytest
 
@@ -110,6 +111,24 @@ def test_creation():
 
 	with pytest.raises(TypeError):
 		tds = TomoDataSet.from_range(fov, shape, 24, dtype=dtype, work_dtype=work_dtype)
+
+
+def test_dataset_documents_leave_out_the_probed_source_listing():
+	shape = ProjOrder(Theta=3, Y=4, X=4)
+	geometry = dict(dtype=np.uint16, angles=_uniform_angles(3))
+	planned = TomoDataSet.from_range(CTFov(3, 180, 1), shape, Y(2), **geometry)
+	files = tuple(Path(f"projection_{index}.tif") for index in range(3))
+	probed = TomoDataSet.from_range(
+		CTFov(3, 180, 1), shape, Y(2), **geometry, source_files=list(files), source_page_offset=8,
+	)
+	assert probed.source_files == files
+
+	document = CONVERTER.unstructure(probed)
+	assert document == CONVERTER.unstructure(planned)
+	restored = CONVERTER.structure(document, DataRef)
+	assert (restored.source_files, restored.source_page_offset) == (None, None)
+	with pytest.raises(ValueError, match="provenance length does not match"):
+		TomoDataSet.from_range(CTFov(3, 180, 1), shape, Y(2), **geometry, source_files=files[:2])
 
 
 def test_dataset_methods():

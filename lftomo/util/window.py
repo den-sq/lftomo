@@ -388,6 +388,12 @@ class TomoDataSet(DataRef):
 	fov: CTFov = field(kw_only=True)
 	angles: np.ndarray | None = field(default=None, kw_only=True)
 	acquisition_indices: np.ndarray | None = field(default=None, kw_only=True)
+	# A stack of single-page TIFFs, resolved once at plan time: the naturally
+	# sorted files, and the image data offset of every file the size of the
+	# first, or None if they differ. Only the coordinating read uses them;
+	# worker payloads and plan documents leave them out.
+	source_files: tuple[Path, ...] | None = field(default=None, kw_only=True, repr=False)
+	source_page_offset: int | None = field(default=None, kw_only=True)
 	angle_steps: InitVar[np.ndarray | None] = field(default=None, kw_only=True)
 
 	def __post_init__(self, angle_steps: np.ndarray | None):
@@ -424,20 +430,24 @@ class TomoDataSet(DataRef):
 			if self.acquisition_indices is None
 			else np.asarray(self.acquisition_indices, dtype=np.int64)
 		)
+		source_files = None if self.source_files is None else tuple(self.source_files)
 		if len(angles) != self.physical_shape.Theta \
-				or len(acquisition_indices) != self.physical_shape.Theta:
+				or len(acquisition_indices) != self.physical_shape.Theta \
+				or (source_files is not None and len(source_files) != self.physical_shape.Theta):
 			raise ValueError("TomoDataSet provenance length does not match its physical Theta shape")
 		angles.setflags(write=False)
 		acquisition_indices.setflags(write=False)
 		object.__setattr__(self, "angles", angles)
 		object.__setattr__(self, "acquisition_indices", acquisition_indices)
+		object.__setattr__(self, "source_files", source_files)
 
 	@classmethod
 	def from_range(cls, fov: CTFov, shape: DataShape, over: DataRange | DataShape,
 					angle_steps: np.ndarray = None, dtype: type = np.int16,
 					work_dtype: type = np.float32, *, angles: np.ndarray = None,
 					acquisition_indices: np.ndarray = None, pad: DataShape = None,
-					pad_after: DataShape = None, sample_step: DataShape = None) -> Self:
+					pad_after: DataShape = None, sample_step: DataShape = None,
+					source_files: tuple[Path, ...] = None, source_page_offset: int = None) -> Self:
 		""" Initializes DataWindowSet.
 
 			:param ds_shape: Shape of the overall dataset.
@@ -482,6 +492,7 @@ class TomoDataSet(DataRef):
 			sample_step=sample_step, fov=fov,
 			angles=None if angles is None else np.asarray(angles, dtype=np.float32),
 			angle_steps=angle_steps, acquisition_indices=acquisition_indices,
+			source_files=source_files, source_page_offset=source_page_offset,
 		)
 
 	def full_window(self) -> TomoWindow:

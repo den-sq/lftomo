@@ -82,10 +82,43 @@ def _direct_tiff_page(page) -> tuple[tuple[int, int], np.dtype, int]:
 	return page.shape, np.dtype(page.dtype), int(page.dataoffsets[0])
 
 
+def _tiff_stack_page_offset(source_files: Sequence[PathLike]) -> int | None:
+	"""Return page 0's data offset if every file of the first file's size has its layout.
+
+	``_tiff_window_sources`` reads a file of the first file's size at this offset
+	without opening its header, so each such file's header is checked here, once.
+	If one has another shape, dtype or offset, or cannot be read directly, return
+	None, and every header is read and checked in each window.
+	"""
+
+	def layout(path):
+		try:
+			with tf.TiffFile(path) as handle:
+				return _direct_tiff_page(handle.pages[0])
+		except (ValueError, tf.TiffFileError):
+			return None
+
+	first = layout(source_files[0])
+	size = os.stat(source_files[0]).st_size
+	if first is None or any(
+		os.stat(path).st_size == size and layout(path) != first for path in source_files[1:]
+	):
+		return None
+	return first[2]
+
+
 def _tiff_window_sources(
-	source_files: Sequence[PathLike], window: TomoWindow,
+	source_files: Sequence[PathLike], window: TomoWindow, source_page_offset: int | None = None,
 ) -> tuple[ProjOrder, np.dtype, list[tuple[Path, int]]]:
-	files = [Path(path) for path in source_files]
+	"""Return the stack's shape and dtype, and each window projection's file and data offset.
+
+	``source_page_offset`` comes from ``_tiff_stack_page_offset`` when the run was
+	planned. While the first file's page 0 still starts there, another file of the
+	same size is read at that offset without opening it here; a file of any other
+	size has its header read and checked.
+	"""
+
+	files = source_files
 	if not files:
 		raise ValueError("TIFF source list is empty")
 	indices = range(*window.axis_slice("Theta").indices(2 ** 63 - 1))
@@ -101,18 +134,22 @@ def _tiff_window_sources(
 				shape, page_dtype, offset = _direct_tiff_page(handle.pages[index])
 				if shape != (first_rows, first_columns) or page_dtype != dtype:
 					raise ValueError("TIFF pages must have one shape and dtype")
-				sources.append((files[0], offset))
+				sources.append((Path(files[0]), offset))
 			return ProjOrder(count, first_rows, first_columns), dtype, sources
 	count = len(files)
 	if not indices or indices[-1] >= count:
 		raise ValueError("TIFF Theta window exceeds the source stack")
-	sources = [(files[indices[0]], first_offset)] if indices[0] == 0 else []
+	first_size = os.stat(files[0]).st_size if source_page_offset == first_offset else None
+	sources = [(Path(files[indices[0]]), first_offset)] if indices[0] == 0 else []
 	for index in indices[len(sources):]:
+		if first_size is not None and os.stat(files[index]).st_size == first_size:
+			sources.append((Path(files[index]), first_offset))
+			continue
 		with tf.TiffFile(files[index]) as handle:
 			shape, page_dtype, offset = _direct_tiff_page(handle.pages[0])
 		if shape != (first_rows, first_columns) or page_dtype != dtype:
 			raise ValueError("TIFF files must have one shape and dtype")
-		sources.append((files[index], offset))
+		sources.append((Path(files[index]), offset))
 	return ProjOrder(count, first_rows, first_columns), dtype, sources
 
 
@@ -280,9 +317,9 @@ def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) 
 
 def _tiff_read_geometry(
 	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	layout: type[DataShape],
+	layout: type[DataShape], source_page_offset: int | None,
 ) -> tuple[list[tuple[Path, int]], DataShape, DataShape, DataRange, DataRange]:
-	physical_shape, dtype, sources = _tiff_window_sources(source_files, window)
+	physical_shape, dtype, sources = _tiff_window_sources(source_files, window, source_page_offset)
 	if np.dtype(window.dtype) != dtype:
 		raise ValueError("TIFF dtype changed after the plan-time metadata probe")
 	if window.pos + window.shape > physical_shape:
@@ -304,12 +341,12 @@ def _tiff_read_geometry(
 
 def distribute_tiff_read(
 	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	thread_max: int = cpu_count() * 2,
+	thread_max: int = cpu_count() * 2, *, source_page_offset: int | None = None,
 ) -> None:
 	"""Read a canonical source window into a projection-order buffer."""
 
 	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
-		source_files, target_mem, window, ProjOrder,
+		source_files, target_mem, window, ProjOrder, source_page_offset,
 	)
 	target = byte_buffer(target_mem)
 	calls = []
@@ -340,12 +377,12 @@ def distribute_tiff_read(
 
 def distribute_tiff_sinogram_read(
 	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	thread_max: int = cpu_count() * 2,
+	thread_max: int = cpu_count() * 2, *, source_page_offset: int | None = None,
 ) -> None:
 	"""Read a canonical source window into a sinogram-order buffer."""
 
 	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
-		source_files, target_mem, window, SinoOrder,
+		source_files, target_mem, window, SinoOrder, source_page_offset,
 	)
 	target = byte_buffer(target_mem)
 	calls = []

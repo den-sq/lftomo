@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pytest
 import tifffile as tf
@@ -18,9 +20,12 @@ from lftomo.pipeline import (
 	PipelineState,
 	Stage,
 	StageContract,
+	WindowConfig,
 	resolve_streaming_plan,
 )
 from lftomo.storage import LocalArray
+from lftomo.pipeline.core import ProjectionStage
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import _read_spec
@@ -295,3 +300,182 @@ def test_legacy_tiff_chunk_parameters_are_not_runtime_stage_state():
 	stage = create_stage(config)
 	assert not hasattr(stage, "sinogram_chunk_size")
 	assert not hasattr(stage, "chunk_overlap")
+
+
+def _stack_scan(path, count, rows, columns):
+	return Scan(
+		energy_keV=20,
+		pixel_size_um=1.0,
+		n_projections=count,
+		degrees_per_fov=180,
+		detector=Detector(pixel_size_um=1.0, rows=rows, columns=columns),
+		acquisition=Acquisition(n_projections=count, rotation_end_deg=180),
+		projections=TIFFStackProjections(format="tiff_stack", path=path, pattern="projection_*.tif"),
+	)
+
+
+def _write_stack(projection_dir, stack, **kwargs):
+	projection_dir.mkdir()
+	for index, image in enumerate(stack, start=1):
+		tf.imwrite(projection_dir / f"projection_{index}.tif", image, **kwargs)
+
+
+def _read_windows(scan, config, dataset):
+	"""Read every window of ``dataset`` and return each window's data in projection order."""
+
+	results = []
+	for source_window in dataset:
+		state = PipelineState(
+			working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config]),
+			dataset=dataset, source_window=source_window,
+		)
+		stages = [create_stage(config)]
+		if stages[0].contract.produces is SinoOrder:
+			stages.append(NoopStage())
+		result = _run(state, *stages)
+		data = np.asarray(result.working_array)
+		results.append((source_window, data if result.layout is ProjOrder else data.transpose(1, 0, 2)))
+	return results
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("window", [WindowConfig(rows=2), WindowConfig(axis="Theta", theta=2)], ids=["Y", "Theta"])
+@pytest.mark.parametrize("multi_page", [False, True], ids=["files", "multi_page"])
+def test_tiff_stack_windows_read_no_header_but_the_first(tmp_path, monkeypatch, order, window, multi_page):
+	count, rows, columns = 5, 6, 4
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns)
+	if multi_page:
+		path = tmp_path / "projection_stack.tif"
+		tf.imwrite(path, stack, photometric="minisblack")
+		first = path.name
+	else:
+		path = tmp_path / "projections"
+		_write_stack(path, stack, rowsperstrip=2)
+		first = "projection_1.tif"
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order})
+	scan = _stack_scan(path, count, rows, columns)
+	dataset = resolve_streaming_plan([create_stage(config)], scan, window)
+	opened = []
+
+	class CountingTiffFile(tf.TiffFile):
+		def __init__(self, file, *args, **kwargs):
+			opened.append(Path(file).name)
+			super().__init__(file, *args, **kwargs)
+
+	monkeypatch.setattr(tf, "TiffFile", CountingTiffFile)
+	windows = _read_windows(scan, config, dataset)
+
+	assert len(windows) > 1
+	for source_window, data in windows:
+		np.testing.assert_array_equal(data, stack[source_window.index])
+	# A window reads at most the first file's header, and no other.
+	assert set(opened) <= {first}
+	assert len(opened) <= len(windows)
+
+
+@pytest.mark.parametrize("window", [WindowConfig(rows=2), WindowConfig(axis="Theta", theta=2)], ids=["Y", "Theta"])
+def test_tiff_stack_reads_the_files_listed_when_planned(tmp_path, window):
+	count, size = 4, 4
+	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	scan = _stack_scan(projection_dir, count, size, size)
+	dataset = resolve_streaming_plan([create_stage(config)], scan, window)
+	# A file that sorts first appears after planning; listing again would shift every projection.
+	tf.imwrite(projection_dir / "projection_0.tif", np.full((size, size), 999, dtype=np.uint16))
+
+	windows = _read_windows(scan, config, dataset)
+
+	assert len(windows) == 2
+	for source_window, data in windows:
+		np.testing.assert_array_equal(data, stack[source_window.index])
+
+
+@pytest.mark.parametrize(("odd", "same_size"), [
+	(np.zeros((4, 5), dtype=np.uint16), False),
+	(np.zeros((4, 4), dtype=np.uint32), False),
+	(np.zeros((2, 8), dtype=np.uint16), True),
+	(np.zeros((4, 4), dtype=np.int16), True),
+], ids=["shape", "dtype", "same_size_shape", "same_size_dtype"])
+def test_tiff_stack_file_with_another_shape_or_dtype_is_rejected(tmp_path, odd, same_size):
+	count, size = 3, 4
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, np.zeros((count, size, size), dtype=np.uint16))
+	tf.imwrite(projection_dir / "projection_2.tif", odd)
+	sizes = {path.stat().st_size for path in projection_dir.iterdir()}
+	assert (len(sizes) == 1) is same_size
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	scan = _stack_scan(projection_dir, count, size, size)
+	dataset = resolve_streaming_plan([create_stage(config)], scan, WindowConfig(rows=2))
+
+	with pytest.raises(ValueError, match="TIFF files must have one shape and dtype"):
+		_read_windows(scan, config, dataset)
+
+
+@pytest.mark.parametrize("same_size", [False, True], ids=["other_size", "same_size"])
+@pytest.mark.parametrize("index", [1, 0], ids=["when_planned", "first_after_planning"])
+def test_tiff_stack_file_with_a_longer_header_is_read_at_its_own_offset(tmp_path, same_size, index):
+	"""Projection ``index`` gets a longer header: the second before planning, the first after."""
+
+	count, size = 3, 4
+	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	longer = tmp_path / "longer.tif"
+	tf.imwrite(longer, stack[index], description="x" * 1000)
+	if same_size:
+		# Bytes after the image data leave every offset alone but match the sizes.
+		for path in projection_dir.iterdir():
+			with open(path, "ab") as handle:
+				handle.write(bytes(longer.stat().st_size - path.stat().st_size))
+	target = projection_dir / f"projection_{index + 1}.tif"
+	if index:
+		longer.replace(target)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": "sinogram"})
+	scan = _stack_scan(projection_dir, count, size, size)
+	dataset = resolve_streaming_plan([create_stage(config)], scan, WindowConfig(rows=2))
+	if not index:
+		longer.replace(target)
+	offsets = set()
+	for path in projection_dir.iterdir():
+		with tf.TiffFile(path) as handle:
+			offsets.add(handle.pages[0].dataoffsets[0])
+	assert len(offsets) == 2
+	assert (len({path.stat().st_size for path in projection_dir.iterdir()}) == 1) is same_size
+
+	for source_window, data in _read_windows(scan, config, dataset):
+		np.testing.assert_array_equal(data, stack[source_window.index])
+
+
+class _AddAcquisitionIndexStage(ProjectionStage):
+	"""Add each projection's acquisition index, as the worker's dataset records it."""
+
+	dispatch = DispatchSpec(DispatchKind.PROCESS, "run_projection_kernel", per_projection=True)
+
+	def run_projection(self, image, state):
+		held = state.source_window.with_pad().int_iter("Theta")
+		image += np.uint16(state.dataset.acquisition_indices[held[next(state.work_indices("Theta"))]])
+
+
+@pytest.mark.system
+def test_process_workers_keep_dataset_provenance_after_a_tiff_stack_read(tmp_path):
+	count, size = 4, 4
+	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	scan = _stack_scan(projection_dir, count, size, size)
+	dataset = resolve_streaming_plan([create_stage(config)], scan)
+	with PipelineRunContext(max_workers=2) as context:
+		state = PipelineState(
+			working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config], process_workers=2),
+			dataset=dataset, source_window=next(iter(dataset)),
+		)
+		state.storage = context.storage
+		state = Pipeline([create_stage(config)], backend=NumpyBackend()).run(state)
+		result = context.executor.run_stage(state, _AddAcquisitionIndexStage())
+
+		np.testing.assert_array_equal(
+			np.asarray(result.working_array), stack + np.arange(count, dtype=np.uint16)[:, None, None],
+		)

@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any
 
 from cattrs import Converter
+from cattrs.gen import make_dict_structure_fn, make_dict_unstructure_fn, override
 from cattrs.strategies import configure_tagged_union, include_subclasses
 import numpy as np
 
@@ -89,6 +90,17 @@ CONVERTER.register_unstructure_hook(CTFov, lambda value: value._asdict())
 CONVERTER.register_structure_hook(CTFov, lambda value, _target: CTFov(**value))
 CONVERTER.register_unstructure_hook_func(_is_shape, _shape_to_document)
 CONVERTER.register_structure_hook_func(_is_shape, _shape_from_document)
+# A TIFF stack's file listing and page offset belong to the run that probed
+# them; plan documents and cache identities keep the scan's path and pattern.
+_PROBED_SOURCE = {name: override(omit=True) for name in ("source_files", "source_page_offset")}
+CONVERTER.register_unstructure_hook_func(
+	lambda target: target is TomoDataSet,
+	make_dict_unstructure_fn(TomoDataSet, CONVERTER, **_PROBED_SOURCE),
+)
+CONVERTER.register_structure_hook_func(
+	lambda target: target is TomoDataSet,
+	make_dict_structure_fn(TomoDataSet, CONVERTER, **_PROBED_SOURCE),
+)
 include_subclasses(
 	DataRef, CONVERTER, subclasses=(TomoWindow, TomoDataSet),
 	union_strategy=partial(configure_tagged_union, tag_name="type"),
