@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -12,11 +13,11 @@ from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams, run_artifact
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import TypedBuffer, buffer_view
+from lftomo.storage import StorageBackend, TypedBuffer, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _finish_normalization, _normalization_output
-from .read import _read_window
+from .read import _fill_generated_edges, _read_window
 
 
 _ROW_BLOCK = 64
@@ -253,6 +254,10 @@ class BeamBandShiftNormalizeStage(Stage):
 		state.artifacts.pop(_PREPARED, None)
 
 	def run(self, state: PipelineState) -> PipelineState:
+		return self.run_projections(state)
+
+	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
+		"""Normalize each prepared plane and optionally apply its planned device tail."""
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
 		xp = np
@@ -267,6 +272,8 @@ class BeamBandShiftNormalizeStage(Stage):
 		if owned_preparation:
 			self.prepare(state)
 		requests = ()
+		leases = ExitStack()
+		transferred = 0
 		try:
 			if xp is np and _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
@@ -276,6 +283,10 @@ class BeamBandShiftNormalizeStage(Stage):
 			writes = self._window(state)
 			source = _read_window(state, writes)
 			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
+			if xp is not np:
+				storage = state.storage if state.storage is not None else StorageBackend
+				plane = leases.enter_context(storage.cuda_workspace(writes.internal.shape.extract(Proj), data.dtype))
+
 			rows = min(_ROW_BLOCK, writes.shape.Y)
 			# CPU workers receive managed blocks. CUDA owns one call-local block
 			# and projection, selected map adapters, and the full spline adapter.
@@ -331,7 +342,14 @@ class BeamBandShiftNormalizeStage(Stage):
 					# chronological endpoint blending, with no air-pixel fit.
 					fraction = source_index / max(state.dataset.physical_shape.Theta - 1, 1)
 				host_image = data[state.layout.point_index(Theta=index)]
-				image = host_image if xp is np else xp.asarray(host_image)
+				if checkpoint is not None:
+					checkpoint()
+				if xp is np:
+					image = host_image
+				else:
+					image = plane.array()
+					image.set(np.ascontiguousarray(host_image))
+					transferred += image.nbytes
 				for lo in range(0, source.shape.Y, _ROW_BLOCK):
 					hi = min(source.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
@@ -362,17 +380,15 @@ class BeamBandShiftNormalizeStage(Stage):
 					else:
 						xp.subtract(rows, dark[lo:hi], out=rows)
 					xp.divide(rows, block, out=rows)
-				rows = kept.axis_slice("Y")
-				image[:rows.start] = image[rows.start]
-				image[rows.stop:] = image[rows.stop - 1]
-				kept_columns = kept.axis_slice("X")
-				image[:, :kept_columns.start] = image[:, kept_columns.start:kept_columns.start + 1]
-				image[:, kept_columns.stop:] = image[:, kept_columns.stop - 1:kept_columns.stop]
+				_fill_generated_edges(image, kept, Proj)
 				if xp is not np:
-					# One host-plane temporary accommodates strided managed output
-					# views; no device array survives this Stage call.
+					if consume is not None:
+						consume(image, state)
 					host_image[...] = xp.asnumpy(image)
+			if transfer_observer is not None:
+				transfer_observer(transferred, transferred)
 		finally:
+			leases.close()
 			_release_bounded_work(state, requests)
 			if owned_preparation:
 				self.finish(state)
