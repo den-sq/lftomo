@@ -225,12 +225,12 @@ class SkewCorrectStage(ProjectionStage):
 
 	def __init__(self, **params):
 		super().__init__(**params)
-		if self.params.device == "cuda" and self.params.enabled:
+		if self.contract.resources.requires_gpu:
 			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
 				reason="the coordinator resamples leased CUDA projections")
 
 	def run(self, state):
-		if self.params.enabled and self.params.device == "cuda":
+		if self.contract.resources.requires_gpu:
 			from lftomo.pipeline.execution import run_cuda_projection_segment
 			return run_cuda_projection_segment(state, (self,))
 		return super().run(state)
@@ -256,8 +256,6 @@ class SkewCorrectStage(ProjectionStage):
 
 	def cuda_kernel(self, state):
 		from lftomo.prep.affine_cuda import bind_cubic_warp
-		if self.params.degrees == 0:
-			return lambda image: image
 		if state.working_array.dtype != np.dtype(np.float32):
 			raise TypeError("CUDA affine skew requires float32 projection data")
 		reads = self._window(state, read=True)
@@ -345,12 +343,12 @@ class DetectorDistortionStage(ProjectionStage):
 
 	def __init__(self, **params):
 		super().__init__(**params)
-		if self.params.device == "cuda" and self.params.enabled:
+		if self.contract.resources.requires_gpu:
 			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
 				reason="the coordinator remaps leased CUDA projections")
 
 	def run(self, state):
-		if self.params.enabled and self.params.device == "cuda":
+		if self.contract.resources.requires_gpu:
 			from lftomo.pipeline.execution import run_cuda_projection_segment
 			return run_cuda_projection_segment(state, (self,))
 		return super().run(state)
@@ -414,8 +412,6 @@ class DetectorDistortionStage(ProjectionStage):
 		_fill_generated_edges(image[selection], local, Proj)
 
 	def cuda_kernel(self, state):
-		if not _distortion_active(self.params):
-			return lambda image: image
 		if state.working_array.dtype != np.dtype(np.float32):
 			raise TypeError("CUDA detector distortion requires float32 projection data")
 		from lftomo.prep.affine_cuda import bind_cubic_column_remap
