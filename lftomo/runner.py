@@ -60,6 +60,7 @@ from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
+from lftomo.pipeline.validation import _fused_reconstruction_start
 from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
@@ -567,7 +568,9 @@ def _run_streaming_pipeline(
 	if reserve is not None:
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
-	pending = None
+	# Windows whose reconstruction thread has started, oldest first: at most one
+	# still writing and one reconstructing.
+	pending = []
 	started = time.perf_counter()
 	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
 	# Persistent artifacts of the latest window, carried into the next one.
@@ -604,21 +607,25 @@ def _run_streaming_pipeline(
 		_log_time(f"window {done}/{total}", window,
 			f"done; {elapsed:.1f} s elapsed, ETA {elapsed * (total - done) / done:.1f} s")
 
-	def settle_pending():
-		# The pending window's reconstruction stays allocated until its slices
-		# are written; the next reconstruction may reuse it only afterwards.
-		nonlocal pending
-		if pending is None:
-			return
-		thread, outcome, window, center_artifacts = pending
-		pending = None
-		thread.join()
-		if "error" in outcome:
-			raise outcome["error"]
-		finish_window(outcome["state"], window, center_artifacts)
+	def settle_pending(*, writing=False):
+		# Finish started windows in order. A window's reconstruction stays
+		# allocated until its slices are written; a later reconstruction may
+		# reuse it only afterwards. With ``writing``, the newest window may keep
+		# writing if it writes after its reconstruction (``reconstructed``):
+		# wait only for that reconstruction, so the next one can start.
+		while pending:
+			thread, outcome, reconstructed, window, center_artifacts = pending[0]
+			if writing and len(pending) == 1 and reconstructed is not None:
+				reconstructed.wait()
+				if "error" not in outcome:
+					return
+			pending.pop(0)
+			thread.join()
+			if "error" in outcome:
+				raise outcome["error"]
+			finish_window(outcome["state"], window, center_artifacts)
 
 	def run_window(window, following):
-		nonlocal pending
 		def initial_state(artifacts):
 			state = PipelineState(
 				np.empty((0,), dtype=np.float32), run_scan, concrete,
@@ -713,6 +720,11 @@ def _run_streaming_pipeline(
 			stage_index for stage_index, stage in enumerate(compute_stages)
 			if stage.name.startswith("recon.")
 		), None)
+		fused = False
+		if reconstruction_start is not None:
+			# A device span that ends in the reconstruction runs with it.
+			span_start = _fused_reconstruction_start(compute_stages, reconstruction_start)
+			fused, reconstruction_start = span_start < reconstruction_start, span_start
 		if reconstruction_start is None:
 			settle_pending()
 			compute = _planned_pipeline(
@@ -733,7 +745,7 @@ def _run_streaming_pipeline(
 			)
 			state = prefix.run(state)
 			carry(state)
-			settle_pending()
+			settle_pending(writing=True)
 			reconstruction = _planned_pipeline(
 				compute_stages[reconstruction_start:], run_scan, backend,
 				state.artifacts, stage_observer, concrete,
@@ -745,18 +757,36 @@ def _run_streaming_pipeline(
 			if publish_window is None:
 				# Reconstruct and write this window while the next one gathers and
 				# filters its sinograms. The next reconstruction waits for both, so
-				# at most one extra sinogram window is live.
+				# at most one extra sinogram window is live. A fused span leaves the
+				# next window only its gather, so its write overlaps the next
+				# window's span instead: the next reconstruction waits only for
+				# this one, which keeps one more reconstruction window live, and
+				# windows are still written one at a time, in order.
 				outcome = {}
+				reconstructed = threading.Event() if fused else None
+				previous = pending[-1] if pending else None
 
-				def finish(state=state, outcome=outcome):
+				def finish(state=state, outcome=outcome, reconstructed=reconstructed, previous=previous):
 					try:
-						outcome["state"] = write(reconstruction.run(state))
+						state = reconstruction.run(state)
+						if reconstructed is not None:
+							reconstructed.set()
+						if previous is not None:
+							previous[0].join()
+							if "error" in previous[1]:
+								# The runner raises the earlier window's error first.
+								outcome["error"] = previous[1]["error"]
+								return
+						outcome["state"] = write(state)
 					except BaseException as error:
 						outcome["error"] = error
+					finally:
+						if reconstructed is not None:
+							reconstructed.set()
 
 				thread = threading.Thread(target=finish, name="lftomo-reconstruct", daemon=True)
 				thread.start()
-				pending = (thread, outcome, window, center_artifacts)
+				pending.append((thread, outcome, reconstructed, window, center_artifacts))
 				return
 			state = reconstruction.run(state)
 		finish_window(write(state), window, center_artifacts)
@@ -767,8 +797,8 @@ def _run_streaming_pipeline(
 		settle_pending()
 	except BaseException:
 		# Never leave a writer thread using buffers the caller is about to release.
-		if pending is not None:
-			pending[0].join()
+		for thread, *_ in pending:
+			thread.join()
 		raise
 	finally:
 		retire_carried()

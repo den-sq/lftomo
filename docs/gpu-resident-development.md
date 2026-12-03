@@ -251,10 +251,57 @@ uploads each assigned detector row once, applies the authored sequence on
 device, and downloads the corrected row. The same bounded-work declarations
 used for the CPU path supply the logical work planes. Their CUDA leases are
 sized for one all-angle row. Sorting, median filtering and interpolation can
-also allocate native CuPy temporaries. The span reports sinogram transfer
-bytes. GPU and CPU sorting may assign tied ranks differently, and their
-floating-point reductions can differ. Validate numerical and reconstructed
-image effects on the intended data.
+also allocate native CuPy temporaries, about 12 rows' worth at the largest.
+The span reports sinogram transfer bytes. GPU and CPU sorting may assign tied
+ranks differently, and their floating-point reductions can differ. Validate
+numerical and reconstructed image effects on the intended data.
+
+The rows live in device row blocks leased from the storage backend. Two
+blocks of two rows (one Gridrec slice pair) alternate, and a block is refilled
+once its last row is finished; a window of one or two rows takes one block.
+The blocks do not grow with the window, so a budget measured while the other
+runner thread uses the device cannot hand the span a whole window. The budget
+is the free device memory, counting CuPy's cached blocks and capped by CuPy's
+pool limit (`CUPY_GPU_MEMORY_LIMIT`, in bytes or a percentage such as `40%`,
+on a shared GPU), less one row of margin and the larger of the Vo
+temporaries (12 rows) and, with a fused Gridrec, its Fourier work areas
+(below). The two run in turn on the compute stream, so the pool returns one's
+temporaries before the other allocates; the leases are already taken when the
+budget is read. When it cannot hold the
+two blocks, blocks of one row hold what a kernel reads at once: one row for
+Vo alone, as the per-row loop did, and two rows for a fused Gridrec pair. Each row is gathered on
+the host into one of two page-locked staging rows
+(`StorageBackend.cuda_host_workspace`) and copied on a non-blocking stream,
+so the next rows cross PCIe while the current row computes. Downloads of
+corrected rows use two more staging rows on the same stream. Each span owns
+two staging threads, one for uploads and one for downloads. They only copy
+between page-locked and host buffers (NumPy releases the GIL while copying),
+queue copies and wait for events of work already queued, while the
+coordinator keeps launching kernels. The kernels and their order are
+unchanged, so the corrected rows are bitwise those of the previous per-row
+loop. CuPy keeps the staging pages locked between windows;
+the run context unlocks them on exit. Locking costs about 2 s per GB on WSL2,
+once per run. Page-locked staging is outside managed storage, its allocation
+events and the shared-memory capacity check: about 2 GB for a Vo span and 3 GB
+for a fused span at 10,494 x 11,632. Each span logs its block plan and
+page-locked bytes at `INFO`.
+
+When `recon.gridrec_cuda` follows the CUDA Vo stages, the planner extends the
+span through it; `center.manual` Stages between them only supply the center
+artifact and run first, so they do not break it. The span reconstructs each
+slice pair from the device rows: a device copy fills Gridrec's `(Theta, 2, X)`
+band with the pair's input columns, and only the reconstructed planes return
+to the host. Any other Stage between them, or a CPU Vo Stage, ends the span as
+before. The runner starts a window's reconstruction phase (its background
+recon-and-write thread) at the first Stage of such a span, so the next
+window's gather overlaps the whole span. The next window's Vo no longer
+overlaps this window's writer; instead the writer overlaps the next window's
+span: the next span waits only for this window's reconstruction, and windows
+are still written one at a time, in order. This keeps one more
+reconstruction window in shared memory while it is written (8.7 GB for 16
+slices of 11,632 columns), which the capacity check does not model. The span
+reports the row upload as `sinogram_data` and the plane download as
+`reconstruction_data`.
 
 ## CUDA Gridrec
 
@@ -286,24 +333,37 @@ angular-median radial corrections before host transfer:
       - {binning: 2, radial_sigma: 5, angular_span_deg: 60}
 ```
 
-The coordinator gathers each slice pair's input rows into a pair-sized
-contiguous host array and uploads them once, into a `(Theta, 2, X)`
-projection-order band leased from the storage backend. A lone last row uses
+Outside a fused span, the coordinator gathers each slice pair's input rows
+into a pair-sized contiguous host array and uploads them once, into a
+`(Theta, 2, X)` projection-order band leased from the storage backend. A lone last row uses
 the leading part of the same lease as a one-row band. The engine's
 `pair_band_xy` copies each row's edge columns for `lateral_pad` as it fills
 the Fourier sinogram. Neither the host nor the device holds a padded copy, and
 a pad of 0 takes the same path. The rotation centers are shifted into the
 padded columns, and the output keeps the unpadded frame. Gridrec writes each
-output into a plane leased from the storage backend. Optional masking and
-angular corrections operate on that same plane before its single download.
-When both operations are requested, the mask is restored after correction.
-The engine owns its internal FFT and gridding work areas, whose size follows
-its Fourier grid. Each window logs its plan at `INFO` on standard error,
-which keeps the runner's `--json-output` parseable: slices, columns,
-lateral pad, views, the Fourier grid size (`pdim`), gridding mode, inverse
-FFT and gain. The final host buffer remains available to ordinary
-reconstruction writers. Tensor mode requires tensor support in the installed
-GPU engine and device.
+pair into one of two sets of planes leased from the storage backend. Optional
+masking and angular corrections operate on those planes before their single
+download, which runs on a non-blocking stream into page-locked staging while
+the next pair reconstructs into the other set; the host copies each pair into
+the reconstruction buffer while the following pair computes. When both
+operations are requested, the mask is restored after correction. The engine
+owns its internal FFT and gridding work areas, whose size follows its Fourier
+grid: about twice the Fourier sinogram plus the gridded spectrum at the peak
+of a pair, more while a new tensor plan builds its tile lists. With a run's
+storage backend, the plan is the device artifact `gridrec_plan`
+(`StorageBackend.cuda_artifact`), kept across windows and rebuilt only when
+the angles, padded width, filter, filter parameters, `legacy_gain`, gridding
+mode or inverse FFT change; the run context releases it on exit. The plan is
+not read-only: it builds its tile lists and keeps its last grid on first use.
+Nothing evicts it between windows, so its tile lists (about 1 GB at a 16,384
+grid, 2 GB at 32,768) stay allocated, and later spans see them only as device
+memory in use. Reusing a plan does not change the output bits. Each window
+logs its plan at `INFO` on standard error, which keeps the runner's
+`--json-output` parseable: slices, columns, lateral pad, views, the Fourier
+grid size (`pdim`), gridding mode, inverse FFT, gain and whether the plan was
+built or reused. The final
+host buffer remains available to ordinary reconstruction writers. Tensor mode
+requires tensor support in the installed GPU engine and device.
 
 ## Checkpoints and evidence
 
