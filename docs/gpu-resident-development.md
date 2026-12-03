@@ -177,7 +177,10 @@ columns. The stage plans the physical neighbor columns needed for its largest
 displacement. Interpolation uses OpenCV's cubic kernel (`a = -0.75`) and
 repeats the physical detector edge. Generated rows and columns in the write
 region are copies of the corrected detector edge. Zero coefficients or
-`enabled: false` leave the data unchanged.
+`enabled: false` leave the data unchanged on any backend. Such a stage, like
+skew at zero degrees, requires no GPU even with `device: cuda`. It runs as a
+CPU no-op between, not inside, CUDA projection spans, so CUDA stages on either
+side of it form two spans, each with its own upload and download.
 
 The CPU stage remaps each written row with `cv2.remap` into a per-worker row
 and copies it back in place. OpenCV's x map (the physical source column of

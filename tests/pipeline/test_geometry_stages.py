@@ -229,18 +229,39 @@ def _distortion_config(**params):
 	return StageConfig(kind="geometry", algorithm="detector_distortion", params={**_DISTORTION, **params})
 
 
-@pytest.mark.parametrize("params", [{"coefficients": [0, 0, 0]}, {"enabled": False}])
-def test_zero_or_disabled_detector_distortion_is_identity(params):
-	config = _distortion_config(**params)
+@pytest.mark.parametrize("config", [
+	_distortion_config(coefficients=[0, 0, 0]),
+	_distortion_config(enabled=False),
+	# Asking for CUDA work that changes nothing needs no GPU.
+	_distortion_config(coefficients=[0, 0, 0, 0], device="cuda"),
+	_distortion_config(enabled=False, device="cuda"),
+	StageConfig(kind="geometry", algorithm="affine_skew", params={"detector_context": True, "device": "cuda"}),
+], ids=["zero", "disabled", "zero-cuda", "disabled-cuda", "zero-skew-cuda"])
+@pytest.mark.parametrize("run_context", [False, True], ids=["direct", "executor"])
+def test_zero_or_disabled_detector_geometry_is_identity_on_a_cpu_backend(config, run_context):
+	from lftomo.pipeline import validate_pipeline
+
 	working = np.random.default_rng(588).uniform(.2, 1.2, (2, 3, 64)).astype(np.float32)
 	expected = working.copy()
-
 	stage = create_stage(config)
-	result = Pipeline([stage]).run(_state(working, config, ProjOrder))
+	state = _state(working, config, ProjOrder)
+	plan = validate_pipeline([stage], state.scan, Backend(name="numpy"), initial_layout=ProjOrder)
 
 	assert STAGE_REGISTRY["geometry.detector_distortion"] is DetectorDistortionStage
 	assert stage.contract.mutates_input is False
-	np.testing.assert_array_equal(result.working_array, expected)
+	assert [segment.kind.name for segment in plan.segments] == ["SEQUENTIAL"]
+	if not run_context:
+		result = Pipeline([stage], initial_layout=ProjOrder).run(state)
+		np.testing.assert_array_equal(result.working_array, expected)
+		return
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(ProjOrder(*working.shape), working.dtype)
+		buffer.array()[...] = working
+		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
+		result = Pipeline([stage], initial_layout=ProjOrder).run(state)
+
+		assert result.working_array is buffer
+		np.testing.assert_array_equal(buffer.array(), expected)
 
 
 def _keys_cubic(values, coordinates, a=-0.75):
@@ -397,25 +418,28 @@ def test_cuda_detector_distortion_matches_cpu(layout):
 		np.testing.assert_allclose(buffer.array(), expected, rtol=1e-6, atol=1e-6)
 
 
-def _detector_chain(device):
+def _detector_chain(device, **params):
 	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
 
 	return [
-		ZingerFilterStage(device="cuda"), create_stage(_distortion_config(device=device)),
+		ZingerFilterStage(device="cuda"), create_stage(_distortion_config(device=device, **params)),
 		PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(),
 	]
 
 
-@pytest.mark.parametrize("device,segments", [
-	("cuda", [(0, 4, "CUDA_PROJECTION")]),
-	("cpu", [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
+@pytest.mark.parametrize("device,params,segments", [
+	("cuda", {}, [(0, 4, "CUDA_PROJECTION")]),
+	("cpu", {}, [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
+	# A distortion that changes nothing is planned like a disabled one.
+	("cuda", {"coefficients": [0, 0, 0, 0]}, [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
+	("cuda", {"enabled": False}, [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
 ])
-def test_cuda_detector_distortion_joins_adjacent_cuda_projection_kernels(device, segments):
+def test_cuda_detector_distortion_joins_adjacent_cuda_projection_kernels(device, params, segments):
 	from lftomo.pipeline import validate_pipeline
 	from tests.pipeline.test_phase_chains import _scan
 
 	plan = validate_pipeline(
-		_detector_chain(device), _scan(), Backend(name="numpy", supports_gpu=True),
+		_detector_chain(device, **params), _scan(), Backend(name="numpy", supports_gpu=True),
 		initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
 	)
 
@@ -459,3 +483,36 @@ def test_cuda_detector_chain_matches_cpu_in_one_projection_span():
 	assert {r.metric: r.value for r in events[-1].resource_observations} == {
 		"host_to_device": working.nbytes, "device_to_host": working.nbytes,
 	}
+
+
+@pytest.mark.integration
+def test_zero_cuda_detector_distortion_leaves_a_cuda_chain_unchanged():
+	pytest.importorskip("cupy")
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+	from lftomo.pipeline.telemetry import ExecutionSpanPhase
+	from tests.pipeline.test_phase_chains import _scan
+
+	rng = np.random.default_rng(588)
+	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
+	working[:, 5, 20] = 3
+	config = StageConfig(kind="phase", algorithm="negative_log")
+
+	def run(stages, events):
+		with PipelineRunContext() as context:
+			handle = context.storage.allocate(ProjOrder(*working.shape), working.dtype)
+			handle.array()[...] = working
+			Pipeline(
+				stages, backend=Backend(name="numpy", supports_gpu=True), initial_layout=ProjOrder,
+				initial_domain=DataDomain.TRANSMISSION, execution_observer=events.append,
+			).run(attach_source_geometry(handle, _scan(), Recon(pipeline=[config]), domain=DataDomain.TRANSMISSION,
+				storage=context.storage, executor=context.executor))
+			return handle.array().copy()
+
+	events = []
+	without = run([ZingerFilterStage(device="cuda"), PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage()], [])
+	actual = run(_detector_chain("cuda", coefficients=[0, 0, 0, 0]), events)
+
+	np.testing.assert_array_equal(actual, without)
+	assert [event.span.kind.name for event in events if event.phase is ExecutionSpanPhase.COMPLETED] == [
+		"CUDA_PROJECTION", "SEQUENTIAL", "CUDA_PROJECTION",
+	]
