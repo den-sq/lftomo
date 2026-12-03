@@ -265,12 +265,13 @@ def run_cuda_projection_segment(
 		raise TypeError("CUDA projection execution requires a GPU-capable NumPy backend")
 	import cupy
 
-	from lftomo.pipeline.stages.beam_band_shift import BeamBandShiftNormalizeStage
+	from lftomo.pipeline.validation import _cuda_projection_source
 
 	stage = stages[0]
 	try:
 		source = stage
-		normalizing = isinstance(source, BeamBandShiftNormalizeStage)
+		# A planned CUDA normalizer owns its upload and the plane it writes.
+		normalizing = _cuda_projection_source(source)
 		reads = source._window(state, read=not normalizing).internal
 		writes = source._window(state).internal
 

@@ -119,6 +119,7 @@ Portable GPU checks can run on either worker's configured CUDA environment:
 LFTOMO_RUN_INTEGRATION=1 python -m pytest --run-integration -q \
   tests/calibration/test_beam_band_shift.py \
   tests/pipeline/test_geometry_stages.py \
+  tests/pipeline/test_normalize_stage.py \
   tests/pipeline/test_phase_chains.py -k cuda
 ```
 
@@ -184,6 +185,50 @@ alpha Paganin and negative log. CUDA requires float32 data.
     coefficients: [0, 0, 1.8e-7, 2.0e-10]
     device: cuda
 ```
+
+### Weighted normalization
+
+`normalize.weighted` also accepts `device: cuda`. Like CUDA beam-band
+normalization, it starts the `CUDA_PROJECTION` segment when an enabled CUDA
+projection kernel follows it. The planner admits a CUDA Stage with a
+`run_projections` method at the head of the span, and the executor hands the
+span to that method by the same rule. For example:
+
+```yaml
+- kind: normalize
+  algorithm: weighted
+  params: {device: cuda, pre_subtracted: true}
+- kind: filter
+  algorithm: zinger
+  params: {device: cuda}
+- kind: phase
+  algorithm: paganin_filter
+  params: {device: cuda, alpha: 0.06}
+- kind: phase
+  algorithm: negative_log
+```
+
+Each raw projection is uploaded once, in its source dtype, to a leased
+plane. A big-endian source, which HDF5 or TIFF input can supply, is converted
+to native byte order on the host during that upload because CuPy has no
+non-native dtypes. The Stage writes the normalized working dtype into a second leased
+plane, which the following kernels and negative log consume. The
+normalizer's write region is downloaded once. The `flat_fields` artifact stays
+the run-managed host calibration, and its selected maps are uploaded once per
+Stage call, which is once per window. Without a following CUDA kernel, the
+Stage downloads each normalized projection itself. The span's upload counts
+the raw projections and its download counts the work-dtype output.
+Calibration upload is a separate cost.
+
+The device path calls the CPU function through CuPy. The blended maps,
+subtraction and division are float64 and rounded once to float32. A zero
+gain takes the smallest nonzero gain magnitude. These are correctly rounded
+IEEE operations, and the CUDA and CPU outputs were bit-identical on the RTX
+A6000 where this was tested. The tests require agreement within float32
+tolerance. Each weighted average and the zero-gain check synchronize the
+device. The float64 maps and intermediates of each projection are CuPy
+allocations, additional to managed storage. `timing_source` is accepted, but neither path uses it: the weights
+come from the projection's index in the physical Theta range.
 
 ## Managed sinogram execution
 
