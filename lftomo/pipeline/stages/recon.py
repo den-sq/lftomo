@@ -42,6 +42,7 @@ class GridrecStage(Stage):
 	name = "recon.gridrec"
 	contract = StageContract(
 		accepts=(ProjOrder, SinoOrder),
+		tomopy_input_materialization=True,
 		prefers=SinoOrder,
 		produces=ReconOrder,
 		accepts_domain=(DataDomain.ATTENUATION,),
@@ -150,7 +151,7 @@ class GridrecStage(Stage):
 		self, state: PipelineState, shape: ReconOrder,
 	):
 		current_role = getattr(state.working_array, "role", None)
-		can_alias_input = state.layout is ProjOrder and current_role == "normalized"
+		can_alias_input = self.materializes_tomopy_input and state.layout is ProjOrder and current_role == "normalized"
 		return allocate_output(
 			state,
 			shape,

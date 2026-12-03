@@ -154,6 +154,36 @@ bytes. GPU and CPU sorting may assign tied ranks differently, and their
 floating-point reductions can differ. Validate numerical and reconstructed
 image effects on the intended data.
 
+## CUDA Gridrec
+
+With the optional CuPy-backed `gridrec_gpu` package installed, select
+`recon.gridrec_cuda`. Version 0.12.3 supplies the paired device-output API.
+The stage inherits the Gridrec angle, center, filter and output-geometry
+contracts. Its defaults select tensor gridding and a pruned inverse FFT.
+An empty `angular_ring` sequence leaves the reconstruction uncorrected.
+To apply successive angular-median radial corrections before host transfer:
+
+```yaml
+- kind: recon
+  algorithm: gridrec_cuda
+  params:
+    mode: tensor
+    ifft: pruned
+    filter_name: butterworth
+    filter_parameters: [0.2, 2]
+    angular_ring:
+      - {binning: 4, radial_sigma: 30, angular_span_deg: 60}
+      - {binning: 2, radial_sigma: 5, angular_span_deg: 60}
+```
+
+The coordinator uploads the input sinograms in pairs. Gridrec writes each
+output into a plane leased from the storage backend. Optional masking and
+angular corrections operate on that same plane before its single download.
+When both operations are requested, the mask is restored after correction.
+The engine owns its internal FFT and gridding work areas. The final host
+buffer remains available to ordinary reconstruction writers. Tensor mode
+requires tensor support in the installed GPU engine and device.
+
 ## Checkpoints and evidence
 
 Keep residency/performance changes separate from changes to calibration,

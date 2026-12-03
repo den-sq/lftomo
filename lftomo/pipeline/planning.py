@@ -435,6 +435,7 @@ def build_allocation_schedule(
 		if enable_aliasing and role == "reconstruction":
 			if (
 				enable_engine_aliasing
+				and any(m.kind is MaterializationKind.TOMOPY_BOUNDARY for m in step.materializations)
 				and current_role == "normalized" and step.input_layout is ProjOrder
 				and current_role not in external_pins
 			):

@@ -152,3 +152,30 @@ def test_gridrec_rejects_missing_or_wrong_length_center(monkeypatch):
 	state.artifacts["center"] = [2.0]
 	with pytest.raises(ValueError, match="one value for each of 2 slices"):
 		stage.run(state)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_gridrec_reconstructs_a_pair_and_odd_tail(layout):
+	cp = pytest.importorskip("cupy")
+	engine = pytest.importorskip("gridrec_gpu")
+	if int(cp.cuda.Device().compute_capability) < 75:
+		pytest.skip("repeatable tensor Gridrec requires sm_75 or newer")
+	from lftomo.pipeline.core import Backend
+	from lftomo.pipeline.planning import MaterializationKind
+
+	count, width = 32, 64
+	src = np.random.default_rng(34).normal(size=(3, count, width)).astype(np.float32)
+	config = StageConfig(kind="recon", algorithm="gridrec_cuda",
+		params={"circle_mask": False, "center": [32.25, 32., 31.75], "mode": "tensor"})
+	input_data = src if layout is SinoOrder else src.transpose(1,0,2).copy()
+	state = _state(input_data, config, layout=layout)
+	backend = Backend(name="numpy", supports_gpu=True)
+	pipeline = Pipeline([create_stage(config)], backend=backend, initial_layout=layout)
+	out = pipeline.run(state)
+	reference = engine.GridrecGPU(state.dataset.angles, width,
+		mode="tensor", filter_name="shepp", legacy_gain=True)
+	reference.set_ifft("pruned")
+	expected = reference.reconstruct(src, [32.25, 32., 31.75])
+	np.testing.assert_array_equal(np.asarray(out.working_array), expected)
+	assert all(m.kind is not MaterializationKind.TOMOPY_BOUNDARY for m in pipeline.plan.steps[0].materializations)
