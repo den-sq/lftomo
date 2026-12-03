@@ -14,7 +14,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
-from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
+from lftomo.pipeline.stages.read import _fill_generated_edges, _projection_write_region
 from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
 
@@ -77,21 +77,11 @@ class ZingerFilterStage(ProjectionStage):
 			return run_cuda_projection_segment(state, (self,))
 		return super().run(state)
 
-	def _output_region(self, state):
-		writes = self._window(state)
-		reads = self._window(state, read=True)
-		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
-		selection = tuple(selected.axis_slice(axis) for axis in ("Y", "X"))
-		kept = _read_window(state, writes).internal
-		local = kept.rescope(pos=kept.pos - writes.internal.pos)
-
-		return selection, local
-
 	def cuda_kernel(self, state):
 		import cupy
 		from cupyx.scipy.ndimage import median_filter
 
-		selection, local = self._output_region(state)
+		selection, local = _projection_write_region(state, self)
 
 		def apply(image):
 			median = median_filter(image, size=3, mode="nearest")
@@ -120,7 +110,7 @@ class ZingerFilterStage(ProjectionStage):
 		# SciPy's nearest mode bit for bit at about 1/50 of the cost, and writes
 		# into this worker's declared median plane.
 		cv2.medianBlur(image, 3, dst=median)
-		selection, local = self._output_region(state)
+		selection, local = _projection_write_region(state, self)
 		threshold, mask = threshold[selection[1]], mask[selection[1]]
 		for row, local_median in zip(image[selection], median[selection]):
 			np.multiply(local_median, 1.5, out=threshold)

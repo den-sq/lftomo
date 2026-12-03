@@ -92,7 +92,10 @@ Two quantities remain separate in the resolved plan:
    plus its required context. Multimaterial uses the geometry-only Paganin
    request, multiplied by its retrieval passes. Bilateral filtering uses its
    kernel radius, and movement uses
-   the ceiling of its maximum displacement. Requirements use semantic
+   the ceiling of its maximum displacement. Detector distortion requests X
+   context only: on each side, the ceiling of the largest displacement of any
+   physical detector column toward that side, plus two columns of cubic
+   support. Requirements use semantic
    `DataShape` values; `fixed` is symmetric unless `fixed_after` is supplied.
 2. `WindowConfig.rows`, `theta`, and `columns` select core samples per window
    along their respective axes.

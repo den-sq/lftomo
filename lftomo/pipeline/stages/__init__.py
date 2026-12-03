@@ -7,7 +7,7 @@ from lftomo.pipeline.dispatch import DispatchSpec, STAGE_DISPATCH, dispatch_for_
 from .center import EntropyLocalCenterStage, ManualCenterStage, PhaseCorrelationCenterStage, VoCenterStage
 from .filter import BilateralFilterStage, ZingerFilterStage
 from .beam_band_shift import BeamBandShiftNormalizeStage
-from .geometry import AffineSkewMovementStage, MovementCorrectStage, SkewCorrectStage
+from .geometry import AffineSkewMovementStage, DetectorDistortionStage, MovementCorrectStage, SkewCorrectStage
 from .helical import HelicalIndexRemapStage
 from .layout import LayoutConvertStage
 from .normalize import (
@@ -63,6 +63,7 @@ STAGE_REGISTRY = {
 	"filter.zinger": ZingerFilterStage,
 	"geometry.affine_skew": SkewCorrectStage,
 	"geometry.affine_skew_movement": AffineSkewMovementStage,
+	"geometry.detector_distortion": DetectorDistortionStage,
 	"geometry.movement": MovementCorrectStage,
 	"geometry.helical_pitch": HelicalIndexRemapStage,
 	"helical_correct.index_remap": HelicalIndexRemapStage,
@@ -164,6 +165,7 @@ __all__ = [
 	"BronnikovAidedCorrectionStage",
 	"CGLSCudaStage",
 	"DRHTStage",
+	"DetectorDistortionStage",
 	"EMCudaStage",
 	"EntropyLocalCenterStage",
 	"EvaluationStage",

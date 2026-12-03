@@ -2,15 +2,16 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, Pipeline
+from lftomo.pipeline import Backend, LocalArray, DataDomain, Pipeline, PipelineRunContext
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
+	DetectorDistortionStage,
 	MovementCorrectStage,
 	STAGE_REGISTRY,
 	SkewCorrectStage,
 	create_stage,
 )
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 from tests.sample_data import attach_source_geometry
 
@@ -219,3 +220,242 @@ def test_affine_output_shape_matches_output_window(pad_x, transition_to):
 	}))
 	window = TomoWindow.from_bounds(ProjOrder(3, 6, 4), y=(2, 4), halo=1, dtype=np.float32)
 	assert stage.output_window(window).with_pad().shape.to(stage.target_layout) == stage.output_shape(window.with_pad().shape)
+
+
+_DISTORTION = {"center_px": 30.3, "coefficients": [-0.5, 0.06, 1e-3, -4e-5]}
+
+
+def _distortion_config(**params):
+	return StageConfig(kind="geometry", algorithm="detector_distortion", params={**_DISTORTION, **params})
+
+
+@pytest.mark.parametrize("params", [{"coefficients": [0, 0, 0]}, {"enabled": False}])
+def test_zero_or_disabled_detector_distortion_is_identity(params):
+	config = _distortion_config(**params)
+	working = np.random.default_rng(588).uniform(.2, 1.2, (2, 3, 64)).astype(np.float32)
+	expected = working.copy()
+
+	stage = create_stage(config)
+	result = Pipeline([stage]).run(_state(working, config, ProjOrder))
+
+	assert STAGE_REGISTRY["geometry.detector_distortion"] is DetectorDistortionStage
+	assert stage.contract.mutates_input is False
+	np.testing.assert_array_equal(result.working_array, expected)
+
+
+def _keys_cubic(values, coordinates, a=-0.75):
+	"""Interpolate the last axis of ``values`` at ``coordinates`` with Keys' cubic, repeating edge samples."""
+
+	start = np.floor(coordinates)
+	result = 0
+	for tap in range(-1, 3):
+		distance = np.abs(coordinates - start - tap)
+		weight = np.where(
+			distance <= 1, ((a + 2) * distance - (a + 3)) * distance ** 2 + 1,
+			((a * distance - 5 * a) * distance + 8 * a) * distance - 4 * a,
+		)
+		result = result + values[..., np.clip(start.astype(int) + tap, 0, values.shape[-1] - 1)] * weight
+	return result
+
+
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_detector_distortion_matches_analytic_remap_of_smooth_signal(layout):
+	cv2 = pytest.importorskip("cv2")
+	params = {"center_px": 70.4, "coefficients": [0.75, 0.02, 4e-4, -3e-6]}
+	config = StageConfig(kind="geometry", algorithm="detector_distortion", params=params)
+	columns = np.arange(160, dtype=np.float64)
+	rows = np.array([1.0, 0.5, 0.25])[:, None]
+
+	def signal(u):
+		return rows * np.exp(-((u - 82) / 25) ** 2)
+
+	projections = np.stack([signal(columns), 0.8 * signal(columns)]).astype(np.float32)
+	projections[1, 1, 40] = np.inf
+	working = (projections if layout is ProjOrder else projections.transpose(1, 0, 2)).copy()
+
+	result = Pipeline([create_stage(config)]).run(_state(working, config, layout))
+
+	values = np.asarray(result.working_array)
+	values = values if layout is ProjOrder else values.transpose(1, 0, 2)
+	source = columns + np.polynomial.polynomial.polyval(columns - 70.4, params["coefficients"])
+	interior = (source >= 2) & (source <= columns[-1] - 2)
+	# The signal fixes the sign and centre of the displacement; the cubic kernel's own error is about 1.4e-3.
+	np.testing.assert_allclose(values[0][:, interior], signal(source)[:, interior], atol=2e-3)
+	# OpenCV 4 rounds remap coordinates to 1/32 px; OpenCV 5 interpolates at the float32 map coordinate.
+	coordinates = source.astype(np.float32).astype(np.float64)
+	if int(cv2.__version__.split(".")[0]) < 5:
+		coordinates = np.round(coordinates * 32) / 32
+	# Rows are remapped alone, so the non-finite sample stays in its own row.
+	others = np.ones(values.shape[:2], bool)
+	others[1, 1] = False
+	np.testing.assert_allclose(
+		values[others], _keys_cubic(projections.astype(np.float64), coordinates)[others], rtol=0, atol=1e-5,
+	)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edges(device):
+	pytest.importorskip("cv2")
+	if device == "cuda":
+		pytest.importorskip("cupy")
+	import lftomo.pipeline as pipeline
+	from lftomo.pipeline.stages import PaganinFilterStage
+	from tests.pipeline.test_streaming import _scan
+
+	scan = _scan(rows=40, columns=64, theta=2)
+	source = np.random.default_rng(592).uniform(.2, 1.2, (2, 40, 64)).astype(np.float32)
+	reference = source.copy()
+	stage = create_stage(_distortion_config())
+	stage.run(attach_source_geometry(LocalArray(reference, ProjOrder(*reference.shape)), scan, Recon(pipeline=[])))
+
+	# Downstream Paganin context makes the distortion write generated rows and columns.
+	stage = create_stage(_distortion_config(device=device))
+	dataset = pipeline.resolve_streaming_plan([stage, PaganinFilterStage(alpha=2)], scan, pipeline.WindowConfig(rows=8))
+	window = next(window for window in dataset if window.pos.Y == 0)
+	held = window.with_pad()
+	rows = np.clip(np.arange(held.pos.Y, held.pos.Y + held.shape.Y), 0, 39)
+	columns = np.clip(np.arange(held.pos.X, held.pos.X + held.shape.X), 0, 63)
+	values = source[:, rows][:, :, columns].copy()
+	before = values.copy()
+	state = attach_source_geometry(LocalArray(values, ProjOrder(*values.shape)), scan, Recon(pipeline=[]),
+		backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset, state.source_window = dataset, window
+
+	stage.run(state)
+
+	writes = stage._window(state)
+	assert writes.pos.Y < 0 and writes.pos.X < 0 and writes.pos.X + writes.shape.X > 64
+	rows = np.clip(np.arange(writes.pos.Y, writes.pos.Y + writes.shape.Y), 0, 39)
+	columns = np.clip(np.arange(writes.pos.X, writes.pos.X + writes.shape.X), 0, 63)
+	inside = writes.internal
+	np.testing.assert_allclose(
+		values[:, inside.axis_slice("Y"), inside.axis_slice("X")], reference[:, rows][:, :, columns],
+		rtol=0 if device == "cpu" else 1e-6, atol=0 if device == "cpu" else 1e-6,
+	)
+	outside = np.ones(values.shape, bool)
+	outside[:, inside.axis_slice("Y"), inside.axis_slice("X")] = False
+	np.testing.assert_array_equal(values[outside], before[outside])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+@pytest.mark.parametrize("columns", [(16, 40), (0, 24), (40, 64)])
+def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(device, columns):
+	pytest.importorskip("cv2")
+	if device == "cuda":
+		pytest.importorskip("cupy")
+	import lftomo.pipeline as pipeline
+	from tests.pipeline.test_streaming import _scan
+
+	scan = _scan(rows=8, columns=64, theta=2)
+	source = np.random.default_rng(593).uniform(.2, 1.2, (2, 8, 64)).astype(np.float32)
+	reference = source.copy()
+	create_stage(_distortion_config()).run(
+		attach_source_geometry(LocalArray(reference, ProjOrder(*reference.shape)), scan, Recon(pipeline=[])),
+	)
+
+	# The selected columns are corrected from planned neighbors beyond the selection.
+	stage = create_stage(_distortion_config(device=device))
+	whole = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.float32)
+	selection = whole.with_crop(X(columns[0]), X(64 - columns[1]))
+	dataset = pipeline.resolve_streaming_plan([stage], scan, pipeline.WindowConfig(), source_window=selection)
+	(window,) = dataset
+	held = window.with_pad()
+	values = source[:, :, np.clip(np.arange(held.pos.X, held.pos.X + held.shape.X), 0, 63)].copy()
+	state = attach_source_geometry(LocalArray(values, ProjOrder(*values.shape)), scan, Recon(pipeline=[]),
+		backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset, state.source_window = dataset, window
+
+	stage.run(state)
+
+	# The float32 map depends slightly on where the held columns start.
+	np.testing.assert_allclose(
+		values[:, :, window.internal.axis_slice("X")], reference[:, :, slice(*columns)], rtol=0, atol=1e-5,
+	)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_detector_distortion_matches_cpu(layout):
+	pytest.importorskip("cupy")
+	pytest.importorskip("cv2")
+	projections = np.random.default_rng(588).uniform(.2, 1.2, (3, 6, 64)).astype(np.float32)
+	working = projections if layout is ProjOrder else projections.transpose(1, 0, 2).copy()
+	expected = working.copy()
+	Pipeline([create_stage(_distortion_config())]).run(_state(expected, _distortion_config(), layout))
+	config = _distortion_config(device="cuda")
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(layout(*working.shape), working.dtype)
+		buffer.array()[...] = working
+		state = _state(working, config, layout)
+		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True), initial_layout=layout,
+		).run(state)
+
+		assert result.working_array is buffer
+		assert not np.array_equal(buffer.array(), working)
+		np.testing.assert_allclose(buffer.array(), expected, rtol=1e-6, atol=1e-6)
+
+
+def _detector_chain(device):
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+
+	return [
+		ZingerFilterStage(device="cuda"), create_stage(_distortion_config(device=device)),
+		PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(),
+	]
+
+
+@pytest.mark.parametrize("device,segments", [
+	("cuda", [(0, 4, "CUDA_PROJECTION")]),
+	("cpu", [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
+])
+def test_cuda_detector_distortion_joins_adjacent_cuda_projection_kernels(device, segments):
+	from lftomo.pipeline import validate_pipeline
+	from tests.pipeline.test_phase_chains import _scan
+
+	plan = validate_pipeline(
+		_detector_chain(device), _scan(), Backend(name="numpy", supports_gpu=True),
+		initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+	)
+
+	assert [(item.start, item.stop, item.kind.name) for item in plan.segments] == segments
+
+
+@pytest.mark.integration
+def test_cuda_detector_chain_matches_cpu_in_one_projection_span():
+	pytest.importorskip("cupy")
+	pytest.importorskip("cv2")
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+	from tests.pipeline.test_phase_chains import _scan
+
+	rng = np.random.default_rng(588)
+	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
+	working[:, 5, 20] = 3
+	expected = working.copy()
+	config = StageConfig(kind="phase", algorithm="negative_log")
+
+	def state(values, **kwargs):
+		return attach_source_geometry(values, _scan(), Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, **kwargs)
+
+	Pipeline(
+		[ZingerFilterStage(), create_stage(_distortion_config()), PaganinFilterStage(alpha=2), NegativeLogStage()],
+		initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+	).run(state(LocalArray(expected, ProjOrder(*expected.shape))))
+	events = []
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(ProjOrder(*working.shape), working.dtype)
+		handle.array()[...] = working
+		result = Pipeline(
+			_detector_chain("cuda"), backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION, execution_observer=events.append,
+		).run(state(handle, storage=context.storage, executor=context.executor))
+		np.testing.assert_allclose(handle.array(), expected, rtol=2e-6, atol=2e-6)
+
+	assert result.domain is DataDomain.ATTENUATION
+	assert len(events) == 2 and events[-1].span.kind is ExecutionKind.CUDA_PROJECTION
+	assert {r.metric: r.value for r in events[-1].resource_observations} == {
+		"host_to_device": working.nbytes, "device_to_host": working.nbytes,
+	}
