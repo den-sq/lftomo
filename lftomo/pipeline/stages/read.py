@@ -136,6 +136,8 @@ class SourceMetadata:
 	dtype: np.dtype
 	angles: np.ndarray
 	acquisition_indices: np.ndarray
+	source_files: tuple[Path, ...] | None = None
+	source_page_offset: int | None = None
 
 
 def _validated_source_metadata(
@@ -202,13 +204,22 @@ def probe_source_metadata(scan, stage: Stage) -> SourceMetadata:
 
 		if not isinstance(source, TIFFStackProjections):
 			raise TypeError("read.tiff_stack requires TIFFStackProjections scan metadata")
+		from lftomo.util.io import _tiff_stack_page_offset
+
 		files = stage._source_files(source)
 		with tf.TiffFile(files[0]) as handle:
 			page = handle.pages[0]
 			count = len(files) if len(files) > 1 else len(handle.pages)
-			return _validated_source_metadata(
+			metadata = _validated_source_metadata(
 				scan, stage, shape=(count, *page.shape), dtype=page.dtype,
 			)
+		if len(files) == 1:
+			return metadata
+		# Every window reads this listing, and reads a file of the first file's
+		# size at the checked offset without opening its header.
+		return replace(
+			metadata, source_files=tuple(files), source_page_offset=_tiff_stack_page_offset(files),
+		)
 	raise TypeError(f"unsupported read stage for source probing: {stage.name}")
 
 
@@ -531,9 +542,11 @@ class TIFFStackReadStage(Stage):
 		if not isinstance(state.scan.projections, TIFFStackProjections):
 			raise TypeError("read.tiff_stack requires TIFFStackProjections scan metadata")
 
-		files = self._source_files(state.scan.projections)
-		read_window = _read_window(state)
 		dataset = state.dataset
+		files = dataset.source_files
+		if files is None:
+			files = self._source_files(state.scan.projections)
+		read_window = _read_window(state)
 		layout = self.contract.produces
 		shape = read_window.with_pad().frange.length.to(layout)
 		memory = _storage(state).allocate(
@@ -541,6 +554,7 @@ class TIFFStackReadStage(Stage):
 			reuse_from=("raw_staging", "reconstruction"),
 		)
 		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
+		kwargs["source_page_offset"] = dataset.source_page_offset
 		if layout is ProjOrder:
 			distribute_tiff_read(files, memory, read_window, **kwargs)
 		else:

@@ -12,7 +12,7 @@ ALLOWED = {
 	TomoWindow: {"from_bounds", "internal", "packed_index", "recon_shape", "work_dtype"},
 	TomoDataSet: {
 		"acquisition_indices", "angle_steps", "angles", "fov", "from_disk", "from_range", "full_window",
-		"iter_with", "physical_shape", "sample_step", "work_dtype",
+		"iter_with", "physical_shape", "sample_step", "source_files", "source_page_offset", "work_dtype",
 	},
 	DataRange: {"get_iter", "length", "shape", "slice_index", "start", "step", "stop"},
 	DataShape: {

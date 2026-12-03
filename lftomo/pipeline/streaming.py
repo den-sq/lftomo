@@ -179,6 +179,8 @@ def _dataset_for_axis(
 		work_dtype=np.float32,
 		angles=metadata.angles,
 		acquisition_indices=metadata.acquisition_indices,
+		source_files=metadata.source_files,
+		source_page_offset=metadata.source_page_offset,
 		pad=pad_before,
 		pad_after=pad_after,
 		sample_step=selected.step,
