@@ -162,7 +162,10 @@ def test_tiff_memmap_index_error_is_not_swallowed(tmp_path, monkeypatch, multipa
 		source.read_oriented_window(0, 2, "identity")
 
 
-def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path):
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path, device):
+	if device == "cuda":
+		pytest.importorskip("cupy")
 	path = tmp_path / "nonfinite.h5"
 	values = np.array([
 		[[1, np.nan], [1, 1]],
@@ -174,7 +177,7 @@ def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path
 	source = HDF5FrameSeries(path, "white")
 	result = generate_four_map_medians(
 		FourMapSources.from_series(source, source, source, source),
-		tmp_path / "finite-maps", y_chunk=1,
+		tmp_path / "finite-maps", y_chunk=1, device=device,
 	)
 	record = yaml.safe_load(result.metadata_path.read_text())
 	assert record["nonfinite_counts"] == {name: 2 for name in FOUR_MAP_ORDER}
@@ -189,7 +192,7 @@ def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path
 	with pytest.raises(FlatMedianSourceError, match="no finite frame value"):
 		generate_four_map_medians(
 			FourMapSources.from_series(bad, bad, bad, bad),
-			tmp_path / "invalid-maps", y_chunk=1,
+			tmp_path / "invalid-maps", y_chunk=1, device=device,
 		)
 	assert not (tmp_path / "invalid-maps").exists()
 
