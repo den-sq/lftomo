@@ -36,6 +36,7 @@ from lftomo.runner import (
 	run_reconstruction,
 )
 from lftomo.util.window import TomoWindow
+from tests.pipeline.test_execution_telemetry import _time_lines
 from tests.pipeline.test_streaming import _prefer_theta
 
 
@@ -293,6 +294,87 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	assert {index: stage.contract.required_pad.future_pad for index, stage in ran_stages.items()} == {
 		index: planned[index] for index in ran_stages
 	}
+
+
+@pytest.mark.system
+def test_windowed_run_logs_each_stage_once_per_window_and_each_window_completion(
+	tmp_path, monkeypatch, capsys,
+):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3}},
+		{"kind": "center", "algorithm": "manual", "params": {"value_px": 2}},
+		{"kind": "recon", "algorithm": "gridrec", "params": {"circle_mask": False}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]})
+
+	import tomopy
+
+	def reconstruct(data, *args, **kwargs):
+		kwargs["init_recon"][...] = np.repeat(np.asarray(data).mean(axis=0)[:, None, :], data.shape[2], axis=1)
+		return kwargs["init_recon"]
+
+	monkeypatch.setattr(tomopy, "recon", reconstruct)
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	lines = _time_lines(capsys.readouterr().err)
+	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		for name in names:
+			assert sum(name in f"{step} {statement}" for step, statement in window) == 1
+		completed = [statement for step, statement in window if step.startswith("window")]
+		assert [step for step, _statement in window if step.startswith("window")] == [f"window {done}/2"]
+		assert "elapsed" in completed[0] and "ETA" in completed[0]
+	assert len(lines) == 2 * (len(names) + 1)
+
+
+def test_windowed_run_without_an_engine_logs_each_stage_and_window_completion(tmp_path, capsys):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "negative_log"},
+	]})
+
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	lines = _time_lines(capsys.readouterr().err)
+	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		assert [step for step, _statement in window] == [*names, f"window {done}/2"]
+		assert "elapsed" in window[-1][1] and "ETA" in window[-1][1]
+	assert len(lines) == 2 * (len(names) + 1)
 
 
 @pytest.mark.system

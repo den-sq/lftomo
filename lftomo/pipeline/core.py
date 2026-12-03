@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 import uuid
@@ -662,6 +663,30 @@ def _allocation_changes(storage: StorageBackend | None, cursor: int | None):
 	) for event in events[cursor:])
 
 
+def _log_time(step: str, window: TomoWindow, statement: str) -> None:
+	"""Write one operator TIME line for work on ``window``, with the coordinator's RSS.
+
+	The line is for the operator only: a write that fails does not stop the run.
+	"""
+
+	import psutil
+	from lftomo.util.log import LOG, log
+
+	index = dict(zip(window.shape.names, window.index))
+	extent = " ".join(
+		f"{axis} {index[axis].start}:{index[axis].stop}" + (f":{index[axis].step}" if index[axis].step != 1 else "")
+		for axis in window.pos.as_dict()
+	)
+	# The Logger's STEP column holds 20 characters; a longer name is repeated whole.
+	named = f"{step} {extent}" if len(step) > 20 else extent
+	rss = psutil.Process().memory_info().rss / 2 ** 30
+	try:
+		# stderr, as the runner's other operator lines: stdout carries --json-output.
+		log.write(step, f"{named} {statement}; RSS {rss:.2f} GiB", LOG.TIME, out=sys.stderr)
+	except OSError:
+		pass
+
+
 class Pipeline:
 	"""Sequential Pipeline over an ordered list of Stages."""
 
@@ -810,14 +835,14 @@ class Pipeline:
 						)
 						state = run_device_segment(
 							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
-							transfer_observer=report_transfers if self.execution_observer is not None else None,
+							transfer_observer=report_transfers,
 						)
 						member_samples = tuple(() for _ in segment_stages)
 					else:
 						state = run_bounded_sinogram_segment(
 							state, segment_stages, max_workers=self.bounded_workers,
 							failure_observer=report_failure if self.observer is not None else None,
-							timing_observer=capture_timings if self.execution_observer is not None else None,
+							timing_observer=capture_timings,
 							checkpoint=self.checkpoint, executor=executor,
 						)
 					wall_seconds = time.perf_counter() - span_started
@@ -876,6 +901,21 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
+				if segment.kind is ExecutionKind.BOUNDED_SINOGRAM:
+					detail = ", ".join(
+						f"{stage.name} {sum(samples):.3f} s" for stage, samples in zip(segment_stages, member_samples)
+					) + " worker time"
+				else:
+					processed = (
+						f"{len(segment_stages[0]._write_rows(state))} rows"
+						if segment.kind is ExecutionKind.CUDA_SINOGRAM else
+						f"{state.source_window.internal.with_pad().shape.Theta} projections"
+					)
+					detail = "; ".join(filter(None, (
+						", ".join(stage.name for stage in segment_stages), processed,
+						", ".join(f"{item.metric} {item.value / 2 ** 20:.1f} MiB" for item in resources),
+					)))
+				_log_time(segment.kind.name, state.source_window, f"{wall_seconds:.3f} s; {detail}")
 				continue
 			for index, stage in enumerate(segment_stages, start=segment.start):
 				input_layout = state.layout
@@ -944,4 +984,5 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
+				_log_time(stage.name, state.source_window, f"{wall_seconds:.3f} s")
 		return state
