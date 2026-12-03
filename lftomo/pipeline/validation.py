@@ -81,6 +81,12 @@ def _cuda_projection_kernel(stage: Stage) -> bool:
 		and callable(getattr(stage, "cuda_kernel", None)))
 
 
+def _cuda_projection_source(stage: Stage) -> bool:
+	"""A CUDA Stage whose ``run_projections`` hands each written plane to a device tail."""
+	params = getattr(stage, "params", None)
+	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "run_projections", None))
+
+
 def _has_path(obj: Any, dotted_path: str) -> bool:
 	current = obj
 	for part in dotted_path.split("."):
@@ -328,7 +334,6 @@ def validate_pipeline(
 			)
 
 	from lftomo.pipeline.stages.phase import NegativeLogStage
-	from lftomo.pipeline.stages.beam_band_shift import BeamBandShiftNormalizeStage
 	from lftomo.pipeline.stages.stripe import _VoStage
 
 	segments: list[PlanSegment] = []
@@ -338,9 +343,10 @@ def validate_pipeline(
 		step = steps[index]
 		contract = stage.contract
 		# CUDA projection kernels consume their own canonical read extent on
-		# the same lease. An enabled point log can terminate that sequence.
+		# the same lease, which a CUDA normalizer can produce. An enabled point
+		# log can terminate that sequence.
 		if (_cuda_projection_kernel(stage) or (
-			isinstance(stage, BeamBandShiftNormalizeStage) and stage.params.device == "cuda"
+			_cuda_projection_source(stage)
 			and index + 1 < len(stages) and _cuda_projection_kernel(stages[index + 1])
 		)):
 			stop = index + 1

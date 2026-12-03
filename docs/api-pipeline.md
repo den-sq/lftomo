@@ -85,6 +85,12 @@ the CPU operation sequence. Device arrays and one downloaded host-plane
 temporary are numerical-library allocations, additional to managed storage;
 they are not persistent calibration artifacts.
 
+`normalize.weighted` also accepts `device: cuda` with the same backend and CuPy
+requirements and one coordinator. It applies the CPU formula to the selected
+run-managed `flat_fields` maps, uploaded once per Stage call, and returns the
+same float32 output. A following CUDA projection kernel continues in the same
+device span. See [GPU-resident development](gpu-resident-development.md#weighted-normalization).
+
 ## Calibrated Paganin material lines
 
 `phase.paganin` and `phase.paganin_filter` accept an optional `slope` in metres

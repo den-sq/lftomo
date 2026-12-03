@@ -6,6 +6,8 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
+	Backend,
+	DataDomain,
 	LocalArray,
 	NumpyBackend,
 	Pipeline,
@@ -13,7 +15,12 @@ from lftomo.pipeline import (
 	PipelineState,
 	Stage,
 	StageContract,
+	WindowConfig,
+	resolve_streaming_plan,
+	validate_pipeline,
 )
+from lftomo.pipeline.planning import ExecutionKind
+from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, TIFFStackReadStage, ZingerFilterStage
 from lftomo.pipeline.stages.normalize import TaperBlendedNormalizeStage, ThetaSwitchNormalizeStage, WeightedNormalizeStage
 from lftomo.prep.flat import weighted_normalize
 from lftomo.util.mem import SharedNPArray
@@ -36,6 +43,7 @@ def _scan(flat_fields, *, rows=2, columns=2, projections=3):
 	return Scan(
 		energy_keV=20,
 		pixel_size_um=1.0,
+		ssd_cm=10.0,
 		n_projections=projections,
 		degrees_per_fov=180,
 		detector=Detector(pixel_size_um=1.0, rows=rows, columns=columns),
@@ -92,7 +100,7 @@ def test_weighted_normalize_stage_matches_classic_function_in_pipeline():
 
 	assert np.asarray(result.working_array) is working
 	assert WeightedNormalizeStage.contract.mutates_input is False
-	assert WeightedNormalizeStage.contract.window_axes == ("Y",)
+	assert WeightedNormalizeStage.contract.window_axes == ("Y", "Theta")
 	assert WeightedNormalizeStage.contract.consumes_artifacts == ()
 	assert WeightedNormalizeStage.contract.produces_artifacts == ("flat_fields",)
 	np.testing.assert_allclose(result.working_array, expected, rtol=1e-6)
@@ -185,3 +193,190 @@ def test_taper_normalize_projection_batch_uses_global_theta_weights():
 	np.testing.assert_allclose(np.asarray(result.working_array)[1], 10 / 35)
 	assert "projection_start" not in result.artifacts
 	assert "projection_count" not in result.artifacts
+
+
+def _detector_counts(rng, physical):
+	"""Return pre/post gain and dark maps, with one zero gain, and raw counts."""
+
+	dark = rng.uniform(80, 120, (2, physical.Y, physical.X))
+	gain = dark + rng.uniform(1500, 3000, (2, physical.Y, physical.X))
+	flats = np.stack([gain[0], gain[1], dark[0], dark[1]]).astype(np.float32)
+	transmission = rng.uniform(0.3, 0.9, physical.as_tuple())
+	raw = np.rint(dark[0] + transmission * (gain[0] - dark[0])).astype(np.uint16)
+	raw[physical.Theta // 2, physical.Y // 2, physical.X // 2] = 60000
+	# A zero gain takes the smallest nonzero magnitude for either subtraction mode.
+	flats[:, 3, 2] = 0
+	return flats, raw
+
+
+def test_cuda_weighted_rejects_cpu_backend_before_preparation():
+	flats, raw = _detector_counts(np.random.default_rng(588), ProjOrder(Theta=3, Y=4, X=5))
+	state = attach_source_geometry(
+		LocalArray(raw, ProjOrder(*raw.shape)), _scan(flats, rows=4, columns=5),
+		Recon(pipeline=[StageConfig(kind="normalize")]), domain=DataDomain.RAW,
+	)
+	with pytest.raises(TypeError, match="GPU-capable backend"):
+		WeightedNormalizeStage(device="cuda").run(state)
+	assert "flat_fields" not in state.artifacts
+
+
+@pytest.mark.parametrize("normalize,zinger,expected", [
+	("cuda", "cuda", [(0, 1, ExecutionKind.SEQUENTIAL), (1, 5, ExecutionKind.CUDA_PROJECTION)]),
+	("cpu", "cuda", [
+		(0, 1, ExecutionKind.SEQUENTIAL), (1, 2, ExecutionKind.SEQUENTIAL),
+		(2, 5, ExecutionKind.CUDA_PROJECTION),
+	]),
+	# Without a following CUDA kernel the CUDA normalizer downloads by itself.
+	("cuda", "cpu", [
+		(0, 1, ExecutionKind.SEQUENTIAL), (1, 2, ExecutionKind.SEQUENTIAL),
+		(2, 3, ExecutionKind.SEQUENTIAL), (3, 5, ExecutionKind.CUDA_PROJECTION),
+	]),
+])
+def test_cuda_weighted_normalization_starts_the_projection_span(normalize, zinger, expected):
+	flats, _raw = _detector_counts(np.random.default_rng(588), ProjOrder(Theta=4, Y=6, X=8))
+	scan = _scan(flats, rows=6, columns=8, projections=4)
+	dataset = resolve_streaming_plan([], scan)
+	plan = validate_pipeline([
+		TIFFStackReadStage(order="projection"), WeightedNormalizeStage(device=normalize),
+		ZingerFilterStage(device=zinger), PaganinFilterStage(alpha=0.5, device="cuda"), NegativeLogStage(),
+	], scan, Backend(name="numpy", supports_gpu=True), mode="complete",
+		dataset=dataset, source_window=dataset.full_window())
+
+	assert [(segment.start, segment.stop, segment.kind) for segment in plan.segments] == expected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("params", [
+	{}, {"pre_sub": True},
+	{"pre_subtracted": True, "timing_source": "/measurement/instrument/time_stamp"},
+])
+@pytest.mark.parametrize("future", [(Y(1), Y(2)), (Y(0), Y(1))])
+def test_cuda_weighted_normalization_matches_cpu(layout, params, future):
+	pytest.importorskip("cupy")
+	physical = ProjOrder(Theta=8, Y=8, X=6)
+	flats, counts = _detector_counts(np.random.default_rng(588), physical)
+	# The held window keeps rows 2:7 of projections 1, 4 and 7; the second
+	# downstream context leaves held rows outside the normalizer's writes.
+	raw = counts[1::3, 2:7] if layout is ProjOrder else counts[1::3, 2:7].transpose(1, 0, 2).copy()
+	dataset = TomoDataSet.from_range(
+		CTFov(8, 180, 1), physical, Y.drange(1, 7, 2), dtype=np.uint16,
+		angles=np.linspace(0, np.pi, 8, endpoint=False),
+	)
+	window = TomoWindow.from_bounds(
+		physical, y=(3, 5), theta=(1, 8, 3), halo=(Y(1), Y(2)), dtype=np.uint16,
+	)
+
+	def run(device, working, **state):
+		stage = WeightedNormalizeStage(device=device, **params)
+		stage.contract = replace(stage.contract, required_pad=replace(stage.contract.required_pad, future_pad=future))
+		return stage.run(PipelineState(
+			working, _scan(flats, rows=8, columns=6, projections=8),
+			Recon(pipeline=[StageConfig(kind="normalize")]),
+			dataset=dataset, source_window=window, domain=DataDomain.RAW, **state,
+		))
+
+	expected = np.asarray(run("cpu", LocalArray(raw.copy(), layout(*raw.shape))).working_array)
+	with PipelineRunContext() as context:
+		buffer = context.storage.allocate(layout(*raw.shape), raw.dtype)
+		buffer.array()[...] = raw
+		result = run(
+			"cuda", buffer, storage=context.storage,
+			backend=Backend(name="numpy", supports_gpu=True),
+		)
+		actual = np.asarray(result.working_array).copy()
+
+	assert actual.dtype == expected.dtype == np.float32
+	np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("dtype", [np.dtype(">u2"), np.dtype(np.float32)])
+def test_cuda_weighted_normalization_without_managed_storage_matches_cpu(dtype):
+	"""Big-endian counts upload in native order; float32 counts normalize in place."""
+
+	pytest.importorskip("cupy")
+	physical = ProjOrder(Theta=8, Y=8, X=6)
+	flats, counts = _detector_counts(np.random.default_rng(588), physical)
+	raw = counts[1::3, 2:7].astype(dtype)
+	dataset = TomoDataSet.from_range(
+		CTFov(8, 180, 1), physical, Y.drange(1, 7, 2), dtype=dtype,
+		angles=np.linspace(0, np.pi, 8, endpoint=False),
+	)
+	window = TomoWindow.from_bounds(physical, y=(3, 5), theta=(1, 8, 3), halo=(Y(1), Y(2)), dtype=dtype)
+
+	def run(device, backend):
+		return np.asarray(WeightedNormalizeStage(device=device).run(PipelineState(
+			LocalArray(raw.copy(), ProjOrder(*raw.shape)), _scan(flats, rows=8, columns=6, projections=8),
+			Recon(pipeline=[StageConfig(kind="normalize")]),
+			dataset=dataset, source_window=window, domain=DataDomain.RAW, backend=backend,
+		)).working_array)
+
+	expected = run("cpu", Backend(name="numpy"))
+	actual = run("cuda", Backend(name="numpy", supports_gpu=True))
+
+	assert actual.dtype == expected.dtype == np.float32
+	np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=0)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("tail", ["cuda", "cpu"])
+def test_cuda_weighted_zinger_phase_log_chain_matches_cpu(layout, tail):
+	pytest.importorskip("cupy")
+	physical = ProjOrder(Theta=5, Y=36, X=30)
+	flats, raw = _detector_counts(np.random.default_rng(805), physical)
+	scan = _scan(flats, rows=physical.Y, columns=physical.X, projections=physical.Theta)
+
+	def stages(head, tail):
+		return [
+			WeightedNormalizeStage(device=head), ZingerFilterStage(device=tail),
+			PaganinFilterStage(alpha=0.5, device=tail), NegativeLogStage(),
+		]
+
+	cpu, cuda = stages("cpu", "cpu"), stages("cuda", tail)
+	dataset = resolve_streaming_plan(cpu, scan, WindowConfig(rows=12))
+	resolve_streaming_plan(cuda, scan, WindowConfig(rows=12))
+	outputs = {}
+	for members, backend in (
+		(cpu, Backend(name="numpy")), (cuda, Backend(name="numpy", supports_gpu=True)),
+	):
+		with PipelineRunContext(max_workers=2) as context:
+			# Top-edge, interior and bottom-edge windows with phase context.
+			for window in dataset:
+				# Rows and columns outside the detector repeat its nearest edge.
+				held = [
+					np.clip(np.fromiter(window.with_pad().int_iter(axis), dtype=np.intp), 0, getattr(physical, axis) - 1)
+					for axis in ("Y", "X")
+				]
+				values = raw[:, held[0][:, None], held[1]]
+				values = values if layout is ProjOrder else values.transpose(1, 0, 2)
+				buffer = context.storage.allocate(layout(*values.shape), values.dtype, role="raw_staging")
+				buffer.array()[...] = values
+				events = []
+				result = Pipeline(
+					members, backend=backend, initial_layout=layout, initial_domain=DataDomain.RAW,
+					execution_observer=events.append,
+				).run(PipelineState(
+					buffer, scan, Recon(pipeline=[StageConfig(kind="normalize")]),
+					dataset=dataset, source_window=window, domain=DataDomain.RAW,
+					storage=context.storage, executor=context.executor,
+				))
+				assert result.domain is DataDomain.ATTENUATION
+				outputs.setdefault(members is cuda, []).append(np.asarray(result.working_array).copy())
+				if members is cuda:
+					spans = [event for event in events if event.phase.name == "COMPLETED"]
+					kinds = [(span.span.kind, [member.stage_name for member in span.span.members]) for span in spans]
+					if tail == "cpu":
+						# The normalizer downloads its own output for the CPU process tail.
+						assert kinds == [(ExecutionKind.SEQUENTIAL, [stage.name]) for stage in cuda]
+						continue
+					assert kinds == [(ExecutionKind.CUDA_PROJECTION, [stage.name for stage in cuda])]
+					# Raw counts go up once; the final work-dtype projection comes down once.
+					assert {r.metric: r.value for r in spans[0].resource_observations} == {
+						"host_to_device": values.nbytes, "device_to_host": values.size * np.dtype(np.float32).itemsize,
+					}
+
+	assert len(outputs[True]) == len(outputs[False]) == 3
+	for actual, expected in zip(outputs[True], outputs[False]):
+		np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-7)

@@ -42,29 +42,34 @@ class FLAT(Enum):
 
 def _weighted_normalize_projection(target: np.ndarray, source: np.ndarray, flats: np.ndarray,
 									projection: TomoWindow, scope: TomoWindow,
-									pre_sub: bool = False) -> None:
-	"""Weight a source projection relative to its source-coordinate scope."""
+									pre_sub: bool = False, *, array_namespace=np) -> None:
+	"""Weight a source projection relative to its source-coordinate scope.
+
+	``array_namespace`` evaluates the same operations on device arrays; both
+	namespaces promote the blended maps to float64 before the final cast.
+	"""
+	xp = array_namespace
 	position = (projection.interval("Theta").start - scope.interval("Theta").start).Theta
 	position /= getattr(scope.step, "Theta", 1)
 	weights = [scope.shape.Theta - position, position]
-	dark_map = np.average(
+	dark_map = xp.average(
 		flats[FLAT.PREDARK.index:FLAT.POSTDARK.index + 1], axis=0, weights=weights
 	)
-	gain_map = np.average(
+	gain_map = xp.average(
 		flats[FLAT.PREGAIN.index:FLAT.POSTGAIN.index + 1], axis=0, weights=weights
 	)
 	if not pre_sub:
-		gain_map = np.subtract(gain_map, dark_map)
-	temp = np.subtract(source.astype(target.dtype), dark_map)
+		gain_map = xp.subtract(gain_map, dark_map)
+	temp = xp.subtract(source.astype(target.dtype), dark_map)
 
 	gain_zero = gain_map == 0
 	if gain_zero.any():
-		nonzero = np.abs(gain_map[np.invert(gain_zero)])
+		nonzero = xp.abs(gain_map[xp.invert(gain_zero)])
 		if nonzero.size == 0:
 			raise ValueError("weighted normalization gain map contains only zeros")
-		gain_map[gain_zero] = np.min(nonzero)
+		gain_map[gain_zero] = xp.min(nonzero)
 
-	target[...] = np.divide(temp, gain_map)
+	target[...] = xp.divide(temp, gain_map)
 
 
 # Normalziation cacluation using weighted pre/post.
