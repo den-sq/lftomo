@@ -41,6 +41,100 @@ def _circle_mask(plane, ratio, value):
 	mask(plane, *plane.shape, ratio, value, plane)
 
 
+class _PairReconstruction:
+	"""One window's Gridrec plan, pair band, output planes and their downloads.
+
+	The caller fills ``band(rows)`` with the input rows of the slices from
+	``start`` before ``reconstruct(start, band)``. A pair's planes cross to the
+	host on the copy stream through pinned memory while the next pair
+	reconstructs into the other set of planes, and the staging worker copies
+	them into the reconstruction buffer.
+	"""
+
+	def __init__(self, stage, state, leases, transfers, worker):
+		import cupy
+		from lftomo.pipeline.execution import _PinnedDownloads
+
+		self.stage = stage
+		allocation, _, self.input_x, self.output_x = stage.output_geometry(
+			state.working_array.shape, state.source_window)
+		data, input_y = stage._input_view(state, np.asarray(state.working_array), state.layout, self.input_x)
+		self.projections = state.working_array.shape.transposed_view(data, ProjOrder)
+		angles = stage._angles(state, self.projections.shape[0])
+		self.pad = pad = stage.params.lateral_pad
+		self.slices = allocation.Y
+		# The engine's rotation centers are in padded columns; float64 keeps each shifted center exact.
+		self.centers = np.broadcast_to(stage._center(state, allocation.Y, input_y), (allocation.Y,)).astype(np.float64) + pad
+		self.plan, self.built = stage._plan(state, angles, allocation.X + 2 * pad)
+		plan = self.plan
+		log.write(stage.name, f"{allocation.Y} slices of {allocation.X} columns + 2 x {pad} lateral pad, "
+			f"{len(angles)} views: Fourier grid {plan.pdim}, mode {plan.mode}, ifft {plan.ifft}, "
+			f"legacy_gain {plan.legacy}{', plan built' if self.built else ', plan reused'}", log_level=LOG.INFO)
+		# The frame offsets live on the device, so no pair waits on their upload.
+		self.xs, self.ys = (cupy.asarray(offsets) for offsets in plan.tomopy_xy(allocation.Z, allocation.X))
+		self.output, self.target = stage._allocate_reconstruction(state, allocation)
+		storage = state.storage if state.storage is not None else StorageBackend
+		# One pair's input rows as the engine's (Theta, rows, X) band; it pads their edges as it reads them.
+		self.pair = ProjOrder(Theta=len(angles), Y=min(2, allocation.Y), X=allocation.X)
+		self.leased = leases.enter_context(storage.cuda_workspace(self.pair, np.float32)).array()
+		planes = replace(allocation, Y=self.pair.Y)
+		self.planes = [leases.enter_context(storage.cuda_workspace(planes, np.float32)).array() for _ in range(2)]
+		self.read = [None, None]
+		self.downloads = _PinnedDownloads([
+			leases.enter_context(storage.cuda_host_workspace(planes, np.float32)).array() for _ in range(2)
+		], transfers, cupy.cuda.get_current_stream(), worker)
+
+	def device_bytes(self) -> int:
+		"""Device memory the engine allocates beyond the leases, at its peak within one pair.
+
+		The Fourier sinogram, the gridded spectrum and cuFFT work areas of up to
+		their size; a newly built tensor plan first builds its tile lists.
+		"""
+		from gridrec_gpu.core import gather_table_bytes, tensor_tiles_bytes
+
+		plan = self.plan
+		spectrum = (plan.nv + plan.pdim) * plan.pdim * np.dtype(np.complex64).itemsize
+		peak = 2 * spectrum
+		if self.built and plan.mode in ("tensor", "tiles"):
+			tiles = tensor_tiles_bytes(plan.nv, plan.pdim)
+			peak = max(peak, tiles["build"]) + tiles["lists"]
+		elif self.built and plan.mode == "gather":
+			table = gather_table_bytes(plan.nv, plan.pdim)
+			peak = max(peak, table["build"]) + table["table"]
+		return peak
+
+	def band(self, rows: int):
+		"""The lease as a contiguous ``(Theta, rows, X)`` band; a lone last row is its leading memory."""
+		shape = replace(self.pair, Y=rows)
+		return self.leased.reshape(-1)[:shape.prod()].reshape(shape.as_tuple())
+
+	def reconstruct(self, start: int, band) -> None:
+		from lftomo.prep.angular_ring import correct_angular_cuda
+
+		params = self.stage.params
+		rows = band.shape[1]
+		two = rows == 2
+		index = self.downloads.count % 2
+		planes = self.planes[index]
+		if self.read[index] is not None:
+			# This set's previous download must finish reading it.
+			self.downloads.compute.wait_event(self.read[index])
+		self.plan.pair_band_xy(band, 0, self.pad, self.centers[start], self.centers[start + 1] if two else None,
+			self.xs, self.ys, two=two, ore=planes[0], oim=planes[1] if two else None)
+		for plane in planes[:rows]:
+			if params.circle_mask:
+				_circle_mask(plane, params.circle_mask_ratio, params.circle_mask_value)
+			for correction in params.angular_ring:
+				correct_angular_cuda(plane, correction)
+			if params.circle_mask and params.angular_ring:
+				_circle_mask(plane, params.circle_mask_ratio, params.circle_mask_value)
+		self.read[index] = self.downloads.put(planes[:rows], self.target[start:start + rows])
+
+	def finish(self, state):
+		self.downloads.drain()
+		return commit_output(state, self.output[ReconOrder.point_index(X=self.output_x)], retire_as=None)
+
+
 class GridrecCudaStage(GridrecStage):
 	"""Reconstruct a slice pair, optionally correct its radial residual, then download."""
 
@@ -65,50 +159,50 @@ class GridrecCudaStage(GridrecStage):
 	def contract_for(cls, params):
 		return replace(super().contract_for(params), resources=cls.contract.resources)
 
+	def _plan(self, state, angles, width):
+		"""The engine plan for these angles and padded width, and whether it was built now.
+
+		A run's storage keeps it as the device artifact ``gridrec_plan`` across
+		windows; any change in angles, width, filter, gain, gridding mode or
+		inverse FFT builds a new one.
+		"""
+		from gridrec_gpu import GridrecGPU
+
+		params = self.params
+		built = []
+
+		def build():
+			plan = GridrecGPU(angles, width, filter_name=params.filter_name, filter_par=params.filter_parameters,
+				legacy_gain=params.legacy_gain, mode=params.mode)
+			plan.set_ifft(params.ifft)
+			built.append(True)
+			return plan
+
+		if state.storage is None:
+			return build(), True
+		signature = (
+			angles.dtype.str, angles.tobytes(), width, params.filter_name,
+			None if params.filter_parameters is None else tuple(params.filter_parameters),
+			params.legacy_gain, params.mode, params.ifft,
+		)
+		return state.storage.cuda_artifact("gridrec_plan", signature, build), bool(built)
+
 	def run(self, state):
 		if state.backend.name != "numpy" or not state.backend.supports_gpu:
 			raise TypeError("CUDA Gridrec requires the coordinator's GPU-capable NumPy backend")
-		from gridrec_gpu import GridrecGPU
-		from lftomo.prep.angular_ring import correct_angular_cuda
+		import cupy
+		from lftomo.pipeline.execution import _staging_worker
 
-		allocation, _, input_x, output_x = self.output_geometry(state.working_array.shape, state.source_window)
-		data, input_y = self._input_view(state, np.asarray(state.working_array), state.layout, input_x)
-		projections = state.working_array.shape.transposed_view(data, ProjOrder)
-		angles = self._angles(state, projections.shape[0])
-		pad = self.params.lateral_pad
-		# The engine's rotation centers are in padded columns; float64 keeps each shifted center exact.
-		centers = np.broadcast_to(self._center(state, allocation.Y, input_y), (allocation.Y,)).astype(np.float64) + pad
-		plan = GridrecGPU(angles, allocation.X + 2 * pad, filter_name=self.params.filter_name,
-			filter_par=self.params.filter_parameters, legacy_gain=self.params.legacy_gain, mode=self.params.mode)
-		plan.set_ifft(self.params.ifft)
-		log.write(self.name, f"{allocation.Y} slices of {allocation.X} columns + 2 x {pad} lateral pad, "
-			f"{len(angles)} views: Fourier grid {plan.pdim}, mode {plan.mode}, ifft {plan.ifft}, "
-			f"legacy_gain {plan.legacy}", log_level=LOG.INFO)
-		xs, ys = plan.tomopy_xy(allocation.Z, allocation.X)
-		output, target = self._allocate_reconstruction(state, allocation)
-		storage = state.storage if state.storage is not None else StorageBackend
-		# One pair's input rows as the engine's (Theta, rows, X) band; it pads their edges as it reads them.
-		pair = ProjOrder(Theta=len(angles), Y=min(2, allocation.Y), X=allocation.X)
-		with ExitStack() as stack:
-			leased = stack.enter_context(storage.cuda_workspace(pair, np.float32)).array()
-			planes = [stack.enter_context(storage.cuda_workspace(
-				replace(allocation, Y=1), np.float32,
-			)).array()[0] for _ in range(pair.Y)]
-			for start in range(0, allocation.Y, 2):
-				rows = replace(pair, Y=min(2, allocation.Y - start))
-				two = rows.Y == 2
-				# A lone last row is the lease's leading memory, viewed as a contiguous one-row band.
-				band = leased.reshape(-1)[:rows.prod()].reshape(rows.as_tuple())
-				band.set(np.ascontiguousarray(projections[:, start:start + rows.Y], dtype=np.float32))
-				plan.pair_band_xy(band, 0, pad, centers[start], centers[start + 1] if two else None,
-					xs, ys, two=two, ore=planes[0], oim=planes[1] if two else None)
-				for slot in range(rows.Y):
-					plane = planes[slot]
-					if self.params.circle_mask:
-						_circle_mask(plane, self.params.circle_mask_ratio, self.params.circle_mask_value)
-					for correction in self.params.angular_ring:
-						correct_angular_cuda(plane, correction)
-					if self.params.circle_mask and self.params.angular_ring:
-						_circle_mask(plane, self.params.circle_mask_ratio, self.params.circle_mask_value)
-					plane.get(out=target[start + slot])
-		return commit_output(state, output[ReconOrder.point_index(X=output_x)], retire_as=None)
+		with ExitStack() as leases:
+			transfers = cupy.cuda.Stream(non_blocking=True)
+			worker = _staging_worker()
+			leases.callback(worker.shutdown)
+			pairs = _PairReconstruction(self, state, leases, transfers, worker)
+			# Staging tasks, then pending copies, finish before their pinned and device leases end.
+			leases.callback(transfers.synchronize)
+			leases.callback(worker.shutdown)
+			for start in range(0, pairs.slices, 2):
+				band = pairs.band(min(2, pairs.slices - start))
+				band.set(np.ascontiguousarray(pairs.projections[:, start:start + band.shape[1]], dtype=np.float32))
+				pairs.reconstruct(start, band)
+			return pairs.finish(state)
