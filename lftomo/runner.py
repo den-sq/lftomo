@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 import click
@@ -53,6 +54,7 @@ from lftomo.pipeline import (
 	resolve_streaming_plan,
 	validate_pipeline,
 )
+from lftomo.pipeline.core import _log_time
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
@@ -566,6 +568,7 @@ def _run_streaming_pipeline(
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
 	pending = None
+	started = time.perf_counter()
 	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
@@ -596,6 +599,10 @@ def _run_streaming_pipeline(
 		})
 		aggregated.update(window_artifacts)
 		_retire_window_state(state, carried)
+		done, total = len(window_records), len(dataset.frange)
+		elapsed = time.perf_counter() - started
+		_log_time(f"window {done}/{total}", window,
+			f"done; {elapsed:.1f} s elapsed, ETA {elapsed * (total - done) / done:.1f} s")
 
 	def settle_pending():
 		# The pending window's reconstruction stays allocated until its slices
