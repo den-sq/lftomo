@@ -250,8 +250,11 @@ The blocks do not grow with the window, so a budget measured while the other
 runner thread uses the device cannot hand the span a whole window. The budget
 is the free device memory, counting CuPy's cached blocks and capped by CuPy's
 pool limit (`CUPY_GPU_MEMORY_LIMIT`, in bytes or a percentage such as `40%`,
-on a shared GPU), less the CuPy temporaries and one row of margin; with a
-fused Gridrec, less its Fourier work areas (below). When it cannot hold the
+on a shared GPU), less one row of margin and the larger of the Vo
+temporaries (12 rows) and, with a fused Gridrec, its Fourier work areas
+(below). The two run in turn on the compute stream, so the pool returns one's
+temporaries before the other allocates; the leases are already taken when the
+budget is read. When it cannot hold the
 two blocks, blocks of one row hold what a kernel reads at once: one row for
 Vo alone, as the per-row loop did, and two rows for a fused Gridrec pair. Each row is gathered on
 the host into one of two page-locked staging rows

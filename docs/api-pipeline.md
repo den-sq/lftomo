@@ -238,10 +238,11 @@ allocates only requests marked `required_for_fallback` through `allocate_output`
 and removes temporary keys
 on completion or failure. Mixed-axis composites report no single unit axis.
 
-Requests are inspectable without execution. Non-sinogram Stage requests are
-included in the predictive allocation schedule. Bounded sinogram scratch is
-still omitted from the shared-memory peak; [#360](https://github.com/den-sq/lftomo/issues/360)
-tracks accounting for it once per segment, including standalone sinogram dispatch.
+Requests are inspectable without execution and are included in the predictive
+allocation schedule. A bounded sinogram segment's scratch is planned once, at
+the collector's largest capacities (per-worker requests times the worker
+count), and retired when the segment ends. A sinogram Stage run alone through
+the sequential fallback uses no managed scratch.
 
 CUDA execution leases from the same backend outside the shared-memory
 schedule. `StorageBackend.cuda_workspace` leases a device buffer for one
