@@ -67,7 +67,10 @@ class _RowSpline:
 
 _PREPARED = "_beam_band_shift_prepared"
 _WORK = "_beam_band_shift_work"
-_PLANES = tuple(f"beam_band_shift_{key}" for key in ("dark", "gain", "texture", "spline", "residual"))
+_PLANES = tuple(f"beam_band_shift_{key}" for key in (
+	"dark", "gain", "texture", "spline", "residual",
+	"post_dark", "post_gain", "post_texture", "post_spline",
+))
 
 
 @dataclass
@@ -165,6 +168,7 @@ class BeamBandShiftNormalizeStage(Stage):
 			"beam_band_shift", str(ref.manifest_path), self.params.schedule_component,
 			model.white_component, model.dark_component, model.residual_component,
 			float(model.sigma_x), plane.as_tuple(),
+			None if model.post is None else model.post.model_dump_json(),
 		)
 		try:
 			def publish(key, build, geometry=window, dtype=np.float32):
@@ -195,44 +199,49 @@ class BeamBandShiftNormalizeStage(Stage):
 						raise ValueError(f"{name!r} must be a finite full-detector field")
 					target[chunk.index] = values
 
-			dark = publish("dark", lambda out: read_map(model.dark_component, "dark", out))
+			def prepare_endpoint(white_name, dark_name, prefix=""):
+				dark = publish(prefix + "dark", lambda out: read_map(dark_name, "dark", out))
 
-			def build_gain(out):
-				read_map(model.white_component, "detector_static", out)
-				np.subtract(out, dark, out=out)
-				np.maximum(out, 1, out=out)
+				def build_gain(out):
+					read_map(white_name, "detector_static", out)
+					np.subtract(out, dark, out=out)
+					np.maximum(out, 1, out=out)
 
-			gain = publish("gain", build_gain)
+				gain = publish(prefix + "gain", build_gain)
 
-			def build_texture(out):
-				np.log(gain, out=out)
-				gaussian_filter1d(out, model.sigma_x, axis=1, output=out, mode="nearest")
+				def build_texture(out):
+					np.log(gain, out=out)
+					gaussian_filter1d(out, model.sigma_x, axis=1, output=out, mode="nearest")
 
-			texture = publish("texture", build_texture)
+				texture = publish(prefix + "texture", build_texture)
 
-			def build_spline(coefficients):
-				# The edge-extended spline canvas is a temporary of this build.
-				padded = np.empty(spline_window.shape.as_tuple())
-				inner = window.rescope(pos=window.pos - spline_window.pos).index
-				padded[inner] = texture
-				y_slice, x_slice = inner
-				padded[:y_slice.start, x_slice] = texture[:1]
-				padded[y_slice.stop:, x_slice] = texture[-1:]
-				padded[:, :x_slice.start] = padded[:, x_slice.start:x_slice.start + 1]
-				padded[:, x_slice.stop:] = padded[:, x_slice.stop - 1:x_slice.stop]
-				spline_filter(padded, order=3, output=padded, mode="nearest")
-				# Every projection samples the spline at integer columns, where the
-				# cubic B-spline reduces to the fixed (1, 4, 1) / 6 stencil. Apply
-				# the column pass once; projections then only interpolate rows.
-				x0 = x_slice.start
-				np.multiply(padded[:, x0:x0 + plane.X], 4, out=coefficients)
-				np.add(padded[:, x0 - 1:x0 - 1 + plane.X], coefficients, out=coefficients)
-				coefficients += padded[:, x0 + 1:x0 + 1 + plane.X]
-				coefficients /= 6
+				def build_spline(coefficients):
+					# The edge-extended spline canvas is a temporary of this build.
+					padded = np.empty(spline_window.shape.as_tuple())
+					inner = window.rescope(pos=window.pos - spline_window.pos).index
+					padded[inner] = texture
+					y_slice, x_slice = inner
+					padded[:y_slice.start, x_slice] = texture[:1]
+					padded[y_slice.stop:, x_slice] = texture[-1:]
+					padded[:, :x_slice.start] = padded[:, x_slice.start:x_slice.start + 1]
+					padded[:, x_slice.stop:] = padded[:, x_slice.stop - 1:x_slice.stop]
+					spline_filter(padded, order=3, output=padded, mode="nearest")
+					# Every projection samples the spline at integer columns, where the
+					# cubic B-spline reduces to the fixed (1, 4, 1) / 6 stencil. Apply
+					# the column pass once; projections then only interpolate rows.
+					x0 = x_slice.start
+					np.multiply(padded[:, x0:x0 + plane.X], 4, out=coefficients)
+					np.add(padded[:, x0 - 1:x0 - 1 + plane.X], coefficients, out=coefficients)
+					coefficients += padded[:, x0 + 1:x0 + 1 + plane.X]
+					coefficients /= 6
 
-			# Rows keep the spline window's edge extension; columns are already
-			# evaluated at the detector's integer columns.
-			publish("spline", build_spline, window.with_output_padding(Proj(12, 0)), np.float64)
+				# Rows keep the spline window's edge extension; columns are already
+				# evaluated at the detector's integer columns.
+				publish(prefix + "spline", build_spline, window.with_output_padding(Proj(12, 0)), np.float64)
+
+			prepare_endpoint(model.white_component, model.dark_component)
+			if model.post is not None:
+				prepare_endpoint(model.post.white_component, model.post.dark_component, "post_")
 			if model.residual_component is not None:
 				publish("residual", lambda out: read_map(model.residual_component, "beam_residual", out))
 		except BaseException:
@@ -282,6 +291,15 @@ class BeamBandShiftNormalizeStage(Stage):
 			# np.take on a strided view copies the whole plane per row block.
 			columns = xp.ascontiguousarray(xp.asarray(buffer_view(prepared.buffers["spline"])[:, selection[1]]))
 			residual = None if "residual" not in prepared.buffers else xp.asarray(buffer_view(prepared.buffers["residual"])[selection])
+			if model.post is not None:
+				post_dark, post_gain, post_texture = (
+					xp.asarray(buffer_view(prepared.buffers[key])[selection])
+					for key in ("post_dark", "post_gain", "post_texture")
+				)
+				post_columns = xp.ascontiguousarray(xp.asarray(buffer_view(prepared.buffers["post_spline"])[:, selection[1]]))
+				# Call-local logarithm of the selected post gain; calibration facts
+				# and full detector spline planes remain managed run artifacts.
+				post_log_gain = xp.log(post_gain)
 			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos)
 			held = state.source_window.with_pad().int_iter("Theta")
 			for index in state.work_indices("Theta"):
@@ -299,6 +317,19 @@ class BeamBandShiftNormalizeStage(Stage):
 					source.shape.Y, acc, tap, array_namespace=xp,
 				)
 				scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
+				if model.post is not None:
+					# Compose current -> pre-reference -> measured post-flat pose.
+					post_spline = _RowSpline(
+						post_columns, model.post.magnification / magnification,
+						model.yc + model.post.dy + model.post.magnification * (
+							model.source_y(source.pos.Y, dy, magnification) - model.yc
+						) - prepared.spline_window.pos.Y,
+						source.shape.Y, acc, tap, array_namespace=xp,
+					)
+					# Motion is measured independently at every acquisition slot.
+					# Only unexplained amplitude/static drift and dark offset use
+					# chronological endpoint blending, with no air-pixel fit.
+					fraction = source_index / max(state.dataset.physical_shape.Theta - 1, 1)
 				host_image = data[state.layout.point_index(Theta=index)]
 				image = host_image if xp is np else xp.asarray(host_image)
 				for lo in range(0, source.shape.Y, _ROW_BLOCK):
@@ -314,7 +345,22 @@ class BeamBandShiftNormalizeStage(Stage):
 						xp.multiply(block, line, out=block)
 					xp.multiply(block, gain[lo:hi], out=block)
 					rows = image[kept.axis_slice("Y"), kept.axis_slice("X")][lo:hi]
-					xp.subtract(rows, dark[lo:hi], out=rows)
+					if model.post is not None:
+						line = lines[:hi - lo]
+						post_spline(lo, hi, line)
+						line -= post_texture[lo:hi]
+						line += post_log_gain[lo:hi]
+						xp.log(block, out=block)
+						block *= 1 - fraction
+						line *= fraction
+						block += line
+						xp.exp(block, out=block)
+						xp.subtract(post_dark[lo:hi], dark[lo:hi], out=line)
+						line *= fraction
+						line += dark[lo:hi]
+						xp.subtract(rows, line, out=rows)
+					else:
+						xp.subtract(rows, dark[lo:hi], out=rows)
 					xp.divide(rows, block, out=rows)
 				rows = kept.axis_slice("Y")
 				image[:rows.start] = image[rows.start]
