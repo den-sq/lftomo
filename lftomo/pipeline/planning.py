@@ -28,6 +28,7 @@ class ExecutionKind(Enum):
 
 	SEQUENTIAL = auto()
 	BOUNDED_SINOGRAM = auto()
+	CUDA_PROJECTION = auto()
 
 
 class BufferAction(Enum):

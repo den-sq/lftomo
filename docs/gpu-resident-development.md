@@ -124,6 +124,23 @@ LFTOMO_RUN_INTEGRATION=1 python -m pytest --run-integration -q \
 Inspect the result for skips: numerical CUDA tests require CuPy and working
 GPU access. Validation-only tests also run without CUDA hardware.
 
+## Managed projection execution
+
+The beam model accepts measured pre/post gains and darks. See the endpoint
+contract in [calibration bundles](calibration-bundles.md). When an enabled
+CUDA alpha Paganin filter immediately precedes an enabled negative-log stage,
+the planner selects one `CUDA_PROJECTION` segment. The storage backend leases
+one coordinator-local padded projection for the segment. The filter writes
+the working dtype into this allocation and negative log consumes that view.
+The point operation honors the configured clipping and sign. Only the
+filter's write extent is downloaded. The same lease backs a standalone CUDA
+filter. CuPy controls the temporary FFT allocations and its allocator cache.
+
+The span reports projection upload and download bytes. Filter upload and FFT
+workspace are separate costs. The segment's coordinator time includes the
+completed downloads. Other stage boundaries retain their own storage and
+dispatch behavior.
+
 ## Checkpoints and evidence
 
 Keep residency/performance changes separate from changes to calibration,

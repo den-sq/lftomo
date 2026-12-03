@@ -321,12 +321,27 @@ def validate_pipeline(
 				message=f"expected exactly one transmission-to-attenuation transition, found {attenuation_transitions}",
 			)
 
+	from lftomo.pipeline.stages.phase import NegativeLogStage, PaganinFilterStage
+
 	segments: list[PlanSegment] = []
 	index = 0
 	while index < len(stages):
 		stage = stages[index]
 		step = steps[index]
 		contract = stage.contract
+		# A terminal point operation can consume the native, typed projection
+		# written by the CUDA filter without a host boundary.
+		if (
+			type(stage) is PaganinFilterStage and stage.params.enabled
+			and stage.params.device == "cuda" and index + 1 < len(stages)
+			and type(stages[index + 1]) is NegativeLogStage and stages[index + 1].params.enabled
+		):
+			segments.append(PlanSegment(
+				index, index + 2, ExecutionKind.CUDA_PROJECTION,
+				(stage.name, stages[index + 1].name),
+			))
+			index += 2
+			continue
 		bounded = (
 			step.input_layout is ProjOrder
 			and ProjOrder in contract.bounded_views_from
