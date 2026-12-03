@@ -263,6 +263,24 @@ def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[Dat
 	columns[columns_kept.stop:] = columns[columns_kept.stop - 1]
 
 
+def _projection_write_region(state: PipelineState, stage: Stage) -> tuple[tuple[slice, slice], TomoWindow]:
+	"""Locate a projection Stage's written samples in the plane it reads.
+
+	Returns the Y and X slices of the write region in the plane of the Stage's read window, and the
+	window of the written samples that exist, in the write region's own coordinates, as
+	``_fill_generated_edges`` takes it.
+	"""
+
+	writes = stage._window(state)
+	reads = stage._window(state, read=True)
+	selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
+	kept = _read_window(state, writes).internal
+	return (
+		(selected.axis_slice("Y"), selected.axis_slice("X")),
+		kept.rescope(pos=kept.pos - writes.internal.pos),
+	)
+
+
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 	"""Derive read precision from canonical source/work dtypes."""
 

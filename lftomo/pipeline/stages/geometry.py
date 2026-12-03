@@ -6,19 +6,21 @@ from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Literal
 
-from pydantic import Field, TypeAdapter, model_validator
+from pydantic import Field, FiniteFloat, TypeAdapter, model_validator
 
 import numpy as np
 from scipy.ndimage import shift
 
 from lftomo.pipeline.core import (
-	PadRequirement, PipelineState, ProjectionStage, ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams,
-	allocate_output, commit_output,
+	BoundedWorkRequest, BufferSpec, PadRequirement, PipelineState, ProjectionStage, ResourceHints, RuntimeRequirement,
+	Stage, StageContract, StageParams, allocate_output, commit_output, run_artifact,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
-from lftomo.util.shapes import Proj, ProjOrder, SinoOrder, X
+from lftomo.storage import buffer_view
+from lftomo.util.shapes import ImgSlice, Proj, ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
+from .read import _fill_generated_edges, _projection_write_region, _read_window
 
 
 def _contract(*, resamples_detector: bool = False, mutates_input: bool = True,
@@ -260,6 +262,180 @@ class SkewCorrectStage(ProjectionStage):
 			raise TypeError("CUDA affine skew requires float32 projection data")
 		reads = self._window(state, read=True)
 		return bind_cubic_warp(self._matrix(state), reads.internal.shape.extract(Proj))
+
+
+_DISTORTION_MAP = "detector_distortion_map"
+_DISTORTION_ROW = "_detector_distortion_row"
+
+
+def _distortion_active(params) -> bool:
+	return params.enabled and any(value != 0 for value in params.coefficients)
+
+
+def _column_displacement(params, columns: np.ndarray) -> np.ndarray:
+	"""Evaluate ``sum_k coefficients[k] * (u - center_px) ** k`` at detector columns ``u``."""
+
+	return np.polynomial.polynomial.polyval(
+		np.asarray(columns, dtype=np.float64) - params.center_px, params.coefficients,
+	)
+
+
+@dataclass(frozen=True, kw_only=True)
+class DistortionPadRequirement(PadRequirement):
+	"""Bound the horizontal source displacement over the physical detector.
+
+	Columns outside the detector are generated, so only physical columns need
+	real neighbors. Their largest displacements and the cubic support size the
+	read canvas for any detector interval.
+	"""
+
+	params: DetectorDistortionStage.Params
+
+	def resolve(self, scan, input_shape, *, physical_shape=None):
+		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
+		if not _distortion_active(self.params):
+			return before, after
+		if physical_shape is None:
+			if scan.detector.columns is None:
+				raise ValueError("Detector distortion planning requires physical detector columns")
+			width = scan.detector.columns
+		else:
+			width = physical_shape.X
+		displacement = _column_displacement(self.params, np.arange(width))
+		leading = int(np.ceil(max(-displacement.min(), 0))) + 2
+		trailing = int(np.ceil(max(displacement.max(), 0))) + 2
+		return before + ProjOrder(0, 0, leading), after + ProjOrder(0, 0, trailing)
+
+
+class DetectorDistortionStage(ProjectionStage):
+	"""Undo a fixed horizontal detector distortion in physical detector columns.
+
+	``corrected(row, u) = measured(row, u + d(u))`` with
+	``d(u) = sum_k coefficients[k] * (u - center_px) ** k``. OpenCV's cubic
+	remap reads each detector row on its own and replicates the physical
+	detector edge. Generated rows and columns of the write extent copy the
+	corrected detector edge.
+	"""
+
+	name = "geometry.detector_distortion"
+	contract = replace(
+		_contract(), extent_sensitive_axes=(),
+		produces_artifacts=(_DISTORTION_MAP,), managed_artifacts=(_DISTORTION_MAP,),
+	)
+
+	class Params(StageParams):
+		center_px: FiniteFloat
+		coefficients: tuple[FiniteFloat, ...]
+		interpolation: Literal["cubic"] = "cubic"
+		enabled: bool = True
+		device: Literal["cpu", "cuda"] = "cpu"
+
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		if not _distortion_active(params):
+			return replace(cls.contract, mutates_input=False, produces_artifacts=(), managed_artifacts=())
+		contract = replace(cls.contract, resamples_detector=True,
+			required_pad=DistortionPadRequirement(params=params))
+		if params.device == "cuda":
+			contract = replace(contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+				runtime_requirements=(RuntimeRequirement(capability="cupy-cuda", package="cupy",
+					module="cupy", probe_attributes=("asarray",),
+					corrective_action="install a CuPy build compatible with the CUDA runtime"),))
+		return contract
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda" and self.params.enabled:
+			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
+				reason="the coordinator remaps leased CUDA projections")
+
+	def run(self, state):
+		if self.params.enabled and self.params.device == "cuda":
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if not _distortion_active(self.params) or self.params.device == "cuda":
+			return ()
+		return (BoundedWorkRequest(
+			_DISTORTION_ROW, BufferSpec(replace(input_spec.shape.to(ProjOrder), Theta=1, Y=1), input_spec.dtype),
+			"detector_distortion_row", required_for_fallback=True, per_worker=True,
+		),)
+
+	def _physical(self, state):
+		"""Return the physical detector samples of the read window, in the plane it holds."""
+
+		reads = self._window(state, read=True)
+		physical = _read_window(state, reads).internal
+		return physical.rescope(pos=physical.pos - reads.internal.pos)
+
+	def prepare_projections(self, state: PipelineState) -> None:
+		"""Publish OpenCV's x and y maps for one read-canvas row once per canvas.
+
+		Row 0 holds the physical source column of every canvas column; row 1 is
+		zero because each detector row is remapped on its own.
+		"""
+
+		if not _distortion_active(self.params):
+			return
+		reads = self._window(state, read=True)
+		canvas = reads.interval("X")
+		physical = _read_window(state, reads).interval("X")
+		signature = (
+			"detector_distortion", self.params.center_px, self.params.coefficients,
+			canvas.start.X, canvas.stop.X, physical.start.X, physical.stop.X,
+		)
+
+		def build(out):
+			columns = np.arange(canvas.start.X, canvas.stop.X, dtype=np.float64)
+			out[0] = columns + _column_displacement(self.params, columns) - physical.start.X
+			out[1] = 0
+
+		run_artifact(state, _DISTORTION_MAP, signature, ImgSlice(2, reads.internal.shape.X), np.float32, build)
+
+	def run_projection(self, image: np.ndarray, state: PipelineState) -> None:
+		if not _distortion_active(self.params):
+			return
+		import cv2
+
+		columns = self._physical(state).axis_slice("X")
+		selection, local = _projection_write_region(state, self)
+		maps = buffer_view(state.artifacts[_DISTORTION_MAP])[:, selection[1]]
+		# The executor hands each worker its own row, as wide as the read canvas.
+		work = state.artifacts[_DISTORTION_ROW]
+		written = buffer_view(work)[0][:, selection[1]]
+		# Each row is remapped alone so rows never exchange samples, as on CUDA.
+		# OpenCV cannot remap a row onto itself, so each row passes through the worker's row.
+		for row in image[selection[0]]:
+			cv2.remap(row[None, columns], maps[:1], maps[1:], cv2.INTER_CUBIC,
+				dst=written, borderMode=cv2.BORDER_REPLICATE)
+			row[selection[1]] = written[0]
+		_fill_generated_edges(image[selection], local, Proj)
+
+	def cuda_kernel(self, state):
+		if not _distortion_active(self.params):
+			return lambda image: image
+		if state.working_array.dtype != np.dtype(np.float32):
+			raise TypeError("CUDA detector distortion requires float32 projection data")
+		from lftomo.prep.affine_cuda import bind_cubic_column_remap
+
+		self.prepare_projections(state)
+		physical = self._physical(state)
+		columns = physical.axis_slice("X")
+		selection, local = _projection_write_region(state, self)
+		# Every row of the read window passes through the physical columns.
+		remap = bind_cubic_column_remap(
+			buffer_view(state.artifacts[_DISTORTION_MAP])[0],
+			replace(self._window(state, read=True).internal.shape.extract(Proj), X=physical.shape.X),
+		)
+
+		def apply(image):
+			result = remap(image[:, columns])
+			_fill_generated_edges(result[selection], local, Proj)
+			return result
+
+		return apply
 
 
 class MovementCorrectStage(Stage):

@@ -22,6 +22,7 @@ from tests.pipeline.test_geometry_stages import _state
 	("helical_correct", "index_remap", {"pitch_px_per_projection": 0, "crop_valid": False}, None),
 	("filter", "zinger", {}, "cv2"),
 	("filter", "bilateral", {"diameter": 3}, "cv2"),
+	("geometry", "detector_distortion", {"center_px": 4.3, "coefficients": [0.4, 0.2, 0.05]}, "cv2"),
 ])
 def test_unused_y_padding_does_not_change_window_rows(layout, kind, algorithm, params, package):
 	if package:
