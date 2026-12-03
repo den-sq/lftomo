@@ -202,7 +202,11 @@ typed buffer instead of retaining a matching spec on state. Its `shared_memory_p
 physical allocations in that schedule; aliases add no storage, and retired
 segments remain allocated until run-context shutdown. This estimate excludes
 allocations absent from the schedule, worker-private scratch and external-engine
-temporaries.
+temporaries. Each step's `materializations` list the full-volume copies the
+planner recognizes: layout conversions, TomoPy's copy of projection-order input
+and a Stage's padded sinograms for TomoPy. The last two are outside the schedule
+and carry their size in `bytes`. TomoPy's copy of a sinogram-order view that is
+not contiguous, such as columns trimmed by `edge_buffer_input`, is not listed.
 Flat/dark calibration arrays and detector-sized phase filters are also
 manager-issued artifacts declared by their producer contracts, as are the BAC
 kernels (`bac_kernel`, `bac_hotopy_kernel`) and the band-shift calibration

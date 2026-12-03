@@ -43,11 +43,16 @@ class BufferAction(Enum):
 
 @dataclass(frozen=True)
 class Materialization:
-	"""One explicit or library-boundary full-volume copy."""
+	"""One explicit or library-boundary full-volume copy.
+
+	``bytes`` sizes a copy outside the allocation schedule when the plan knows its buffers; a layout
+	conversion's copy is its scheduled output buffer.
+	"""
 
 	kind: MaterializationKind
 	reason: str
 	hidden: bool = False
+	bytes: int | None = None
 
 
 @dataclass(frozen=True)
