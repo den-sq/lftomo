@@ -186,6 +186,15 @@ class BundleValidationReport(ConfigModel):
 	results: list[ValidationResult]
 
 
+class BeamBandShiftEndpoint(ConfigModel):
+	"""Measured post-flat pose relative to the pre-flat beam coordinates."""
+
+	white_component: str = Field(min_length=1)
+	dark_component: str = Field(min_length=1)
+	dy: float = Field(allow_inf_nan=False)
+	magnification: float = Field(gt=0, allow_inf_nan=False)
+
+
 class BeamBandShiftModel(ConfigModel):
 	"""Calibration-owned shift/stretch convention and its detector maps.
 
@@ -200,6 +209,7 @@ class BeamBandShiftModel(ConfigModel):
 	white_component: str = Field(default="pre_gain", min_length=1)
 	dark_component: str = Field(default="pre_dark", min_length=1)
 	residual_component: str | None = Field(default=None, min_length=1)
+	post: BeamBandShiftEndpoint | None = None
 
 	def source_y(self, rows, dy, magnification):
 		"""Map shifted detector rows back to the reference beam coordinates."""
@@ -207,6 +217,8 @@ class BeamBandShiftModel(ConfigModel):
 
 	@model_validator(mode="after")
 	def _residual_scale(self):
+		if self.post is not None and self.residual_component is not None:
+			raise ValueError("two-flat transport and an endpoint residual cannot both supply beam evolution")
 		if self.residual_component is not None and self.dy_end in (None, 0):
 			raise ValueError("a beam residual requires a nonzero dy_end")
 		return self

@@ -19,6 +19,7 @@ from .build import (
 )
 from .models import (
 	ArrayPayload,
+	BeamBandShiftEndpoint,
 	BeamBandShiftModel,
 	BundleValidationReport,
 	CalibrationBundleRef,
@@ -71,7 +72,7 @@ from .band_residual import BeamResidualBuild, build_beam_band_shift_residual
 
 __all__ = [
 	"ArrayPayload",
-	"BeamBandShiftModel",
+	"BeamBandShiftEndpoint", "BeamBandShiftModel",
 	"AxisRegistration",
 	"BeamOffsetRegistration",
 	"BeamSchedule",
