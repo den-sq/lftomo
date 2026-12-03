@@ -49,10 +49,20 @@ The branch name is an example, not an assignment of stripe work.
 | Individual GPU stages and numerical kernels | Assign one owner per task. Suitable parallel work for the second machine once the buffer/execution interface it needs is agreed. |
 | Verification on each machine | The author checks their change locally; the integrator checks the combined result where the change requires it. Record which hardware was actually tested. |
 
-No second-machine implementation task is assigned by this document. Update
-this ownership section if the integration or core-interface responsibility
-changes. Avoid simultaneous independent designs for the same storage or
-execution facility.
+### Workers
+
+| Machine | Hardware | Role |
+| --- | --- | --- |
+| CHENG-ALS | NVIDIA RTX A6000 (48 GiB), AMD Ryzen Threadripper 3960X (24 cores, 48 threads), 141 GiB RAM, WSL2 | AAA588 reconstruction worker. Owns the `work/aaa588-*` task branches and combines them on `work/aaa588-gpu` for handoff to the integrator. Does not push `experiment/gpu-resident`. |
+
+A commit's author is the person or agent identity that wrote it, not the
+machine: an agent identity may work on any worker. Record the machine and
+hardware a change was tested on in its commit message or handoff.
+
+Apart from the worker roles listed above, no second-machine implementation
+task is assigned by this document. Update this ownership section if the
+integration or core-interface responsibility changes. Avoid simultaneous
+independent designs for the same storage or execution facility.
 
 ## Architectural ownership
 
