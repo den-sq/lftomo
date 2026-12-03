@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+import numpy as np
+
 from lftomo.pipeline.core import Backend, BufferSpec, NumpyBackend, Stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import (
@@ -285,12 +287,6 @@ def validate_pipeline(
 			materializations.append(Materialization(
 				MaterializationKind.LAYOUT_CONVERSION, reason=reason,
 			))
-		elif stage.materializes_tomopy_input and input_layout is ProjOrder:
-			materializations.append(Materialization(
-				MaterializationKind.TOMOPY_BOUNDARY,
-				reason="TomoPy materializes its contiguous SinoOrder working array",
-				hidden=True,
-			))
 
 		output_buffer = allocation_buffer = None
 		if dataset is not None and current_window is not None:
@@ -300,6 +296,23 @@ def validate_pipeline(
 			allocation_buffer = stage_allocation_spec(
 				stage, input_buffer, output_buffer, source_window=current_window,
 			)
+		# TomoPy works on contiguous float32 SinoOrder sinograms of the reconstructed rows and columns. It copies
+		# projection-order input itself; a lateral pad makes the Stage build that array, padded, in any layout.
+		pad = getattr(getattr(stage, "params", None), "lateral_pad", 0)
+		if stage.materializes_tomopy_input and (input_layout is ProjOrder or pad):
+			sinograms = None if allocation_buffer is None else SinoOrder(
+				Y=allocation_buffer.shape.Y, Theta=current_window.internal.shape.Theta,
+				X=allocation_buffer.shape.X + 2 * pad,
+			)
+			materializations.append(Materialization(
+				MaterializationKind.TOMOPY_BOUNDARY,
+				reason=(
+					f"the Stage edge-pads TomoPy's contiguous SinoOrder working array by {pad} columns a side"
+					if pad else "TomoPy materializes its contiguous SinoOrder working array"
+				),
+				hidden=not pad,
+				bytes=None if sinograms is None else sinograms.nbytes(np.float32),
+			))
 		output_role, retires_role = _transition_role(stage)
 		steps.append(PlanStep(
 			index=index, stage_name=stage.name,
