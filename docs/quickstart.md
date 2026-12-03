@@ -128,6 +128,24 @@ reads projections. It prints one line per run:
 run 0 [f6623d9703a3767a]: /path/to/recon
 ```
 
+While it runs, it writes `TIME` lines to stderr: one for each Stage in each
+window, one for each fused span of Stages (bounded sinogram or CUDA), naming its
+Stages, and one when each window completes, with an estimate of the time left
+for the remaining windows of the current pass. Each line gives the window, the
+elapsed seconds, and the process's resident memory (RSS). A read that takes
+every Nth projection shows the step, as in `Theta 0:7:3`. A Stage name longer
+than the 20-character `STEP` column is given in full at the start of the
+statement. With an automatic center (a `center` Stage other than
+`center.manual`), each window first runs the Stages up to the center to find
+it, then runs the whole pipeline, so those Stages have two lines per window; in
+the second run the center Stage is named `<name>.prepass_artifact`:
+
+```text
+TIME  |normalize.weighted  |00:00:02.716146|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 1.331 s; RSS 0.16 GiB"
+TIME  |BOUNDED_SINOGRAM    |00:00:02.742220|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 0.021 s; stripe.vo_sort 0.021 s worker time; RSS 0.16 GiB"
+TIME  |window 1/2          |00:00:02.769556|0007.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s; RSS 0.16 GiB"
+```
+
 `recon/` then contains one float32 TIFF per reconstructed row (`01080.tif`, …)
 and `recon_run.yaml`, a run record (not a pipeline file). Its `resolved_recon`
 section is the `Recon` that produced the slices, with every `Recon` field filled
