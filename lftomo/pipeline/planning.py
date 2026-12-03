@@ -29,6 +29,7 @@ class ExecutionKind(Enum):
 	SEQUENTIAL = auto()
 	BOUNDED_SINOGRAM = auto()
 	CUDA_PROJECTION = auto()
+	CUDA_SINOGRAM = auto()
 
 
 class BufferAction(Enum):
@@ -327,6 +328,10 @@ def build_allocation_schedule(
 		index for segment in bounded_segments.values()
 		for index in range(segment.start, segment.stop)
 	}
+	device_steps = {
+		index for segment in segments if segment.kind is ExecutionKind.CUDA_SINOGRAM
+		for index in range(segment.start, segment.stop)
+	}
 	requests = ()
 	work_stop = 0
 
@@ -404,7 +409,7 @@ def build_allocation_schedule(
 		# Bounded members share the collector's maximum capacities. Sequential
 		# sinogram dispatch retains its numerical fallback without managed work.
 		if (
-			step.input_buffer is not None
+			step.input_buffer is not None and step.index not in device_steps
 			and not stage.name.startswith("read.")
 			and (
 				step.index in bounded_segments or (

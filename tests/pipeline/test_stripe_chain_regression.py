@@ -333,3 +333,32 @@ def test_chain_participant_contracts_preserve_layout_domain_and_mutate(stage):
 	assert contract.produces_domain is PRESERVE
 	assert contract.bounded_views_from == (ProjOrder,)
 	assert contract.mutates_input is True
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_vo_chain_preserves_cpu_results_and_transfers_one_row(layout):
+	pytest.importorskip("cupy")
+	from lftomo.pipeline.core import Backend
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages.stripe import VoDeadStripeStage, VoLargeStripeStage
+
+	projected = _fixture()
+	array = projected if layout is ProjOrder else projected.transpose(1, 0, 2).copy()
+	expected = array.copy()
+	def stages(device):
+		return [
+			VoDeadStripeStage(size=5, norm=False, device=device),
+			VoLargeStripeStage(size=5, device=device),
+			VoSortStripeStage(size=5, device=device),
+		]
+	_pipeline(stages("cpu"), layout).run(_state(expected, layout))
+	events = []
+	Pipeline(stages("cuda"), initial_layout=layout, initial_domain=DataDomain.ATTENUATION,
+		backend=Backend(name="numpy", supports_gpu=True), execution_observer=events.append,
+	).run(_state(array, layout))
+	np.testing.assert_allclose(array, expected, rtol=3e-5, atol=2e-6)
+	assert len(events) == 2 and events[-1].span.kind is ExecutionKind.CUDA_SINOGRAM
+	assert {r.metric:r.value for r in events[-1].resource_observations} == {
+		"host_to_device": array.nbytes, "device_to_host": array.nbytes,
+	}

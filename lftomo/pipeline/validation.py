@@ -322,6 +322,7 @@ def validate_pipeline(
 			)
 
 	from lftomo.pipeline.stages.phase import NegativeLogStage, PaganinFilterStage
+	from lftomo.pipeline.stages.stripe import _VoStage
 
 	segments: list[PlanSegment] = []
 	index = 0
@@ -341,6 +342,14 @@ def validate_pipeline(
 				(stage.name, stages[index + 1].name),
 			))
 			index += 2
+			continue
+		if isinstance(stage, _VoStage) and stage.params.device == "cuda":
+			stop = index + 1
+			while stop < len(stages) and isinstance(stages[stop], _VoStage) and stages[stop].params.device == "cuda":
+				stop += 1
+			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_SINOGRAM,
+				tuple(item.name for item in stages[index:stop])))
+			index = stop
 			continue
 		bounded = (
 			step.input_layout is ProjOrder
@@ -365,7 +374,8 @@ def validate_pipeline(
 			next_step = steps[stop]
 			next_contract = next_stage.contract
 			if not (
-				next_step.input_layout is ProjOrder
+				not (isinstance(next_stage, _VoStage) and next_stage.params.device == "cuda")
+				and next_step.input_layout is ProjOrder
 				and ProjOrder in next_contract.bounded_views_from
 				and next_step.output_layout is next_step.input_layout
 				and next_step.output_domain is next_step.input_domain
