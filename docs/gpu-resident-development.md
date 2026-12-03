@@ -212,7 +212,8 @@ output into a plane leased from the storage backend. Optional masking and
 angular corrections operate on that same plane before its single download.
 When both operations are requested, the mask is restored after correction.
 The engine owns its internal FFT and gridding work areas, whose size follows
-its Fourier grid. Each window logs its plan at `INFO`: slices, columns,
+its Fourier grid. Each window logs its plan at `INFO` on standard error,
+which keeps the runner's `--json-output` parseable: slices, columns,
 lateral pad, views, the Fourier grid size (`pdim`), gridding mode, inverse
 FFT and gain. The final host buffer remains available to ordinary
 reconstruction writers. Tensor mode requires tensor support in the installed

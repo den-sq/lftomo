@@ -1,6 +1,7 @@
 """CUDA Gridrec using the external engine's paired device-output interface."""
 from contextlib import ExitStack
 from dataclasses import replace
+import sys
 from typing import Literal
 
 import numpy as np
@@ -83,7 +84,7 @@ class GridrecCudaStage(GridrecStage):
 		plan.set_ifft(self.params.ifft)
 		log.write(self.name, f"{allocation.Y} slices of {allocation.X} columns + 2 x {pad} lateral pad, "
 			f"{len(angles)} views: Fourier grid {plan.pdim}, mode {plan.mode}, ifft {plan.ifft}, "
-			f"legacy_gain {plan.legacy}", log_level=LOG.INFO)
+			f"legacy_gain {plan.legacy}", log_level=LOG.INFO, out=sys.stderr)
 		xs, ys = plan.tomopy_xy(allocation.Z, allocation.X)
 		output, target = self._allocate_reconstruction(state, allocation)
 		storage = state.storage if state.storage is not None else StorageBackend

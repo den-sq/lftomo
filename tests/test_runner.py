@@ -670,6 +670,47 @@ def test_cli_emits_json_summary(tmp_path, monkeypatch):
 	assert result.output.strip() == "[]"
 
 
+@pytest.mark.integration
+def test_gpu_cli_json_output_stays_parseable_through_cuda_gridrec(tmp_path):
+	from tests.fixtures.tier1 import flat_dark_frames, projection_stack
+	from tests.pipeline.test_gridrec_stage import _cuda_engine
+
+	_cuda_engine()
+	size, theta, columns = 4, 24, 31
+	flats, darks = flat_dark_frames(size=columns, n_flats=2, gain=10000, dark_level=20)
+	transmission = np.exp(-0.7 * projection_stack(size=columns, n_projections=theta))
+	counts = np.rint(darks[0] + transmission * (flats[0] - darks[0])).astype(np.uint16)
+	counts, flats, darks = (values[..., :size, :] for values in (counts, flats, darks))
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=counts)
+		handle.create_dataset("exchange/data_white", data=flats)
+		handle.create_dataset("exchange/data_dark", data=darks)
+	document = scan_document(str(data_path))
+	document["n_projections"] = document["acquisition"]["n_projections"] = theta
+	document["detector"].update(rows=size, columns=columns)
+	scan_path = tmp_path / "scan.yaml"
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "recon", "algorithm": "gridrec_cuda", "params": {"center": columns / 2, "lateral_pad": 4}},
+		{"kind": "write", "algorithm": "tiff_slices"},
+	]})
+
+	result = CliRunner().invoke(main, [
+		str(pipeline_path), str(scan_path), "--output", str(tmp_path / "output"), "--gpu", "--json-output",
+	])
+
+	assert result.exit_code == 0, result.output
+	(summary,) = json.loads(result.stdout)
+	assert len(summary["artifacts"]["output_files"]) == size
+	# The Stage's plan line is a diagnostic: it goes to standard error, beside the JSON rather than in it.
+	assert "recon.gridrec_cuda" in result.stderr
+
+
 def test_plain_runner_executes_algorithm_candidates_with_stable_outputs(tmp_path, monkeypatch):
 	data_path = tmp_path / "scan.h5"
 	with h5py.File(data_path, "w") as handle:
