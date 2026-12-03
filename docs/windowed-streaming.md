@@ -158,7 +158,13 @@ cgroup.
 In the final segment of a windowed run, a window's reconstruction and writers
 run in a thread while the next window gathers and filters its sinograms. The
 next reconstruction waits for the previous one, so at most one extra sinogram
-window is live. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
+window is live. When the reconstruction phase starts at a CUDA span that
+reconstructs on the device, the next window has only its gather left, so the
+writers of a window overlap the next window's span instead: the next
+reconstruction waits only for this window's reconstruction, and windows are
+still written one at a time, in order. One more reconstruction window is then
+live while it is written. The shared-memory capacity check does not model
+either overlap. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
 segments share the same run-owned process executor.

@@ -6,6 +6,11 @@ from cupyx.scipy import ndimage as ndi
 
 from .stripe import _detect_stripe
 
+# CuPy temporaries of one row's sort-based corrections (the transposed copy,
+# argsort's int64 indices and sort buffers, the gathered and filtered lines),
+# in rows of the sinogram's size: 12 measured for float32 at 10494 x 11632.
+_ROW_TRANSIENTS = 12
+
 
 def _remove_dead_array(sino, snr, size, *, work):
 	ndi.uniform_filter1d(sino, 10, axis=0, output=work)

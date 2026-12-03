@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import TracebackType
 from typing import Any, Callable, Self
@@ -325,6 +326,50 @@ class StorageBackend(ABC):
 		finally:
 			buffer.close()
 
+	@staticmethod
+	@contextmanager
+	def cuda_host_workspace(shape: DataShape, dtype: np.dtype):
+		"""Lease page-locked host memory that stages asynchronous CUDA copies.
+
+		The holder must finish its copies before the lease ends. CuPy's pinned
+		pool keeps the pages locked for the next lease until
+		``release_cuda_artifacts`` (page-locking cost ~2 s per GB on WSL2).
+		"""
+		import cupyx
+
+		yield LocalArray(cupyx.empty_pinned(shape.as_tuple(), dtype=dtype), shape)
+
+	def cuda_artifact(self, key: str, signature: Any, build: Callable[[], Any]) -> Any:
+		"""Return the run's coordinator-local device artifact ``key``, built for ``signature``.
+
+		``build`` runs only when the signature differs from the held artifact's,
+		which is released first, so one artifact per key is live. An artifact
+		holds no window data, but it may fill its own caches when used (a
+		Gridrec plan builds its tile lists on first use). Artifacts never leave
+		the coordinator, are not evicted and do not count against any span's
+		budget other than as device memory in use; they last until
+		``release_cuda_artifacts``, which ``PipelineRunContext`` calls on exit.
+		"""
+		artifacts = self.__dict__.setdefault("_cuda_artifacts", {})
+		held = artifacts.get(key)
+		if held is not None and held[0] == signature:
+			return held[1]
+		artifacts.pop(key, None)
+		del held
+		value = build()
+		artifacts[key] = (signature, value)
+		return value
+
+	def release_cuda_artifacts(self) -> None:
+		"""Drop every device artifact and unlock the pinned pages cached for staging leases.
+
+		CuPy's device allocator keeps the freed device blocks cached.
+		"""
+		self.__dict__.pop("_cuda_artifacts", None)
+		cupy = sys.modules.get("cupy")
+		if cupy is not None:
+			cupy.get_default_pinned_memory_pool().free_all_blocks()
+
 	def create_intermediate_directory(self, root: Path, *, retain: bool) -> Path:
 		"""Create a fresh directory; process-backed owners also track owner death."""
 
@@ -479,6 +524,9 @@ class PipelineRunContext:
 					shutdown = getattr(self.storage, "shutdown", None)
 					if shutdown is not None:
 						cleanup.callback(shutdown)
+				if self.storage is not None:
+					# Device artifacts are run-scoped even on a caller-owned backend.
+					cleanup.callback(self.storage.release_cuda_artifacts)
 				if self._intermediate_directory is not None and not self.retain_intermediates:
 					cleanup.callback(
 						self.storage.release_intermediate_directory, self._intermediate_directory,

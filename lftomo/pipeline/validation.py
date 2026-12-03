@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -85,6 +85,42 @@ def _cuda_projection_source(stage: Stage) -> bool:
 	"""A CUDA Stage whose ``run_projections`` hands each written plane to a device tail."""
 	params = getattr(stage, "params", None)
 	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "run_projections", None))
+
+
+def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
+	"""Exclusive stop of the ``CUDA_SINOGRAM`` span starting at ``index``, if one starts there.
+
+	Consecutive CUDA Vo Stages form the span. A following ``recon.gridrec_cuda``
+	joins it and reconstructs from the device rows; manual centers between them
+	only supply the center artifact, so they do not break it.
+	"""
+	from lftomo.pipeline.stages.center import ManualCenterStage
+	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
+	from lftomo.pipeline.stages.stripe import _VoStage
+
+	def cuda_vo(position):
+		return isinstance(stages[position], _VoStage) and stages[position].params.device == "cuda"
+
+	if not cuda_vo(index):
+		return None
+	stop = index + 1
+	while stop < len(stages) and cuda_vo(stop):
+		stop += 1
+	tail = stop
+	while tail < len(stages) and type(stages[tail]) is ManualCenterStage:
+		tail += 1
+	return tail + 1 if tail < len(stages) and type(stages[tail]) is GridrecCudaStage else stop
+
+
+def _fused_reconstruction_start(stages: Sequence[Stage], index: int) -> int:
+	"""First Stage of the ``CUDA_SINOGRAM`` span that reconstructs at ``index``, else ``index``."""
+	position = 0
+	while position < index:
+		stop = _cuda_sinogram_stop(stages, position)
+		if stop is not None and stop > index:
+			return position
+		position = position + 1 if stop is None else stop
+	return index
 
 
 def _has_path(obj: Any, dotted_path: str) -> bool:
@@ -369,10 +405,8 @@ def validate_pipeline(
 				tuple(item.name for item in stages[index:stop])))
 			index = stop
 			continue
-		if isinstance(stage, _VoStage) and stage.params.device == "cuda":
-			stop = index + 1
-			while stop < len(stages) and isinstance(stages[stop], _VoStage) and stages[stop].params.device == "cuda":
-				stop += 1
+		stop = _cuda_sinogram_stop(stages, index)
+		if stop is not None:
 			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_SINOGRAM,
 				tuple(item.name for item in stages[index:stop])))
 			index = stop

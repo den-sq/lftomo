@@ -823,11 +823,17 @@ class Pipeline:
 						def report_transfers(uploaded, downloaded):
 							from lftomo.pipeline.telemetry import ObservationAttribution, ResourceObservation
 							nonlocal resources
+							scope = "projection_data" if segment.kind is ExecutionKind.CUDA_PROJECTION else "sinogram_data"
+							# A span ending in a reconstruction downloads only the reconstructed planes.
+							returned = (
+								"reconstruction_data" if segment_stages[-1].contract.produces_domain is DataDomain.RECON
+								else scope
+							)
 							resources = tuple(ResourceObservation(
-								name, count, "bytes",
-								"projection_data" if segment.kind is ExecutionKind.CUDA_PROJECTION else "sinogram_data",
-								ObservationAttribution.OBSERVED,
-							) for name, count in (("host_to_device", uploaded), ("device_to_host", downloaded)))
+								name, count, "bytes", data, ObservationAttribution.OBSERVED,
+							) for name, count, data in (
+								("host_to_device", uploaded, scope), ("device_to_host", downloaded, returned),
+							))
 
 						run_device_segment = (
 							run_cuda_projection_segment if segment.kind is ExecutionKind.CUDA_PROJECTION

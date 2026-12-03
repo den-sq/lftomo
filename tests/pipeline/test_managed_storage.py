@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 
 import numpy as np
 import psutil
@@ -764,3 +765,29 @@ def test_pipeline_has_one_working_array_boundary_idiom():
 	assert direct_allocators == []
 	assert parallel_work_apis == []
 	assert runtime_specs == []
+
+
+def test_cuda_artifacts_are_rebuilt_per_signature_and_end_with_the_run_context():
+	class Plan:
+		pass
+
+	built = []
+
+	def build(tag):
+		def make():
+			# The replaced artifact is released before its successor is built.
+			assert all(reference() is None for reference in built)
+			plan = Plan()
+			built.append(weakref.ref(plan))
+			return plan
+		return make
+
+	with PipelineRunContext() as context:
+		first = context.storage.cuda_artifact("plan", ("a", 1), build("a"))
+		assert context.storage.cuda_artifact("plan", ("a", 1), build("unused")) is first
+		del first
+		second = context.storage.cuda_artifact("plan", ("b", 1), build("b"))
+		assert len(built) == 2 and built[0]() is None
+		del second
+		assert built[1]() is not None
+	assert built[1]() is None
