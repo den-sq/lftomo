@@ -118,6 +118,7 @@ Portable GPU checks can run on either worker's configured CUDA environment:
 ```bash
 LFTOMO_RUN_INTEGRATION=1 python -m pytest --run-integration -q \
   tests/calibration/test_beam_band_shift.py \
+  tests/pipeline/test_geometry_stages.py \
   tests/pipeline/test_phase_chains.py -k cuda
 ```
 
@@ -156,6 +157,33 @@ reference. The CUDA kernel uses float32 detector data and binds cubic weights
 using the installed OpenCV implementation once per window. Consecutive skew,
 alpha Paganin and negative log operate in the same lease. The first stage's
 write region is downloaded so downstream halos retain all authored updates.
+
+`geometry.detector_distortion` undoes a fixed horizontal detector (lens)
+distortion. Each row is corrected independently:
+`corrected(row, u) = measured(row, u + d(u))`, where
+`d(u) = sum_k coefficients[k] * (u - center_px) ** k` in physical detector
+columns. The stage plans the physical neighbor columns needed for its largest
+displacement. Interpolation uses OpenCV's cubic kernel (`a = -0.75`) and
+repeats the physical detector edge. Generated rows and columns in the write
+region are copies of the corrected detector edge. Zero coefficients or
+`enabled: false` leave the data unchanged.
+
+The CPU stage remaps each written row with `cv2.remap` into a per-worker row
+and copies it back in place. OpenCV's x map (the physical source column of
+each read-canvas column) and its zero y map are published once per read canvas
+as the `detector_distortion_map` artifact. With `device: cuda`, the stage binds
+OpenCV's cubic weights to the x map once per window. It then shares the
+projection lease with adjacent CUDA projection stages such as zinger, skew,
+alpha Paganin and negative log. CUDA requires float32 data.
+
+```yaml
+- kind: geometry
+  algorithm: detector_distortion
+  params:
+    center_px: 5903.7
+    coefficients: [0, 0, 1.8e-7, 2.0e-10]
+    device: cuda
+```
 
 ## Managed sinogram execution
 
