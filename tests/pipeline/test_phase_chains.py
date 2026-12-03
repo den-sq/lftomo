@@ -143,6 +143,63 @@ def test_cuda_paganin_matches_cpu_transmission(layout):
 		assert result.domain is DataDomain.TRANSMISSION
 
 
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_phase_log_uses_one_typed_workspace(layout, monkeypatch):
+	cp = pytest.importorskip("cupy")
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages import phase
+	from lftomo.storage import CudaBuffer
+
+	actual = _fixture(layout)
+	expected = actual.copy()
+	params = {"epsilon": .4, "maximum": .9, "invert": True}
+	_run([PaganinFilterStage(alpha=2), NegativeLogStage(**params)], expected, layout)
+
+	allocation_pointers = []
+	log_pointers = []
+	retired = []
+	original_log = phase._negative_log
+	original_close = CudaBuffer.close
+
+	def log(image, **options):
+		assert isinstance(image, cp.ndarray)
+		log_pointers.append(image.data.mem.ptr)
+		return original_log(image, **options)
+
+	def close(buffer):
+		allocation_pointers.append(buffer.array().data.mem.ptr)
+		original_close(buffer)
+		retired.append(buffer.array() is None)
+
+	monkeypatch.setattr(phase, "_negative_log", log)
+	monkeypatch.setattr(CudaBuffer, "close", close)
+	config = StageConfig(kind="phase", algorithm="negative_log")
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(layout(*actual.shape), actual.dtype)
+		handle.array()[...] = actual
+		state = attach_source_geometry(
+			working_array=handle, scan=_scan(), recon=Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, storage=context.storage, executor=context.executor,
+		)
+		events = []
+		result = Pipeline(
+			[PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(**params)],
+			backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.TRANSMISSION,
+			execution_observer=events.append,
+		).run(state)
+		assert result.working_array is handle
+		np.testing.assert_allclose(handle.array(), expected, rtol=2e-6, atol=2e-7)
+	assert result.domain is DataDomain.ATTENUATION
+	assert len(allocation_pointers) == 1 and retired == [True]
+	assert log_pointers == allocation_pointers * 3
+	assert len(events) == 2 and events[-1].span.kind is ExecutionKind.CUDA_PROJECTION
+	assert {r.metric: r.value for r in events[-1].resource_observations} == {
+		"host_to_device": actual.nbytes, "device_to_host": actual.nbytes,
+	}
+
+
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
 def test_paganin_filter_then_negative_log_matches_legacy_fused_stage(layout):
 	legacy = _fixture(layout)

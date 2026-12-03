@@ -26,9 +26,9 @@ from lftomo.pipeline.core import (
 	collect_bounded_work,
 )
 from lftomo.pipeline.dispatch import DispatchKind
-from lftomo.storage import ManagedBuffer, buffer_view
+from lftomo.storage import ManagedBuffer, StorageBackend, buffer_view
 from lftomo.util.process import watch_parent_exit
-from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta, Y
+from lftomo.util.shapes import DataRange, DataShape, IntIter, Proj, ProjOrder, ReconOrder, SinoOrder, Theta, Y
 from lftomo.util.window import TomoWindow
 
 
@@ -210,6 +210,52 @@ def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
 		result = stage.run_sinogram(sinogram, row_state)
 		if result is not None and result is not sinogram:
 			sinogram[...] = result
+	return state
+
+
+def run_cuda_projection_segment(
+	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
+	failure_observer=None, transfer_observer=None,
+) -> PipelineState:
+	"""Process each leased device projection through the planned filter and point stages."""
+	if not state.backend.supports_gpu or state.backend.name != "numpy":
+		raise TypeError("CUDA projection execution requires a GPU-capable NumPy backend")
+	import cupy
+
+	stage = stages[0]
+	try:
+		filter_projection = stage.cuda_kernel(state)
+		reads = stage._window(state, read=True).internal
+		writes = stage._window(state).internal
+		selected = writes.rescope(pos=writes.pos - reads.pos)
+		write_index = selected.axis_slice("Y"), selected.axis_slice("X")
+		host_index = reads.axis_slice("Y"), reads.axis_slice("X")
+		allocator = state.storage if state.storage is not None else StorageBackend
+		uploaded = downloaded = 0
+		with allocator.cuda_workspace(reads.shape.extract(Proj), state.working_array.dtype) as buffer:
+			for held, projection_state in _work_states(state, "Theta", stage=stages[0]):
+				stage = stages[0]
+				if checkpoint is not None:
+					checkpoint()
+				image = held[host_index]
+				device = buffer.array()
+				device.set(np.ascontiguousarray(image))
+				uploaded += device.nbytes
+				# Assignment preserves the declared working precision before the log.
+				device[write_index] = filter_projection(device)[write_index]
+				for stage in stages[1:]:
+					point = stage._window(projection_state).internal
+					at = point.rescope(pos=point.pos - reads.pos)
+					plane = device[at.axis_slice("Y"), at.axis_slice("X")]
+					plane[...] = stage.run_projection(plane, projection_state)
+				image[write_index] = cupy.asnumpy(device[write_index])
+				downloaded += device[write_index].nbytes
+		if transfer_observer is not None:
+			transfer_observer(uploaded, downloaded)
+	except BaseException as error:
+		if failure_observer is not None:
+			failure_observer(stage, error)
+		raise
 	return state
 
 

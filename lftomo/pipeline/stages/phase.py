@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -418,23 +419,19 @@ class PaganinFilterStage(ProjectionStage):
 	def run(self, state: PipelineState) -> PipelineState:
 		if not self.params.enabled or self.params.device == "cpu":
 			return super().run(state)
-		if not state.backend.supports_gpu:
-			raise TypeError("CUDA Paganin requires a GPU-capable backend")
-		try:
-			import cupy
-		except ImportError as error:
-			raise RuntimeError("CUDA Paganin requires a CuPy build compatible with the CUDA runtime") from error
-		from lftomo.pipeline.execution import run_projection_stage
+		from lftomo.pipeline.execution import run_cuda_projection_segment
+
+		return run_cuda_projection_segment(state, (self,))
+
+	def cuda_kernel(self, state: PipelineState):
+		"""Bind the canonical filter to the device for one execution segment."""
+		import cupy
 
 		self.prepare_projections(state)
-		# The managed host artifact is authoritative. Its device adapter exists
-		# only for this Stage call; CuPy owns the temporary projection arrays,
-		# FFT output/workspace, and its normal allocator/FFT-plan caches.
-		self._cuda_filter = cupy.asarray(buffer_view(state.artifacts["phase_filter"]))
-		try:
-			return self.finish_projections(run_projection_stage(self, state))
-		finally:
-			del self._cuda_filter
+		return partial(
+			_paganin_filter, transfer=cupy.asarray(buffer_view(state.artifacts["phase_filter"])),
+			array_namespace=cupy,
+		)
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		if self.params.enabled:
@@ -451,12 +448,6 @@ class PaganinFilterStage(ProjectionStage):
 			return None
 		if self.params.slope is not None:
 			return _slope_filtered(self, state, image)
-		if self.params.device == "cuda":
-			import cupy
-
-			return cupy.asnumpy(_paganin_filter(
-				cupy.asarray(image), self._cuda_filter, array_namespace=cupy,
-			))
 		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
 		return _paganin_filter(image, transfer)
 

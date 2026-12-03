@@ -762,8 +762,8 @@ class Pipeline:
 					source_window=state.source_window,
 					unavailable_observations=tuple(unavailable),
 				))
-			if segment.kind is ExecutionKind.BOUNDED_SINOGRAM:
-				from lftomo.pipeline.execution import run_bounded_sinogram_segment
+			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION):
+				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment
 
 				expected_layout = state.layout
 				expected_domain = state.domain
@@ -782,25 +782,31 @@ class Pipeline:
 
 				span_started = time.perf_counter()
 				try:
-					state = run_bounded_sinogram_segment(
-						state,
-						segment_stages,
-						max_workers=self.bounded_workers,
-						failure_observer=(
-							None if self.observer is None else lambda stage, error: self.observer(
-								"failed",
-								stage_indices[id(stage)],
-								stage,
-								error,
-								state.source_window,
-							)
-						),
-						timing_observer=(
-							capture_timings if self.execution_observer is not None else None
-						),
-						checkpoint=self.checkpoint,
-						executor=executor,
-					)
+					def report_failure(stage, error):
+						if self.observer is not None:
+							self.observer("failed", stage_indices[id(stage)], stage, error, state.source_window)
+
+					resources = ()
+					if segment.kind is ExecutionKind.CUDA_PROJECTION:
+						def report_transfers(uploaded, downloaded):
+							from lftomo.pipeline.telemetry import ObservationAttribution, ResourceObservation
+							nonlocal resources
+							resources = tuple(ResourceObservation(
+								name, count, "bytes", "projection_data", ObservationAttribution.OBSERVED,
+							) for name, count in (("host_to_device", uploaded), ("device_to_host", downloaded)))
+
+						state = run_cuda_projection_segment(
+							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
+							transfer_observer=report_transfers if self.execution_observer is not None else None,
+						)
+						member_samples = tuple(() for _ in segment_stages)
+					else:
+						state = run_bounded_sinogram_segment(
+							state, segment_stages, max_workers=self.bounded_workers,
+							failure_observer=report_failure if self.observer is not None else None,
+							timing_observer=capture_timings if self.execution_observer is not None else None,
+							checkpoint=self.checkpoint, executor=executor,
+						)
 					wall_seconds = time.perf_counter() - span_started
 				except BaseException as error:
 					if self.execution_observer is not None:
@@ -840,7 +846,10 @@ class Pipeline:
 							WorkerTimingAggregate.from_samples(samples)
 							if samples else None
 						),
-						unavailable=(() if samples else ("bounded_worker_timing",)),
+						unavailable=(() if samples else (
+							"cuda_kernel_timing" if segment.kind is ExecutionKind.CUDA_PROJECTION
+							else "bounded_worker_timing",
+						)),
 					) for member, samples in zip(members, member_samples))
 					self.execution_observer(ExecutionSpanEvent(
 						phase=ExecutionSpanPhase.COMPLETED,
@@ -848,6 +857,7 @@ class Pipeline:
 						source_window=state.source_window,
 						coordinator_wall_seconds=wall_seconds,
 						member_timings=member_timings,
+						resource_observations=resources,
 						managed_allocation_changes=_allocation_changes(
 							state.storage, allocation_cursor,
 						),

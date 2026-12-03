@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 import shutil
@@ -139,6 +139,22 @@ class LocalArray(TypedBuffer):
 			raise IndexError("advanced indices copy data and cannot represent a typed buffer view")
 		shape = basic_view_shape(self.shape, [view])
 		return type(self)(self._array[view], shape)
+
+
+class CudaBuffer(LocalArray, ManagedBuffer):
+	"""Coordinator-local CuPy storage. Device views retain the native allocation."""
+
+	def array(self):
+		return self._array
+
+	def __array__(self, dtype=None, copy=None):
+		raise TypeError("CUDA buffers require an explicit device-to-host transfer")
+
+	def __reduce__(self):
+		raise TypeError("CUDA buffers belong to the allocating process")
+
+	def close(self) -> None:
+		self._array = None
 
 
 class FileBackedNPArray(ManagedBuffer):
@@ -296,6 +312,18 @@ def select_buffer_alias(
 
 class StorageBackend(ABC):
 	"""Allocator used by a pipeline run for owned working storage."""
+
+	@staticmethod
+	@contextmanager
+	def cuda_workspace(shape: DataShape, dtype: np.dtype):
+		"""Lease one native device buffer for a bounded coordinator operation."""
+		import cupy
+
+		buffer = CudaBuffer(cupy.empty(shape.as_tuple(), dtype=dtype), shape)
+		try:
+			yield buffer
+		finally:
+			buffer.close()
 
 	def create_intermediate_directory(self, root: Path, *, retain: bool) -> Path:
 		"""Create a fresh directory; process-backed owners also track owner death."""
