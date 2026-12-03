@@ -76,9 +76,7 @@ class MutationForkError(PipelineValidationError):
 
 
 def _cuda_projection_kernel(stage: Stage) -> bool:
-	params = getattr(stage, "params", None)
-	return (getattr(params, "device", None) == "cuda" and getattr(params, "enabled", True)
-		and callable(getattr(stage, "cuda_kernel", None)))
+	return stage.contract.resources.requires_gpu and callable(getattr(stage, "cuda_kernel", None))
 
 
 def _cuda_projection_source(stage: Stage) -> bool:
