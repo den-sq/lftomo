@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from typing import Literal
 
@@ -22,21 +23,27 @@ from lftomo.calibration import (
 )
 from lftomo.pipeline.core import (
 	PipelineState,
+	ResourceHints,
+	RuntimeRequirement,
 	Stage,
 	StageParams,
 	StageContract,
 	allocate_output,
 	commit_output,
 )
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import LocalArray, buffer_view
+from lftomo.storage import LocalArray, StorageBackend, buffer_view
 from lftomo.util.shapes import FlatFieldOrder, Proj, ProjOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
 from .read import _fill_generated_edges, _read_window
 
 
-def _normalization_output(state: PipelineState) -> tuple[object, np.ndarray]:
-	"""Return a work-dtype output while the raw input remains live."""
+def _normalization_output(state: PipelineState, *, fill: bool = True) -> tuple[object, np.ndarray]:
+	"""Return a work-dtype output while the raw input remains live.
+
+	``fill=False`` leaves a new allocation for a caller that writes all of it.
+	"""
 
 	source = np.asarray(state.working_array)
 	work_dtype = np.dtype(state.source_window.internal.dtype)
@@ -46,7 +53,8 @@ def _normalization_output(state: PipelineState) -> tuple[object, np.ndarray]:
 		state, state.working_array.shape, work_dtype, role="normalized",
 		reuse_from=("normalized", "reconstruction"),
 	)
-	data[...] = source
+	if fill:
+		data[...] = source
 	return output, data
 
 
@@ -124,7 +132,7 @@ class WeightedNormalizeStage(Stage):
 		prefers=ProjOrder,
 		mutates_input=False,
 		cacheable_prefix=True,
-		window_axes=("Y",),
+		window_axes=("Y", "Theta"),
 		required_metadata=("metadata.flat_fields",),
 		produces_artifacts=("flat_fields",),
 		managed_artifacts=("flat_fields",),
@@ -133,6 +141,7 @@ class WeightedNormalizeStage(Stage):
 	class Params(StageParams):
 		pre_sub: bool = False
 		timing_source: str | None = None
+		device: Literal["cpu", "cuda"] = "cpu"
 
 		@model_validator(mode="before")
 		@classmethod
@@ -144,41 +153,106 @@ class WeightedNormalizeStage(Stage):
 					value["pre_sub"] = alias
 			return value
 
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		if params.device == "cpu":
+			return cls.contract
+		return replace(
+			cls.contract,
+			resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(
+				capability="cupy-cuda", package="cupy", module="cupy",
+				probe_attributes=("asarray", "asnumpy", "average"),
+				corrective_action="install a CuPy build compatible with the CUDA runtime",
+			),),
+		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns the CUDA projection planes and calibration maps",
+			)
 
 	def run(self, state: PipelineState) -> PipelineState:
+		return self.run_projections(state)
+
+	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
+		"""Normalize assigned projections; a CUDA plane can feed its planned device tail."""
 		from lftomo.prep.flat import _weighted_normalize_projection
 
 		if state.backend.name != "numpy":
 			raise TypeError("WeightedNormalizeStage currently requires the NumPy backend")
+		xp = np
+		if self.params.device == "cuda":
+			if not state.backend.supports_gpu:
+				raise TypeError("CUDA weighted normalization requires a GPU-capable backend")
+			try:
+				import cupy as xp
+			except ImportError as error:
+				raise RuntimeError("CUDA weighted normalization requires a compatible CuPy build") from error
 
-		output, working = _normalization_output(state)
 		layout = state.layout
 		writes = self._window(state)
+		raw = np.asarray(state.working_array)
+		# CUDA writes its whole window from the raw upload. Only a held margin
+		# outside that window keeps the host copy of the raw input.
+		output, working = _normalization_output(
+			state, fill=xp is np or writes.shape != writes.with_pad().shape,
+		)
 		if working.ndim != 3:
 			raise ValueError("weighted-normalize expects a three-dimensional working array")
 		flats = _flat_fields(state, working, layout)[FlatFieldOrder.point_index(
 			Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 		)]
-		working = working[layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
+		selection = layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))
+		working, raw = working[selection], raw[selection]
 
 		scope = TomoWindow.from_bounds(
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
 		)
 		held = state.source_window.with_pad().int_iter("Theta")
-		for local_index in state.work_indices("Theta"):
-			image = working[layout.point_index(Theta=local_index)]
-			_weighted_normalize_projection(
-				image,
-				image,
-				flats,
-				writes.rescope(
-					pos=Theta(held[local_index]),
-					shape=Theta(1),
-				),
-				scope,
-				self.params.pre_sub,
-			)
+		uploaded = downloaded = 0
+		with ExitStack() as leases:
+			if xp is not np:
+				storage = state.storage if state.storage is not None else StorageBackend
+				plane = writes.internal.shape.extract(Proj)
+				# CuPy has no non-native byte order; HDF5 or TIFF sources can supply one.
+				upload_dtype = raw.dtype.newbyteorder("=")
+				source = leases.enter_context(storage.cuda_workspace(plane, upload_dtype)).array()
+				target = leases.enter_context(storage.cuda_workspace(plane, working.dtype)).array()
+				# The run-managed host maps are uploaded once for this window.
+				flats = xp.asarray(flats)
+			for local_index in state.work_indices("Theta"):
+				image = working[layout.point_index(Theta=local_index)]
+				if xp is np:
+					source = target = image
+				else:
+					if checkpoint is not None:
+						checkpoint()
+					source.set(np.ascontiguousarray(raw[layout.point_index(Theta=local_index)], dtype=upload_dtype))
+					uploaded += source.nbytes
+				_weighted_normalize_projection(
+					target,
+					source,
+					flats,
+					writes.rescope(
+						pos=Theta(held[local_index]),
+						shape=Theta(1),
+					),
+					scope,
+					self.params.pre_sub,
+					array_namespace=xp,
+				)
+				if xp is not np:
+					if consume is not None:
+						consume(target, state)
+					image[...] = xp.asnumpy(target)
+					downloaded += target.nbytes
+		if transfer_observer is not None:
+			transfer_observer(uploaded, downloaded)
 		return _finish_normalization(state, output)
 
 
