@@ -215,3 +215,106 @@ def test_failure_and_interruption_retain_span_context(stage, phase, error_type):
 	assert terminal.span.members[0].stage_name == stage.name
 	assert terminal.error_type == error_type
 	assert terminal.coordinator_wall_seconds is not None
+
+
+def _time_lines(err):
+	"""(step, statement) of each operator TIME line written by the canonical Logger."""
+
+	return [
+		(fields[1].strip(), fields[5].strip().strip('"'))
+		for fields in (line.split("|", 5) for line in err.splitlines())
+		if len(fields) == 6 and fields[0].strip() == "TIME"
+	]
+
+
+class _AfterStage(_PassStage):
+	name = "test.after_the_fused_span"
+
+
+def test_operator_log_has_one_time_line_per_stage_and_fused_span_per_window(capsys):
+	stages = [
+		_AddSinogramStage("test.first", 1), _AddSinogramStage("test.second", 2), _PassStage(), _AfterStage(),
+	]
+	pipeline = Pipeline(stages, initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION)
+	with PipelineRunContext(max_workers=2) as context:
+		for y_start in (0, 3):
+			working = context.storage.allocate(ProjOrder(6, 3, 8), np.float32, role="telemetry_input")
+			working.array().fill(0)
+			pipeline.run(attach_source_geometry(
+				working, _scan(theta=6, rows=6, columns=8), _recon(), y_start=y_start, physical_y=6,
+				backend=NumpyBackend(), storage=context.storage, executor=context.executor,
+				domain=DataDomain.ATTENUATION,
+			))
+			context.storage.retire(working, role="telemetry_input")
+
+	lines = _time_lines(capsys.readouterr().err)
+	for rows in ("Y 0:3", "Y 3:6"):
+		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		# The Logger's STEP column holds 20 characters; the statement repeats a longer name whole.
+		assert [step for step, _statement in window] == ["BOUNDED_SINOGRAM", "test.pass", "test.after_the_fused"]
+		assert window[2][1].startswith(f"{_AfterStage.name} Theta 0:6 {rows} X 0:8 ")
+		assert all(" s" in statement and "RSS" in statement for _step, statement in window)
+		fused = window[0][1]
+		assert "test.first" in fused and "test.second" in fused and "worker time" in fused
+		for stage in stages:
+			assert sum(stage.name in f"{step} {statement}" for step, statement in window) == 1
+	assert len(lines) == 6
+
+
+class _BrokenStream:
+	def write(self, _text):
+		raise BrokenPipeError(32, "Broken pipe")
+
+	def flush(self):
+		raise BrokenPipeError(32, "Broken pipe")
+
+
+def test_broken_operator_stream_neither_stops_the_run_nor_leaves_a_span_open(monkeypatch):
+	events = []
+	monkeypatch.setattr("sys.stderr", _BrokenStream())
+	Pipeline([_PassStage(), _AfterStage()], validate=False, execution_observer=events.append).run(
+		_state(np.zeros((6, 3, 8), dtype=np.float32))
+	)
+
+	assert [event.phase for event in events] == [
+		ExecutionSpanPhase.STARTED, ExecutionSpanPhase.COMPLETED,
+	] * 2
+
+
+@pytest.mark.integration
+def test_operator_log_has_one_time_line_per_cuda_span(capsys):
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend
+	from lftomo.pipeline.stages import (
+		NegativeLogStage, PaganinFilterStage, VoDeadStripeStage, VoLargeStripeStage, VoSortStripeStage,
+	)
+
+	gpu = Backend(name="numpy", supports_gpu=True)
+	vo = [
+		VoDeadStripeStage(size=5, norm=False, device="cuda"), VoLargeStripeStage(size=5, device="cuda"),
+		VoSortStripeStage(size=5, device="cuda"),
+	]
+	attenuation = 1 + 0.02 * np.random.default_rng(588).standard_normal((32, 6, 32), dtype=np.float32)
+	Pipeline(vo, backend=gpu, initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION).run(
+		attach_source_geometry(
+			LocalArray(attenuation, ProjOrder(32, 6, 32)), _scan(theta=32, rows=6, columns=32), _recon(),
+			domain=DataDomain.ATTENUATION,
+		),
+	)
+	phase = [PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(epsilon=.4, maximum=.9, invert=True)]
+	# Every third projection of 9: projections 0, 3 and 6 of the scan, 3 in the buffer.
+	transmission = np.full((3, 16, 16), .8, dtype=np.float32)
+	Pipeline(phase, backend=gpu, initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION).run(
+		attach_source_geometry(
+			LocalArray(transmission, ProjOrder(3, 16, 16)), _scan(theta=9, rows=16, columns=16), _recon(),
+			theta_stride=3, domain=DataDomain.TRANSMISSION,
+		),
+	)
+
+	lines = _time_lines(capsys.readouterr().err)
+	assert [step for step, _statement in lines] == ["CUDA_SINOGRAM", "CUDA_PROJECTION"]
+	(_, sinogram), (_, projection) = lines
+	assert all(stage.name in sinogram for stage in vo) and "; 6 rows;" in sinogram
+	assert all(stage.name in projection for stage in phase) and "; 3 projections;" in projection
+	assert projection.startswith("Theta 0:7:3 Y 0:16 X 0:16 ")
+	assert all("host_to_device" in statement and "device_to_host" in statement for _step, statement in lines)
