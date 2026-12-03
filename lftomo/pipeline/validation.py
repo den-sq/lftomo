@@ -275,7 +275,7 @@ def validate_pipeline(
 			materializations.append(Materialization(
 				MaterializationKind.LAYOUT_CONVERSION, reason=reason,
 			))
-		elif stage.name.startswith("recon.") and input_layout is ProjOrder:
+		elif stage.materializes_tomopy_input and input_layout is ProjOrder:
 			materializations.append(Materialization(
 				MaterializationKind.TOMOPY_BOUNDARY,
 				reason="TomoPy materializes its contiguous SinoOrder working array",

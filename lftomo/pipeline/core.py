@@ -115,6 +115,7 @@ class StageContract:
 	# ordinary Python values regardless of size.
 	managed_artifacts: tuple[str, ...] = ()
 	forks_pipeline: bool = False
+	tomopy_input_materialization: bool | None = None
 	resources: ResourceHints = field(default_factory=ResourceHints)
 	accepts: tuple[type[Any], ...] | None = None
 	prefers: type[Any] | None = None
@@ -535,6 +536,12 @@ class Stage(ABC):
 	def __init__(self, **params):
 		self.params = self.Params.model_validate(params)
 		self.contract = type(self).contract_for(self.params)
+
+	@property
+	def materializes_tomopy_input(self) -> bool:
+		"""Resolve the declared engine boundary, preserving the original recon.* convention."""
+		declared = self.contract.tomopy_input_materialization
+		return self.name.startswith("recon.") if declared is None else declared
 
 	@classmethod
 	def contract_for(cls, params: StageParams) -> StageContract:
