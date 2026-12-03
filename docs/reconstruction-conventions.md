@@ -76,11 +76,16 @@ view.
   buffers reject it during planning. The error gives the largest accepted
   pad. For example, 2,048 columns use a 2,048-point grid and accept pads up
   to 1,024.
-- On CPU the padded sinograms are a new host array in sinogram order. For
-  projection-order input it replaces TomoPy's own sinogram-order copy. For
-  sinogram-order input it is one more copy than without padding. The CUDA
-  Stage pads inside the engine and does not make a padded copy; it stages
-  one slice pair of unpadded rows at a time.
+- On CPU the padded sinograms are a new host array in sinogram order. It
+  replaces the copy TomoPy makes of projection-order input, or of a
+  sinogram-order view that is not contiguous, as when `edge_buffer_input`
+  trims columns. For contiguous sinogram-order input it is one more copy
+  than without padding. The plan lists it among the Stage's
+  materializations, not hidden, with its size in `bytes`: rows x views x
+  (columns + 2 x pad) x 4. For 32 rows of 10,494 views and 11,632 columns, a
+  pad of 4,096 makes that 24.8 GiB. The CUDA Stage pads inside the engine
+  and does not make a padded copy; it stages one slice pair of unpadded rows
+  at a time.
 
 With padding, the two Stages agree as closely as without it. TomoPy 1.15.3's
 gridrec reconstructs two slices at a time with the first slice's center.
