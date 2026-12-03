@@ -174,10 +174,17 @@ image effects on the intended data.
 
 With the optional CuPy-backed `gridrec_gpu` package installed, select
 `recon.gridrec_cuda`. Version 0.12.3 supplies the paired device-output API.
-The stage inherits the Gridrec angle, center, filter and output-geometry
-contracts. Its defaults select tensor gridding and a pruned inverse FFT.
-An empty `angular_ring` sequence leaves the reconstruction uncorrected.
-To apply successive angular-median radial corrections before host transfer:
+The stage inherits the Gridrec angle, center, filter, `lateral_pad` and
+output-geometry contracts; see [reconstruction conventions](reconstruction-conventions.md#lateral-padding).
+Its defaults select tensor gridding, a pruned inverse FFT and
+`legacy_gain: true`. That setting reproduces the radial gain of stock
+libtomo's gridrec, the build `environment-legacy.yml` installs. With
+`legacy_gain: false` the engine deapodizes with the transform of the kernel it
+actually uses, and the image has no radial gain. That matches the corrected
+densq1 build that `environment.yml` installs. Compare with `recon.gridrec`
+using the setting that matches the installed build. An empty `angular_ring`
+sequence leaves the reconstruction uncorrected. To apply successive
+angular-median radial corrections before host transfer:
 
 ```yaml
 - kind: recon
@@ -187,18 +194,29 @@ To apply successive angular-median radial corrections before host transfer:
     ifft: pruned
     filter_name: butterworth
     filter_parameters: [0.2, 2]
+    lateral_pad: 512
     angular_ring:
       - {binning: 4, radial_sigma: 30, angular_span_deg: 60}
       - {binning: 2, radial_sigma: 5, angular_span_deg: 60}
 ```
 
-The coordinator uploads the input sinograms in pairs. Gridrec writes each
+The coordinator gathers each slice pair's input rows into a pair-sized
+contiguous host array and uploads them once, into a `(Theta, 2, X)`
+projection-order band leased from the storage backend. A lone last row uses
+the leading part of the same lease as a one-row band. The engine's
+`pair_band_xy` copies each row's edge columns for `lateral_pad` as it fills
+the Fourier sinogram. Neither the host nor the device holds a padded copy, and
+a pad of 0 takes the same path. The rotation centers are shifted into the
+padded columns, and the output keeps the unpadded frame. Gridrec writes each
 output into a plane leased from the storage backend. Optional masking and
 angular corrections operate on that same plane before its single download.
 When both operations are requested, the mask is restored after correction.
-The engine owns its internal FFT and gridding work areas. The final host
-buffer remains available to ordinary reconstruction writers. Tensor mode
-requires tensor support in the installed GPU engine and device.
+The engine owns its internal FFT and gridding work areas, whose size follows
+its Fourier grid. Each window logs its plan at `INFO`: slices, columns,
+lateral pad, views, the Fourier grid size (`pdim`), gridding mode, inverse
+FFT and gain. The final host buffer remains available to ordinary
+reconstruction writers. Tensor mode requires tensor support in the installed
+GPU engine and device.
 
 ## Checkpoints and evidence
 

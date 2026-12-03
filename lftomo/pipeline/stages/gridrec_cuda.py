@@ -8,7 +8,8 @@ from pydantic import Field, model_validator
 
 from lftomo.pipeline.core import ResourceHints, RuntimeRequirement, StageParams, commit_output
 from lftomo.storage import StorageBackend
-from lftomo.util.shapes import ReconOrder, SinoOrder
+from lftomo.util.log import LOG, log
+from lftomo.util.shapes import ProjOrder, ReconOrder
 from .recon import GridrecStage
 
 
@@ -56,6 +57,9 @@ class GridrecCudaStage(GridrecStage):
 		mode: Literal["tensor", "float"] = "tensor"
 		ifft: Literal["full", "pruned"] = "pruned"
 		angular_ring: tuple[AngularRingParams, ...] = ()
+		legacy_gain: bool = True
+		"""True reproduces the radial gain of stock libtomo's gridrec (``environment-legacy.yml``). False deapodizes
+		for the kernel actually used, without that gain, as the corrected densq1 build (``environment.yml``) does."""
 
 	@classmethod
 	def contract_for(cls, params):
@@ -64,32 +68,41 @@ class GridrecCudaStage(GridrecStage):
 	def run(self, state):
 		if state.backend.name != "numpy" or not state.backend.supports_gpu:
 			raise TypeError("CUDA Gridrec requires the coordinator's GPU-capable NumPy backend")
-		import cupy
 		from gridrec_gpu import GridrecGPU
 		from lftomo.prep.angular_ring import correct_angular_cuda
 
 		allocation, _, input_x, output_x = self.output_geometry(state.working_array.shape, state.source_window)
 		data, input_y = self._input_view(state, np.asarray(state.working_array), state.layout, input_x)
-		sinograms = state.working_array.shape.transposed_view(data, SinoOrder)
-		angles = self._angles(state, sinograms.shape[1])
-		centers = np.broadcast_to(self._center(state, allocation.Y, input_y), (allocation.Y,))
-		plan = GridrecGPU(angles, sinograms.shape[2], filter_name=self.params.filter_name,
-			filter_par=self.params.filter_parameters, legacy_gain=True, mode=self.params.mode)
+		projections = state.working_array.shape.transposed_view(data, ProjOrder)
+		angles = self._angles(state, projections.shape[0])
+		pad = self.params.lateral_pad
+		# The engine's rotation centers are in padded columns; float64 keeps each shifted center exact.
+		centers = np.broadcast_to(self._center(state, allocation.Y, input_y), (allocation.Y,)).astype(np.float64) + pad
+		plan = GridrecGPU(angles, allocation.X + 2 * pad, filter_name=self.params.filter_name,
+			filter_par=self.params.filter_parameters, legacy_gain=self.params.legacy_gain, mode=self.params.mode)
 		plan.set_ifft(self.params.ifft)
+		log.write(self.name, f"{allocation.Y} slices of {allocation.X} columns + 2 x {pad} lateral pad, "
+			f"{len(angles)} views: Fourier grid {plan.pdim}, mode {plan.mode}, ifft {plan.ifft}, "
+			f"legacy_gain {plan.legacy}", log_level=LOG.INFO)
 		xs, ys = plan.tomopy_xy(allocation.Z, allocation.X)
 		output, target = self._allocate_reconstruction(state, allocation)
 		storage = state.storage if state.storage is not None else StorageBackend
+		# One pair's input rows as the engine's (Theta, rows, X) band; it pads their edges as it reads them.
+		pair = ProjOrder(Theta=len(angles), Y=min(2, allocation.Y), X=allocation.X)
 		with ExitStack() as stack:
+			leased = stack.enter_context(storage.cuda_workspace(pair, np.float32)).array()
 			planes = [stack.enter_context(storage.cuda_workspace(
 				replace(allocation, Y=1), np.float32,
-			)).array()[0] for _ in range(min(2, allocation.Y))]
+			)).array()[0] for _ in range(pair.Y)]
 			for start in range(0, allocation.Y, 2):
-				second = start + 1 if start + 1 < allocation.Y else None
-				plan.pair_xy(cupy.asarray(sinograms[start]),
-					None if second is None else cupy.asarray(sinograms[second]),
-					centers[start], None if second is None else centers[second],
-					xs, ys, planes[0], None if second is None else planes[1])
-				for slot in range(1 if second is None else 2):
+				rows = replace(pair, Y=min(2, allocation.Y - start))
+				two = rows.Y == 2
+				# A lone last row is the lease's leading memory, viewed as a contiguous one-row band.
+				band = leased.reshape(-1)[:rows.prod()].reshape(rows.as_tuple())
+				band.set(np.ascontiguousarray(projections[:, start:start + rows.Y], dtype=np.float32))
+				plan.pair_band_xy(band, 0, pad, centers[start], centers[start + 1] if two else None,
+					xs, ys, two=two, ore=planes[0], oim=planes[1] if two else None)
+				for slot in range(rows.Y):
 					plane = planes[slot]
 					if self.params.circle_mask:
 						_circle_mask(plane, self.params.circle_mask_ratio, self.params.circle_mask_value)
@@ -97,5 +110,5 @@ class GridrecCudaStage(GridrecStage):
 						correct_angular_cuda(plane, correction)
 					if self.params.circle_mask and self.params.angular_ring:
 						_circle_mask(plane, self.params.circle_mask_ratio, self.params.circle_mask_value)
-					plane.get(out=target[start+slot])
+					plane.get(out=target[start + slot])
 		return commit_output(state, output[ReconOrder.point_index(X=output_x)], retire_as=None)
