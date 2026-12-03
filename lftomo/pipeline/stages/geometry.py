@@ -258,10 +258,17 @@ class SkewCorrectStage(ProjectionStage):
 		from lftomo.prep.affine_cuda import bind_cubic_warp
 		if self.params.degrees == 0:
 			return lambda image: image
-		if state.working_array.dtype != np.dtype(np.float32):
-			raise TypeError("CUDA affine skew requires float32 projection data")
 		reads = self._window(state, read=True)
-		return bind_cubic_warp(self._matrix(state), reads.internal.shape.extract(Proj))
+		warp = bind_cubic_warp(self._matrix(state), reads.internal.shape.extract(Proj))
+
+		# Check the plane this kernel receives: a CUDA normalizer at the head of the span
+		# hands float32 device planes on while the host working array is still raw.
+		def apply(image):
+			if image.dtype != np.dtype(np.float32):
+				raise TypeError("CUDA affine skew requires float32 projection data")
+			return warp(image)
+
+		return apply
 
 
 _DISTORTION_MAP = "detector_distortion_map"
@@ -416,8 +423,6 @@ class DetectorDistortionStage(ProjectionStage):
 	def cuda_kernel(self, state):
 		if not _distortion_active(self.params):
 			return lambda image: image
-		if state.working_array.dtype != np.dtype(np.float32):
-			raise TypeError("CUDA detector distortion requires float32 projection data")
 		from lftomo.prep.affine_cuda import bind_cubic_column_remap
 
 		self.prepare_projections(state)
@@ -431,6 +436,10 @@ class DetectorDistortionStage(ProjectionStage):
 		)
 
 		def apply(image):
+			# Checked per plane: a CUDA normalizer at the span head supplies float32 planes
+			# while the host working array still holds the raw input.
+			if image.dtype != np.dtype(np.float32):
+				raise TypeError("CUDA detector distortion requires float32 projection data")
 			result = remap(image[:, columns])
 			_fill_generated_edges(result[selection], local, Proj)
 			return result
