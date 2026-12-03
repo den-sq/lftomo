@@ -12,12 +12,14 @@ from lftomo.pipeline.core import (
 	BoundedWorkRequest,
 	BufferSpec,
 	PipelineState,
+	ResourceHints,
 	RuntimeRequirement,
 	SinogramStage,
 	Stage,
 	StageContract,
 	StageParams,
 )
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.runtime import tomopy_requirement
 from lftomo.util.shapes import ProjOrder, SinoOrder, X
@@ -101,11 +103,52 @@ def _contract(runtime_requirements: tuple[RuntimeRequirement, ...] = ()) -> Stag
 	)
 
 
-class VoSortStripeStage(SinogramStage):
+class _VoStage(SinogramStage):
+	class Params(StageParams):
+		device: Literal["cpu", "cuda"] = "cpu"
+
+	@classmethod
+	def contract_for(cls, params):
+		if params.device == "cpu":
+			return cls.contract
+		return replace(cls.contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(
+				capability="cupy-cuda", package="cupy", module="cupy",
+				probe_attributes=("asarray", "argsort"),
+				corrective_action="install CuPy for the local CUDA runtime",
+			),))
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda":
+			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
+				reason="the coordinator owns the CUDA sinogram and its work planes")
+
+	def _kernels(self):
+		if self.params.device == "cuda":
+			from lftomo.prep import stripe_cuda as kernels
+		else:
+			from lftomo.prep import stripe as kernels
+		return kernels
+
+	def bounded_work_requests(self, input_spec):
+		# CuPy's median uses a boundary mode directly, without a padded line plane.
+		width = 0 if self.params.device == "cuda" else self.vo_line_median_half_width
+		return _vo_work_requests(input_spec, width)
+
+	def run(self, state):
+		if self.params.device == "cpu":
+			return super().run(state)
+		from lftomo.pipeline.execution import run_cuda_sinogram_segment
+
+		return run_cuda_sinogram_segment(state, (self,))
+
+
+class VoSortStripeStage(_VoStage):
 	name = "stripe.vo_sort"
 	contract = _contract()
 
-	class Params(StageParams):
+	class Params(_VoStage.Params):
 		size: int = 21
 		dim: int = 1
 		ncore: int | None = None
@@ -116,24 +159,20 @@ class VoSortStripeStage(SinogramStage):
 
 		return _bottleneck_line_half_width(self.params.size) if self.params.dim == 1 else 0
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		return _vo_work_requests(input_spec, self.vo_line_median_half_width)
-
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
-		from lftomo.prep.stripe import _remove_sort_array
-
+		kernels = self._kernels()
 		work, index_work, median_pad_work = _vo_work_planes(state, sinogram)
-		_remove_sort_array(
+		kernels._remove_sort_array(
 			sinogram, size=self.params.size, dim=self.params.dim,
 			work=work, index_work=index_work, median_pad_work=median_pad_work,
 		)
 
 
-class VoDeadStripeStage(SinogramStage):
+class VoDeadStripeStage(_VoStage):
 	name = "stripe.vo_dead"
 	contract = _contract()
 
-	class Params(StageParams):
+	class Params(_VoStage.Params):
 		snr: float = 3
 		size: int = 51
 		norm: bool = True
@@ -144,26 +183,22 @@ class VoDeadStripeStage(SinogramStage):
 
 		return _bottleneck_line_half_width(self.params.size) if self.params.norm else 0
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		return _vo_work_requests(input_spec, self.vo_line_median_half_width)
-
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
-		from lftomo.prep.stripe import _remove_dead_array, _remove_large_array
-
+		kernels = self._kernels()
 		work, index_work, median_pad_work = _vo_work_planes(state, sinogram)
-		_remove_dead_array(sinogram, snr=self.params.snr, size=self.params.size, work=work)
+		kernels._remove_dead_array(sinogram, snr=self.params.snr, size=self.params.size, work=work)
 		if self.params.norm:
-			_remove_large_array(
+			kernels._remove_large_array(
 				sinogram, snr=self.params.snr, size=self.params.size, norm=True,
 				work=work, index_work=index_work, median_pad_work=median_pad_work,
 			)
 
 
-class VoLargeStripeStage(SinogramStage):
+class VoLargeStripeStage(_VoStage):
 	name = "stripe.vo_large"
 	contract = _contract()
 
-	class Params(StageParams):
+	class Params(_VoStage.Params):
 		snr: float = 3
 		size: int = 51
 		drop_ratio: float = 0.1
@@ -175,27 +210,23 @@ class VoLargeStripeStage(SinogramStage):
 
 		return _bottleneck_line_half_width(self.params.size)
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		return _vo_work_requests(input_spec, self.vo_line_median_half_width)
-
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
-		from lftomo.prep.stripe import _remove_large_array
-
+		kernels = self._kernels()
 		work, index_work, median_pad_work = _vo_work_planes(state, sinogram)
-		_remove_large_array(
+		kernels._remove_large_array(
 			sinogram, snr=self.params.snr, size=self.params.size,
 			drop_ratio=self.params.drop_ratio, norm=self.params.norm,
 			work=work, index_work=index_work, median_pad_work=median_pad_work,
 		)
 
 
-class VoFamilyStripeStage(SinogramStage):
+class VoFamilyStripeStage(_VoStage):
 	"""Execute an explicitly ordered sequence of Vo stripe-removal methods."""
 
 	name = "stripe.vo_family"
 	contract = _contract()
 
-	class Params(StageParams):
+	class Params(_VoStage.Params):
 		order: tuple[Literal["remove_dead_vo", "remove_large_vo", "remove_sort_vo"], ...] = (
 			"remove_dead_vo", "remove_large_vo", "remove_sort_vo",
 		)
@@ -213,26 +244,22 @@ class VoFamilyStripeStage(SinogramStage):
 		uses_sort = "remove_sort_vo" in self.params.order and self.params.dim == 1
 		return _bottleneck_line_half_width(self.params.size) if uses_large or uses_sort else 0
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		return _vo_work_requests(input_spec, self.vo_line_median_half_width)
-
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
-		from lftomo.prep.stripe import _remove_dead_array, _remove_large_array, _remove_sort_array
-
+		kernels = self._kernels()
 		work, index_work, median_pad_work = _vo_work_planes(state, sinogram)
 		for operation in self.params.order:
 			if operation == "remove_dead_vo":
-				_remove_dead_array(
+				kernels._remove_dead_array(
 					sinogram, snr=self.params.snr, size=self.params.size, work=work,
 				)
 			elif operation == "remove_large_vo":
-				_remove_large_array(
+				kernels._remove_large_array(
 					sinogram, snr=self.params.snr, size=self.params.size,
 					drop_ratio=self.params.drop_ratio, norm=self.params.norm,
 					work=work, index_work=index_work, median_pad_work=median_pad_work,
 				)
 			else:
-				_remove_sort_array(
+				kernels._remove_sort_array(
 					sinogram, size=self.params.size, dim=self.params.dim,
 					work=work, index_work=index_work, median_pad_work=median_pad_work,
 				)

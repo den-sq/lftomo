@@ -180,22 +180,22 @@ def _remove_sort_array(
 	sino[:, :] = sino_mod.T
 
 
-def _detect_stripe(listdata, snr):
+def _detect_stripe(listdata, snr, *, xp=np):
 	"""
 	Algorithm 4 in :cite:`Vo:18`. Used to locate stripes.
 	"""
 	numdata = len(listdata)
-	listsorted = np.sort(listdata)[::-1]
-	xlist = np.arange(0, numdata, 1.0)
+	listsorted = xp.sort(listdata)[::-1]
+	xlist = xp.arange(0, numdata, 1.0)
 	ndrop = np.int16(0.25 * numdata)
-	(_slope, _intercept) = np.polyfit(
+	(_slope, _intercept) = xp.polyfit(
 		xlist[ndrop:-ndrop - 1], listsorted[ndrop:-ndrop - 1], 1)
 	numt1 = _intercept + _slope * xlist[-1]
-	noiselevel = np.abs(numt1 - _intercept)
-	noiselevel = np.clip(noiselevel, 1e-6, None)
-	val1 = np.abs(listsorted[0] - _intercept) / noiselevel
-	val2 = np.abs(listsorted[-1] - numt1) / noiselevel
-	listmask = np.zeros_like(listdata)
+	noiselevel = xp.abs(numt1 - _intercept)
+	noiselevel = xp.clip(noiselevel, 1e-6, None)
+	val1 = xp.abs(listsorted[0] - _intercept) / noiselevel
+	val2 = xp.abs(listsorted[-1] - numt1) / noiselevel
+	listmask = xp.zeros_like(listdata)
 	if (val1 >= snr):
 		upper_thresh = _intercept + noiselevel * snr * 0.5
 		listmask[listdata > upper_thresh] = 1.0

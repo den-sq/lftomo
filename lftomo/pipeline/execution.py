@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, TimeoutError
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
 from copy import copy
 from dataclasses import dataclass, replace
 import multiprocessing
@@ -28,7 +29,7 @@ from lftomo.pipeline.core import (
 from lftomo.pipeline.dispatch import DispatchKind
 from lftomo.storage import ManagedBuffer, StorageBackend, buffer_view
 from lftomo.util.process import watch_parent_exit
-from lftomo.util.shapes import DataRange, DataShape, IntIter, Proj, ProjOrder, ReconOrder, SinoOrder, Theta, Y
+from lftomo.util.shapes import DataRange, DataShape, IntIter, Proj, ProjOrder, ReconOrder, SinoOrder, Theta, Y, YSlice
 from lftomo.util.window import TomoWindow
 
 
@@ -210,6 +211,48 @@ def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
 		result = stage.run_sinogram(sinogram, row_state)
 		if result is not None and result is not sinogram:
 			sinogram[...] = result
+	return state
+
+
+def run_cuda_sinogram_segment(
+	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
+	failure_observer=None, transfer_observer=None,
+) -> PipelineState:
+	"""Gather each assigned all-angle row once and run its Vo chain on device."""
+	if not state.backend.supports_gpu or state.backend.name != "numpy":
+		raise TypeError("CUDA sinogram execution requires a GPU-capable NumPy backend")
+	import cupy
+
+	stage = stages[0]
+	allocator = state.storage if state.storage is not None else StorageBackend
+	uploaded = downloaded = 0
+	try:
+		writes = stage._window(state).internal
+		row_spec = BufferSpec(replace(writes.shape.to(SinoOrder), Y=1), state.working_array.dtype)
+		requests = collect_bounded_work(stages, row_spec)
+		with ExitStack() as leases:
+			row = leases.enter_context(allocator.cuda_workspace(row_spec.shape.extract(YSlice), row_spec.dtype))
+			planes = {item.artifact_key: leases.enter_context(allocator.cuda_workspace(
+				item.buffer_spec.shape, item.buffer_spec.dtype,
+			)) for item in requests}
+			for host, row_state in _work_states(state, "Y", stage=stages[0]):
+				stage = stages[0]
+				if checkpoint is not None:
+					checkpoint()
+				row_state.artifacts = {**row_state.artifacts, **planes}
+				device = row.array()
+				device.set(np.ascontiguousarray(host))
+				uploaded += device.nbytes
+				for stage in stages:
+					stage.run_sinogram(device, row_state)
+				host[...] = cupy.asnumpy(device)
+				downloaded += device.nbytes
+		if transfer_observer is not None:
+			transfer_observer(uploaded, downloaded)
+	except BaseException as error:
+		if failure_observer is not None:
+			failure_observer(stage, error)
+		raise
 	return state
 
 

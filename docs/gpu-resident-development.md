@@ -141,6 +141,19 @@ workspace are separate costs. The segment's coordinator time includes the
 completed downloads. Other stage boundaries retain their own storage and
 dispatch behavior.
 
+## Managed sinogram execution
+
+The Vo dead, large, sorting and ordered-family stages accept `device: cuda`.
+Adjacent enabled CUDA Vo stages use a `CUDA_SINOGRAM` span. The coordinator
+uploads each assigned detector row once, applies the authored sequence on
+device, and downloads the corrected row. The same bounded-work declarations
+used for the CPU path supply the logical work planes. Their CUDA leases are
+sized for one all-angle row. Sorting, median filtering and interpolation can
+also allocate native CuPy temporaries. The span reports sinogram transfer
+bytes. GPU and CPU sorting may assign tied ranks differently, and their
+floating-point reductions can differ. Validate numerical and reconstructed
+image effects on the intended data.
+
 ## Checkpoints and evidence
 
 Keep residency/performance changes separate from changes to calibration,

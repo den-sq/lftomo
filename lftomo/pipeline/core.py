@@ -762,8 +762,8 @@ class Pipeline:
 					source_window=state.source_window,
 					unavailable_observations=tuple(unavailable),
 				))
-			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION):
-				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment
+			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
+				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment, run_cuda_sinogram_segment
 
 				expected_layout = state.layout
 				expected_domain = state.domain
@@ -787,15 +787,21 @@ class Pipeline:
 							self.observer("failed", stage_indices[id(stage)], stage, error, state.source_window)
 
 					resources = ()
-					if segment.kind is ExecutionKind.CUDA_PROJECTION:
+					if segment.kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
 						def report_transfers(uploaded, downloaded):
 							from lftomo.pipeline.telemetry import ObservationAttribution, ResourceObservation
 							nonlocal resources
 							resources = tuple(ResourceObservation(
-								name, count, "bytes", "projection_data", ObservationAttribution.OBSERVED,
+								name, count, "bytes",
+								"projection_data" if segment.kind is ExecutionKind.CUDA_PROJECTION else "sinogram_data",
+								ObservationAttribution.OBSERVED,
 							) for name, count in (("host_to_device", uploaded), ("device_to_host", downloaded)))
 
-						state = run_cuda_projection_segment(
+						run_device_segment = (
+							run_cuda_projection_segment if segment.kind is ExecutionKind.CUDA_PROJECTION
+							else run_cuda_sinogram_segment
+						)
+						state = run_device_segment(
 							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
 							transfer_observer=report_transfers if self.execution_observer is not None else None,
 						)
@@ -847,7 +853,7 @@ class Pipeline:
 							if samples else None
 						),
 						unavailable=(() if samples else (
-							"cuda_kernel_timing" if segment.kind is ExecutionKind.CUDA_PROJECTION
+							"cuda_kernel_timing" if segment.kind is not ExecutionKind.BOUNDED_SINOGRAM
 							else "bounded_worker_timing",
 						)),
 					) for member, samples in zip(members, member_samples))
