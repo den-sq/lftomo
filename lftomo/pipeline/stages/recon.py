@@ -129,6 +129,13 @@ class GridrecStage(Stage):
 		input_y = state.source_window.internal.axis_slice("Y")
 		return data[layout.point_index(Y=input_y, X=input_x)], input_y
 
+	def _input_window(self, source_window: TomoWindow) -> TomoWindow:
+		"""The part of the source window this Stage reconstructs: without edge-buffer columns when they are input."""
+
+		if not getattr(self.params, "edge_buffer_input", False):
+			return source_window
+		return source_window.with_crop(X(self.params.edge_buffer_left), X(self.params.edge_buffer_right))
+
 	def output_geometry(
 		self, source_shape: ProjOrder | SinoOrder,
 		source_window: TomoWindow,
@@ -154,9 +161,7 @@ class GridrecStage(Stage):
 			output_start += (output_stop - output_start - self.params.output_width) // 2
 			output_stop = output_start + self.params.output_width
 
-		input_window = source_window.with_crop(
-			X(input_start), X(width - input_stop),
-		)
+		input_window = self._input_window(source_window)
 		allocation = input_window.recon_shape()
 		output_window = input_window.with_crop(
 			X(output_start), X(input_window.shape.X - output_stop),

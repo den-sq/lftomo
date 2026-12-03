@@ -243,6 +243,20 @@ included in the predictive allocation schedule. Bounded sinogram scratch is
 still omitted from the shared-memory peak; [#360](https://github.com/den-sq/lftomo/issues/360)
 tracks accounting for it once per segment, including standalone sinogram dispatch.
 
+CUDA execution leases from the same backend outside the shared-memory
+schedule. `StorageBackend.cuda_workspace` leases a device buffer for one
+bounded coordinator operation. `StorageBackend.cuda_host_workspace` leases
+page-locked host memory that stages asynchronous copies; the holder finishes
+its copies before the lease ends, and CuPy's pinned pool keeps the pages
+locked for later leases. `StorageBackend.cuda_artifact(key, signature, build)`
+keeps one coordinator-local device object per key, such as the
+`gridrec_plan` of `recon.gridrec_cuda`, and builds a new one only when the
+signature changes. `StorageBackend.release_cuda_artifacts` drops those
+objects and unlocks the cached pinned pages; `PipelineRunContext` calls it on
+exit, also for a caller-owned backend. Neither the planned shared-memory peak
+nor the allocation events count device leases, page-locked staging or device
+artifacts. See [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution).
+
 Before starting a run's manager or reading projection pixels, the runner checks
 the largest padded windows' planned shared-memory peak against available
 `/dev/shm` space on Linux. For directional sweeps it replays the allocation
