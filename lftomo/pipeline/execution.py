@@ -711,6 +711,11 @@ def run_helical_fill_kernel(
 def _payload(state: PipelineState) -> _WorkerState:
 	scan = state.scan
 	recon = state.recon
+	dataset = state.dataset
+	if getattr(dataset, "source_files", None) is not None:
+		# Only the coordinating read Stage uses the source listing. Pickling
+		# 10,000 paths costs about 15 ms per task, so workers do without it.
+		dataset = replace(dataset, source_files=None, source_page_offset=None)
 	if isinstance(state.artifacts.get("flat_fields"), ManagedBuffer):
 		metadata = dict(scan.metadata)
 		metadata.pop("flat_fields", None)
@@ -727,7 +732,7 @@ def _payload(state: PipelineState) -> _WorkerState:
 		recon=recon,
 		artifacts=dict(state.artifacts),
 		backend=state.backend,
-		dataset=state.dataset,
+		dataset=dataset,
 		source_window=state.source_window,
 		domain=state.domain,
 	)
