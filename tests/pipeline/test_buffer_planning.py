@@ -6,6 +6,7 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
+	Backend,
 	BufferAction,
 	DataDomain,
 	PipelineRunContext,
@@ -15,6 +16,7 @@ from lftomo.pipeline import (
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
 	DRHTStage,
+	GridrecCudaStage,
 	GridrecStage,
 	HelicalIndexRemapStage,
 	LayoutConvertStage,
@@ -316,6 +318,26 @@ def test_reconstruction_crop_keeps_full_physical_allocation_in_plan():
 	assert recon_step.output_buffer.shape.X == 1
 	assert recon_step.allocation_buffer.shape.X == 4
 	assert recon_event.bytes == 2 * 4 * 4 * np.dtype(np.float32).itemsize
+
+
+@pytest.mark.parametrize("stage_type", [GridrecStage, GridrecCudaStage])
+def test_planning_rejects_a_lateral_pad_that_more_than_doubles_the_fourier_grid(stage_type):
+	scan = _scan(columns=20)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
+
+	def plan(pad):
+		stages = [
+			TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), NegativeLogStage(),
+			stage_type(center=10, circle_mask=False, lateral_pad=pad),
+		]
+		return validate_pipeline(stages, scan, Backend(name="numpy", supports_gpu=True),
+			dataset=dataset, source_window=window, mode="complete")
+
+	# 20 columns use a 32-point grid, which a pad of 22 doubles to 64 points.
+	assert plan(22).steps[-1].output_buffer.shape.X == 20
+	with pytest.raises(ValueError, match="lateral_pad 23 more than doubles the 32-point Fourier grid.*at most 22"):
+		plan(23)
 
 
 def test_engine_alias_is_refused_when_normalized_capacity_is_too_small():

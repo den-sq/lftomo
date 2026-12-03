@@ -36,6 +36,21 @@ class _ReconstructionParams(StageParams):
 	output_width: int | None = Field(default=None, ge=1)
 
 
+def _gridrec_grid(width: int) -> int:
+	"""Gridrec's Fourier grid edge for a detector width: gridrec.c's ``for (pdim = 16; pdim < dx; pdim *= 2)``."""
+	return max(16, 1 << (int(width) - 1).bit_length())
+
+
+def _check_lateral_pad(width: int, pad: int) -> None:
+	"""Reject a lateral pad that more than doubles the Fourier grid, which would quadruple its memory or more."""
+	limit = (2 * _gridrec_grid(width) - width) // 2
+	if pad > limit:
+		raise ValueError(
+			f"gridrec lateral_pad {pad} more than doubles the {_gridrec_grid(width)}-point Fourier grid "
+			f"of {width} reconstructed columns; use at most {limit}"
+		)
+
+
 class GridrecStage(Stage):
 	"""Reconstruct projection or sinogram-order data with TomoPy gridrec."""
 
@@ -56,6 +71,12 @@ class GridrecStage(Stage):
 		ncore: PositiveInt | None = None
 		iterations: Literal[1] | None = None
 		edge_buffer_input: bool = False
+		lateral_pad: int = Field(default=0, ge=0)
+		"""Edge-replicated columns added on each side of every reconstructed sinogram.
+
+		For local (region-of-interest) tomography the specimen extends past the detector; replicating the edge
+		columns suppresses the truncation rim and cupping at the field-of-view edge. The center moves with the
+		padding and the output frame is unchanged. The padded width may at most double Gridrec's Fourier grid."""
 
 		@model_validator(mode="before")
 		@classmethod
@@ -122,6 +143,7 @@ class GridrecStage(Stage):
 		input_start, input_stop = (
 			(self.params.edge_buffer_left, edge_stop) if edge_buffer_input else (0, width)
 		)
+		_check_lateral_pad(input_stop - input_start, getattr(self.params, "lateral_pad", 0))
 		output_start, output_stop = (
 			(0, input_stop - input_start)
 			if edge_buffer_input else (self.params.edge_buffer_left, edge_stop)
@@ -194,16 +216,29 @@ class GridrecStage(Stage):
 		angles = self._angles(state, data.shape[layout.axis_of("Theta")])
 		center = self._center(state, data.shape[layout.axis_of("Y")], input_y)
 
+		pad = self.params.lateral_pad
+		if pad:
+			# The padded sinograms are TomoPy's contiguous working input, so TomoPy does not copy them again.
+			# Projection-order output may alias this input (_allocate_reconstruction), so the copy must be
+			# complete before anything writes the output: keep it ahead of the allocation and tomopy.recon.
+			data = np.pad(
+				state.working_array.shape.transposed_view(data, SinoOrder),
+				((0, 0), (0, 0), (pad, pad)), mode="edge",
+			)
+			sinogram_order = True
+
 		import tomopy
 
-		kwargs = {"filter_name": self.params.filter_name}
+		# The output frame is the unpadded one: TomoPy's num_gridx x num_gridy frame is the middle of the padded one.
+		kwargs = {"filter_name": self.params.filter_name,
+			"num_gridx": allocation_shape.Z, "num_gridy": allocation_shape.X}
 		if self.params.filter_parameters is not None:
 			kwargs["filter_par"] = self.params.filter_parameters
 		output, target = self._allocate_reconstruction(state, allocation_shape)
 		tomopy.recon(
 			data,
 			angles,
-			center=center,
+			center=center + pad,
 			sinogram_order=sinogram_order,
 			algorithm="gridrec",
 			ncore=self.params.ncore,

@@ -154,28 +154,146 @@ def test_gridrec_rejects_missing_or_wrong_length_center(monkeypatch):
 		stage.run(state)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
-def test_cuda_gridrec_reconstructs_a_pair_and_odd_tail(layout):
+def _cuda_engine():
 	cp = pytest.importorskip("cupy")
 	engine = pytest.importorskip("gridrec_gpu")
 	if int(cp.cuda.Device().compute_capability) < 75:
 		pytest.skip("repeatable tensor Gridrec requires sm_75 or newer")
+	return engine
+
+
+def _reconstruct(sinograms, layout, algorithm, **params):
+	"""Run one recon Stage on (slices, views, columns) sinograms supplied in ``layout``."""
 	from lftomo.pipeline.core import Backend
+
+	config = StageConfig(kind="recon", algorithm=algorithm, params={"circle_mask": False, **params})
+	data = sinograms if layout is SinoOrder else np.ascontiguousarray(sinograms.transpose(1, 0, 2))
+	state = _state(data, config, layout=layout)
+	pipeline = Pipeline([create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+		initial_layout=layout)
+	return np.asarray(pipeline.run(state).working_array), state.dataset.angles, pipeline.plan
+
+
+def _padded_reference(algorithm, sinograms, angles, centers, pad, legacy_gain=True):
+	"""Reconstruct edge-padded sinograms over their whole padded frame and keep its middle, the unpadded frame."""
+	width = sinograms.shape[2]
+	padded = np.pad(sinograms, ((0, 0), (0, 0), (pad, pad)), mode="edge")
+	centers = np.broadcast_to(np.asarray(centers, np.float64) + pad, (len(sinograms),))
+	if algorithm == "gridrec":
+		import tomopy
+
+		full = tomopy.recon(padded, angles, center=centers, sinogram_order=True, algorithm="gridrec",
+			filter_name="shepp", ncore=1)
+	else:
+		from gridrec_gpu import GridrecGPU
+
+		plan = GridrecGPU(angles, width + 2 * pad, filter_name="shepp", legacy_gain=legacy_gain, mode="tensor")
+		plan.set_ifft("pruned")
+		full = plan.reconstruct(padded, centers)
+	return full[:, pad:pad + width, pad:pad + width]
+
+
+def _disk_sinograms(angles, center, width, slices):
+	"""Analytic line integrals of disks; the largest extends past the detector, as in local tomography."""
+	offsets = np.arange(width)[None, :] - center
+	sinogram = np.zeros((len(angles), width))
+	for x, y, radius, attenuation in ((0, 0, 60, .01), (8, -6, 10, .03), (-12, 9, 4, .05)):
+		distance = offsets - (x * np.cos(angles) + y * np.sin(angles))[:, None]
+		sinogram += 2 * attenuation * np.sqrt(np.clip(radius ** 2 - distance ** 2, 0, None))
+	return np.repeat(sinogram[None].astype(np.float32), slices, axis=0)
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_gridrec_lateral_pad_keeps_the_middle_of_the_padded_frame(layout):
+	pytest.importorskip("tomopy")
+	pad, centers = 17, [31.25, 31.5, 30.75]
+	src = np.random.default_rng(36).normal(size=(3, 40, 63)).astype(np.float32)
+	out, angles, _ = _reconstruct(src, layout, "gridrec", center=centers, ncore=1, lateral_pad=pad)
+	np.testing.assert_array_equal(out, _padded_reference("gridrec", src, angles, centers, pad))
+
+
+@pytest.mark.parametrize("algorithm", ["gridrec", "gridrec_cuda"])
+@pytest.mark.parametrize("edge_buffers, columns, grid, limit", [
+	({}, 63, 64, 32),
+	# The bound applies to the columns left after edge_buffer_input removes the edge buffers.
+	({"edge_buffer_left": 15, "edge_buffer_right": 16, "edge_buffer_input": True}, 32, 32, 16),
+])
+def test_gridrec_lateral_pad_may_at_most_double_the_fourier_grid(algorithm, edge_buffers, columns, grid, limit):
+	shape = ProjOrder(Theta=24, Y=1, X=63)
+	window = TomoWindow.from_bounds(shape, dtype=np.float32)
+
+	def geometry(pad):
+		config = StageConfig(kind="recon", algorithm=algorithm,
+			params={"center": 31.5, "lateral_pad": pad, **edge_buffers})
+		return create_stage(config).output_geometry(shape, window)
+
+	allocation, output, _, _ = geometry(limit)
+	assert allocation.X == output.X == columns
+	with pytest.raises(ValueError, match=f"lateral_pad {limit + 1} more than doubles the {grid}-point Fourier "
+			f"grid of {columns} reconstructed columns; use at most {limit}"):
+		geometry(limit + 1)
+
+
+@pytest.mark.parametrize("algorithm", [
+	pytest.param("gridrec", marks=pytest.mark.system),
+	pytest.param("gridrec_cuda", marks=pytest.mark.integration),
+])
+@pytest.mark.parametrize("edge_buffer_input", [False, True])
+def test_gridrec_lateral_pad_with_edge_buffers_and_output_width(algorithm, edge_buffer_input):
+	if algorithm == "gridrec":
+		pytest.importorskip("tomopy")
+	else:
+		_cuda_engine()
+	pad, left, right, kept, centers = 12, 2, 5, 41, [28.25, 28., 27.75]
+	src = np.random.default_rng(38).normal(size=(3, 40, 63)).astype(np.float32)
+	out, angles, _ = _reconstruct(src, ProjOrder, algorithm, center=centers, ncore=1, lateral_pad=pad,
+		edge_buffer_left=left, edge_buffer_right=right, edge_buffer_input=edge_buffer_input, output_width=kept)
+	reconstructed = src[..., left:63 - right] if edge_buffer_input else src
+	start = (0 if edge_buffer_input else left) + (63 - left - right - kept) // 2
+	expected = _padded_reference(algorithm, reconstructed, angles, centers, pad)[..., start:start + kept]
+	np.testing.assert_array_equal(out, expected)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("legacy_gain", [True, False])
+@pytest.mark.parametrize("pad", [0, 17])
+@pytest.mark.parametrize("width", [63, 64])
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_gridrec_reconstructs_pairs_and_odd_tail(layout, width, pad, legacy_gain):
+	_cuda_engine()
 	from lftomo.pipeline.planning import MaterializationKind
 
-	count, width = 32, 64
-	src = np.random.default_rng(34).normal(size=(3, count, width)).astype(np.float32)
-	config = StageConfig(kind="recon", algorithm="gridrec_cuda",
-		params={"circle_mask": False, "center": [32.25, 32., 31.75], "mode": "tensor"})
-	input_data = src if layout is SinoOrder else src.transpose(1,0,2).copy()
-	state = _state(input_data, config, layout=layout)
-	backend = Backend(name="numpy", supports_gpu=True)
-	pipeline = Pipeline([create_stage(config)], backend=backend, initial_layout=layout)
-	out = pipeline.run(state)
-	reference = engine.GridrecGPU(state.dataset.angles, width,
-		mode="tensor", filter_name="shepp", legacy_gain=True)
-	reference.set_ifft("pruned")
-	expected = reference.reconstruct(src, [32.25, 32., 31.75])
-	np.testing.assert_array_equal(np.asarray(out.working_array), expected)
-	assert all(m.kind is not MaterializationKind.TOMOPY_BOUNDARY for m in pipeline.plan.steps[0].materializations)
+	centers = width / 2 + np.array([.25, 0., -.25])
+	src = np.random.default_rng(34).normal(size=(3, 40, width)).astype(np.float32)
+	out, angles, plan = _reconstruct(src, layout, "gridrec_cuda", center=centers.tolist(), lateral_pad=pad,
+		legacy_gain=legacy_gain)
+	expected = _padded_reference("gridrec_cuda", src, angles, centers, pad, legacy_gain=legacy_gain)
+	np.testing.assert_array_equal(out, expected)
+	assert all(m.kind is not MaterializationKind.TOMOPY_BOUNDARY for m in plan.steps[0].materializations)
+
+
+@pytest.mark.integration
+def test_cuda_gridrec_lateral_pad_matches_tomopy_gridrec():
+	_cuda_engine()
+	pytest.importorskip("tomopy")
+	from lftomo.pipeline.runtime import collect_libtomo_identity
+
+	libtomo = collect_libtomo_identity()
+	if libtomo is None:
+		pytest.skip("the native libtomo build, which decides gridrec's radial gain, is unknown")
+	# Stock libtomo keeps gridrec's radial gain. The densq1 build deapodizes for the kernel it uses, as the
+	# engine does without legacy_gain.
+	legacy_gain = not libtomo.gridrec_fixed
+	width, pad, center = 63, 17, 31.5
+	angles = np.deg2rad(np.linspace(10, 190, 90, endpoint=False))
+	src = _disk_sinograms(angles, center, width, 3)
+	cpu, _, _ = _reconstruct(src, ProjOrder, "gridrec", center=center, ncore=1, lateral_pad=pad)
+	gpu, _, _ = _reconstruct(src, ProjOrder, "gridrec_cuda", center=center, lateral_pad=pad, legacy_gain=legacy_gain)
+	rows, columns = np.mgrid[0:width, 0:width]
+	inner = np.hypot(rows - (width / 2 - 1), columns - width / 2) < .42 * width
+	error = np.sqrt(np.mean((gpu[:, inner] - cpu[:, inner].astype(np.float64)) ** 2) / np.mean(cpu[:, inner] ** 2.))
+	# Measured 3.0e-3 on stock libtomo. Against densq1, estimated by applying its deapodization table (its only
+	# change) to the stock image, 3.2e-3; with the other gain setting either build gives 4.4e-2. A one-pixel
+	# frame shift gives 0.27 and the unpadded CUDA reconstruction 0.39.
+	assert error < 1e-2
