@@ -141,6 +141,22 @@ workspace are separate costs. The segment's coordinator time includes the
 completed downloads. Other stage boundaries retain their own storage and
 dispatch behavior.
 
+### Detector projection kernels
+
+Set `filter.zinger.params.device` to `cuda` to run the transmission median
+on device. If it follows CUDA beam-band normalization, both stages use the
+same device plane through generated-edge handling. The host calibration bundle
+and its prepared maps remain the run-owned calibration source.
+
+For cubic skew about global detector row zero, set `detector_context: true`
+and `device: cuda` on `geometry.affine_skew`. This mode plans the physical
+neighbors required by the angle, global pivot, and downstream context, and
+replicates the physical detector edge. Select the same context with CPU for a
+reference. The CUDA kernel uses float32 detector data and binds cubic weights
+using the installed OpenCV implementation once per window. Consecutive skew,
+alpha Paganin and negative log operate in the same lease. The first stage's
+write region is downloaded so downstream halos retain all authored updates.
+
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages accept `device: cuda`.

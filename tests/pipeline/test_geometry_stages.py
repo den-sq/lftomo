@@ -56,6 +56,24 @@ def test_skew_stage_rotates_each_projection(monkeypatch):
 	np.testing.assert_array_equal(result.working_array, 2)
 
 
+@pytest.mark.integration
+def test_cuda_detector_cubic_matches_installed_opencv_on_strided_input():
+	cv2 = pytest.importorskip("cv2")
+	cupy = pytest.importorskip("cupy")
+	from lftomo.prep.affine_cuda import bind_cubic_warp
+	from lftomo.util.shapes import Proj
+
+	# Fractional coordinates, physical edges and a noncontiguous device view
+	# exercise both interpolation-table and pointer-stride mistakes.
+	plane = np.random.default_rng(805).uniform(.2, 1.2, (35, 137)).astype(np.float32)[:, 1:-1]
+	matrix = cv2.getRotationMatrix2D((80.5, -18), 1.25, 1.)
+	expected = cv2.warpAffine(plane, matrix, plane.shape[::-1],
+		flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+	device = cupy.asarray(np.pad(plane, ((0, 0), (1, 1))))[:, 1:-1]
+	actual = bind_cubic_warp(matrix, Proj(*plane.shape))(device)
+	np.testing.assert_allclose(cupy.asnumpy(actual), expected, atol=1e-6, rtol=1e-6)
+
+
 def test_movement_stage_interpolates_shift_across_projections(monkeypatch):
 	config = StageConfig(
 		kind="geometry",

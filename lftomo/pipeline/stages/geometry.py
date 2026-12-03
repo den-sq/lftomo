@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import chain
 from typing import Literal
 
@@ -12,10 +12,11 @@ import numpy as np
 from scipy.ndimage import shift
 
 from lftomo.pipeline.core import (
-	PadRequirement, PipelineState, Stage, StageContract, StageParams,
+	PadRequirement, PipelineState, ProjectionStage, ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams,
 	allocate_output, commit_output,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 
@@ -134,7 +135,46 @@ def transform_affine_projection(
 	return destination
 
 
-class SkewCorrectStage(Stage):
+@dataclass(frozen=True, kw_only=True)
+class SkewPadRequirement(PadRequirement):
+	"""Bound inverse-affine source displacement over the detector canvas.
+
+	Downstream context extends the canvas this stage must publish. Extrema of
+	an affine displacement occur at its corners, so those four evaluations
+	cover every window without retaining a parallel source range. The shared
+	parameter object owns the angle, pivot and interpolation choice.
+	"""
+
+	params: SkewCorrectStage.Params
+
+	def resolve(self, scan, input_shape, *, physical_shape=None):
+		import cv2
+
+		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
+		if not self.params.enabled or self.params.degrees == 0:
+			return before, after
+		if physical_shape is None:
+			if scan.detector.rows is None or scan.detector.columns is None:
+				raise ValueError("Detector-context skew planning requires physical detector rows and columns")
+			physical_shape = ProjOrder(scan.n_projections, scan.detector.rows, scan.detector.columns)
+		center = physical_shape.X / 2 if self.params.center_px is None else self.params.center_px
+		inverse = cv2.invertAffineTransform(cv2.getRotationMatrix2D((center, 0), self.params.degrees, 1.0))
+		corners = np.asarray([
+			(x, y)
+			for x in (-self.future_pad[0].X, physical_shape.X - 1 + self.future_pad[1].X)
+			for y in (-self.future_pad[0].Y, physical_shape.Y - 1 + self.future_pad[1].Y)
+		], dtype=np.float64)
+		displacement = corners @ inverse[:, :2].T + inverse[:, 2] - corners
+		radius = {"nearest": 0, "linear": 1, "cubic": 2, "lanczos": 4}[self.params.interpolation]
+		leading = np.ceil(np.maximum(-displacement.min(axis=0), 0)).astype(int) + radius
+		trailing = np.ceil(np.maximum(displacement.max(axis=0), 0)).astype(int) + radius
+		return (
+			before + ProjOrder(0, int(leading[1]), int(leading[0])),
+			after + ProjOrder(0, int(trailing[1]), int(trailing[0])),
+		)
+
+
+class SkewCorrectStage(ProjectionStage):
 	"""Rotate each projection image around the configured detector center."""
 
 	name = "skew_correct.cv2_affine"
@@ -145,6 +185,15 @@ class SkewCorrectStage(Stage):
 		center_px: float | None = None
 		interpolation: Literal["nearest", "linear", "cubic", "lanczos"] = "cubic"
 		enabled: bool = True
+
+		detector_context: bool = False
+		device: Literal["cpu", "cuda"] = "cpu"
+
+		@model_validator(mode="after")
+		def cuda_interpolant(self):
+			if self.device == "cuda" and (not self.detector_context or self.interpolation != "cubic"):
+				raise ValueError("CUDA affine skew requires detector_context and cubic interpolation")
+			return self
 
 		@model_validator(mode="before")
 		@classmethod
@@ -161,34 +210,56 @@ class SkewCorrectStage(Stage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		active = params.enabled and params.degrees != 0
-		return replace(cls.contract, resamples_detector=active, mutates_input=active)
+		contract = replace(cls.contract, resamples_detector=active, mutates_input=active)
+		if params.detector_context and active:
+			contract = replace(contract, required_pad=SkewPadRequirement(params=params),
+				window_axes=("Y", "Theta"))
+		if params.device == "cuda" and active:
+			contract = replace(contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+				runtime_requirements=(RuntimeRequirement(capability="cupy-cuda", package="cupy",
+					module="cupy", probe_attributes=("asarray",),
+					corrective_action="install a CuPy build compatible with the CUDA runtime"),))
+		return contract
 
-	def run(self, state: PipelineState) -> PipelineState:
-		data = _array(state, self.name)
-		layout = state.layout
-		if not self.params.enabled or self.params.degrees == 0:
-			return state
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda" and self.params.enabled:
+			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
+				reason="the coordinator resamples leased CUDA projections")
+
+	def run(self, state):
+		if self.params.enabled and self.params.device == "cuda":
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def _matrix(self, state):
 		import cv2
+		reads = self._window(state, read=True)
+		if self.params.detector_context:
+			pivot = state.dataset.physical_shape.X / 2 if self.params.center_px is None else self.params.center_px
+			center = pivot - reads.pos.X
+		else:
+			center = reads.internal.shape.X / 2 if self.params.center_px is None else self.params.center_px
+		return cv2.getRotationMatrix2D((center, -reads.pos.Y), self.params.degrees, 1.)
 
-		writes = self._window(state)
-		height = writes.internal.shape.Y
-		width = writes.internal.shape.X
-		center = (
-			width / 2 if self.params.center_px is None else self.params.center_px,
-			-writes.pos.Y,
-		)
-		matrix = cv2.getRotationMatrix2D(center, self.params.degrees, 1.0)
-		for projection in state.work_indices("Theta"):
-			image = data[layout.point_index(
-				Theta=projection, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
-			)]
-			image[:] = cv2.warpAffine(
-				image,
-				matrix,
-				(width, height),
-				flags=getattr(cv2, _INTERPOLATION[self.params.interpolation]),
-			)
-		return state
+	def run_projection(self, image, state):
+		if not self.params.enabled or self.params.degrees == 0:
+			return None
+		import cv2
+		reads = self._window(state, read=True)
+		border = cv2.BORDER_REPLICATE if self.params.detector_context else cv2.BORDER_CONSTANT
+		return cv2.warpAffine(image, self._matrix(state), (reads.internal.shape.X, reads.internal.shape.Y),
+			flags=getattr(cv2, _INTERPOLATION[self.params.interpolation]), borderMode=border)
+
+	def cuda_kernel(self, state):
+		from lftomo.prep.affine_cuda import bind_cubic_warp
+		if self.params.degrees == 0:
+			return lambda image: image
+		if state.working_array.dtype != np.dtype(np.float32):
+			raise TypeError("CUDA affine skew requires float32 projection data")
+		reads = self._window(state, read=True)
+		return bind_cubic_warp(self._matrix(state), reads.internal.shape.extract(Proj))
 
 
 class MovementCorrectStage(Stage):

@@ -265,32 +265,52 @@ def run_cuda_projection_segment(
 		raise TypeError("CUDA projection execution requires a GPU-capable NumPy backend")
 	import cupy
 
+	from lftomo.pipeline.stages.beam_band_shift import BeamBandShiftNormalizeStage
+
 	stage = stages[0]
 	try:
-		filter_projection = stage.cuda_kernel(state)
-		reads = stage._window(state, read=True).internal
-		writes = stage._window(state).internal
-		selected = writes.rescope(pos=writes.pos - reads.pos)
-		write_index = selected.axis_slice("Y"), selected.axis_slice("X")
+		source = stage
+		normalizing = isinstance(source, BeamBandShiftNormalizeStage)
+		reads = source._window(state, read=not normalizing).internal
+		writes = source._window(state).internal
+
+		def plane_index(window, base):
+			relative = window.rescope(pos=window.pos - base.pos)
+			return relative.axis_slice("Y"), relative.axis_slice("X")
+
+		bound = []
+		for member in stages[1:] if normalizing else stages:
+			stage = member
+			member_reads = member._window(state, read=True).internal
+			member_writes = member._window(state).internal
+			kernel = member.cuda_kernel(state) if hasattr(member, "cuda_kernel") else None
+			bound.append((member, kernel, plane_index(member_reads, reads),
+				plane_index(member_writes, member_reads)))
+
+		def consume(device, projection_state):
+			nonlocal stage
+			for stage, kernel, read_index, selected in bound:
+				plane = device[read_index]
+				result = kernel(plane) if kernel is not None else stage.run_projection(plane, projection_state)
+				plane[selected] = result[selected]
+			stage = source
+
+		stage = source
+		if normalizing:
+			return source.run_projections(state, consume=consume, checkpoint=checkpoint, transfer_observer=transfer_observer)
+		write_index = plane_index(writes, reads)
 		host_index = reads.axis_slice("Y"), reads.axis_slice("X")
 		allocator = state.storage if state.storage is not None else StorageBackend
 		uploaded = downloaded = 0
 		with allocator.cuda_workspace(reads.shape.extract(Proj), state.working_array.dtype) as buffer:
 			for held, projection_state in _work_states(state, "Theta", stage=stages[0]):
-				stage = stages[0]
 				if checkpoint is not None:
 					checkpoint()
 				image = held[host_index]
 				device = buffer.array()
 				device.set(np.ascontiguousarray(image))
 				uploaded += device.nbytes
-				# Assignment preserves the declared working precision before the log.
-				device[write_index] = filter_projection(device)[write_index]
-				for stage in stages[1:]:
-					point = stage._window(projection_state).internal
-					at = point.rescope(pos=point.pos - reads.pos)
-					plane = device[at.axis_slice("Y"), at.axis_slice("X")]
-					plane[...] = stage.run_projection(plane, projection_state)
+				consume(device, projection_state)
 				image[write_index] = cupy.asnumpy(device[write_index])
 				downloaded += device[write_index].nbytes
 		if transfer_observer is not None:
