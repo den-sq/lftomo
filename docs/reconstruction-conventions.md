@@ -42,3 +42,47 @@ circle mask with `circle_mask_ratio=1.0`. The filter is explicit because a bare
 same filter. Historical ad-hoc producers commonly used a mask ratio of `0.95`,
 so parity configurations must record that value rather than relying on the
 Stage default.
+
+`recon.gridrec_cuda` defaults to `legacy_gain: true`, the radial gain of
+stock libtomo's gridrec (`environment-legacy.yml`). `legacy_gain: false`
+gives the engine's gain-free image, which is what the corrected densq1 build
+of `environment.yml` produces. The radial gain changes the image away from
+the rotation axis, so compare the two Stages only with the setting that
+matches the installed build; `lftomo.pipeline.runtime.collect_libtomo_identity`
+reports it.
+
+## Lateral padding
+
+`recon.gridrec` and `recon.gridrec_cuda` accept `lateral_pad`: the number of
+columns added on each side of every reconstructed sinogram, each a copy of
+the nearest edge column. The default is 0. Padding is for local tomography,
+where the specimen extends past the detector. Without it, the truncated edges
+of the sinogram produce a bright rim and cupping at the edge of the field of
+view.
+
+- The padding applies to the columns that are reconstructed, after
+  `edge_buffer_input` has removed any edge buffers.
+- `center` stays in unpadded detector columns. The Stage adds the padding to
+  it.
+- The output frame does not change. TomoPy is asked for the
+  `num_gridx` x `num_gridy` frame of the unpadded width. That frame is exactly
+  the middle of the padded frame. The CUDA engine reconstructs the same
+  offsets from the rotation axis. `edge_buffer_left`, `edge_buffer_right` and
+  `output_width` then crop as they do without padding.
+- Padding enlarges Gridrec's Fourier grid. The grid is the smallest power of
+  two, at least 16, that is no narrower than the padded sinogram. A pad that
+  would more than double the grid of the unpadded width, or quadruple its
+  memory, is rejected before anything is reconstructed. Runs that plan their
+  buffers reject it during planning. The error gives the largest accepted
+  pad. For example, 2,048 columns use a 2,048-point grid and accept pads up
+  to 1,024.
+- On CPU the padded sinograms are a new host array in sinogram order. For
+  projection-order input it replaces TomoPy's own sinogram-order copy. For
+  sinogram-order input it is one more copy than without padding. The CUDA
+  Stage pads inside the engine and does not make a padded copy; it stages
+  one slice pair of unpadded rows at a time.
+
+With padding, the two Stages agree as closely as without it. TomoPy 1.15.3's
+gridrec reconstructs two slices at a time with the first slice's center.
+Per-slice centers therefore match the CUDA Stage, which gives each slice its
+own center, only when TomoPy places each slice in its own chunk.
