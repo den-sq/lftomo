@@ -270,9 +270,27 @@ class _ScheduleReplay:
 			self.retire(live, role)
 		self.windows.pop(slot, None)
 
-	def sweep(self, schedule, prepass, count: int) -> None:
-		"""Replay windows one at a time, retiring each before the next starts."""
+	def sweep(self, schedule, prepass, count: int, *, ahead: bool = False) -> None:
+		"""Replay windows one at a time, retiring each before the next starts.
 
+		With ``ahead``, the runner reads each next window before this one
+		allocates anything after its read, as ``_reads_ahead`` sweeps do.
+		"""
+
+		if ahead:
+			if prepass:
+				raise ValueError("a sweep with a center prepass does not read ahead")
+			read = tuple(event for event in schedule if event.stage_index < 1)
+			rest = tuple(event for event in schedule if event.stage_index >= 1)
+			self.apply("window", read)
+			for index in range(count):
+				if index + 1 < count:
+					self.apply("ahead", read)
+				self.apply("window", rest)
+				self.close("window")
+				self.windows["window"] = self.windows.pop("ahead", {})
+			self.windows.pop("window")
+			return
 		for _ in range(count):
 			for events in (prepass, schedule) if prepass else (schedule,):
 				self.apply("window", events)
@@ -320,23 +338,31 @@ def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleRe
 
 def _overlapped_streaming_peak(
 	plans: tuple[PipelinePlan, ...] | list[PipelinePlan], *, window_counts: tuple[int, ...],
-	prepass_stops: tuple[int | None, ...], phase: tuple[int, bool],
+	prepass_stops: tuple[int | None, ...], phase: tuple[int, bool] | None, reads_ahead: tuple[bool, ...],
 ) -> int:
-	"""Shared-memory peak of directional sweeps whose final sweep overlaps windows.
+	"""Shared-memory peak of directional sweeps whose windows overlap.
 
-	Replay the earlier sweeps as ``reserve_streaming_buffers`` does, and the
-	final one as ``_run_streaming_pipeline`` overlaps its windows: window N's
-	events from ``phase[0]``, its reconstruction phase, run in a thread while
-	window N+1 runs its prepass and earlier events. The runner retires window N
-	after both, or, after a fused CUDA span (``phase[1]``), keeps it while it is
-	written and retires it after window N+2's earlier events. The threads may
-	take turns after any event, and differently in each window, so follow every
-	order and take the largest peak.
+	Replay the sweeps as ``reserve_streaming_buffers`` does, except that a
+	sweep in ``reads_ahead`` reads each next window before the current one
+	allocates anything after its read, and that the final one, with a
+	``phase``, overlaps its windows as ``_run_streaming_pipeline`` does: window
+	N's events from ``phase[0]``, its reconstruction phase, run in a thread
+	while window N+1 runs its prepass and earlier events. The runner retires
+	window N after both, or, after a fused CUDA span (``phase[1]``), keeps it
+	while it is written and retires it after window N+2's earlier events. The
+	threads may take turns after any event, and differently in each window, so
+	follow every order and take the largest peak. A sweep with a reconstruction
+	phase does not read ahead.
 	"""
 
 	replay = _ScheduleReplay(plans)
-	for plan, count, stop in zip(plans[:-1], window_counts[:-1], prepass_stops[:-1], strict=True):
-		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
+	sequential = len(plans) - (phase is not None)
+	for plan, count, stop, ahead in zip(
+		plans[:sequential], window_counts, prepass_stops, reads_ahead[:sequential],
+	):
+		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count, ahead=ahead)
+	if phase is None:
+		return replay.total
 	start, fused = phase
 	schedule = plans[-1].allocation_schedule
 	main = [

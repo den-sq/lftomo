@@ -171,7 +171,27 @@ fused span, one more window holds its reconstruction while it is written. The
 two threads race, and the winner can change from window to window, so the
 check follows every order of the two threads' allocations and retirements in
 each window and takes the largest peak; orders that leave the same buffers
-are followed once. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
+are followed once. A segment that publishes an intermediate does not overlap
+reconstructions.
+
+A sweep whose TIFF read is followed by a CUDA projection span reads each next
+window ahead: the read of window n + 1 runs on the run's worker processes
+while the coordinator issues window n's span. Window n's read Stage starts it
+before waiting for its own read, which window n - 1 started, so the next raw
+buffer is allocated, and recorded in window n's read span, while window n
+still holds its own. The sweep needs another window, no center prepass, which
+reads its window again, and no reconstruction, whose thread would take retired
+buffers in an order that depends on timing; the projection sweep of a
+Theta-first run qualifies. Read-ahead does not change results. An error
+reading window n + 1 is raised by that window's read Stage, after window n has
+finished; if window n fails, the runner cancels the next read, waits for the
+shares already reading, and raises window n's error. The shared-memory check
+replays the read-ahead order, which keeps one more raw window. Window n's
+process Stages use the pool after the next window's read shares, so with
+`worker_timeout_seconds` a task's deadline includes that wait, as it includes
+the wait behind its own Stage's earlier tasks.
+
+`TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
 segments share the same run-owned process executor.

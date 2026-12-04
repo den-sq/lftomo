@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -29,7 +30,8 @@ from lftomo.pipeline.core import (
 	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.util.shapes import DataShape, FlatFieldOrder, GenericOrder, ProjOrder, SinoOrder, X
+from lftomo.storage import ManagedBuffer
+from lftomo.util.shapes import DataShape, FlatFieldOrder, GenericOrder, ProjOrder, SinoOrder, Theta, X
 from lftomo.util.window import TomoWindow
 
 
@@ -521,7 +523,7 @@ class TIFFStackReadStage(Stage):
 
 	class Params(StageParams):
 		order: Literal["projection", "sinogram"] = "projection"
-		threads: int | None = None
+		threads: int | None = Field(default=None, gt=0)
 		y_start: int = 0
 		y_stop: int | None = None
 		theta_start: int = 0
@@ -552,8 +554,33 @@ class TIFFStackReadStage(Stage):
 			raise FileNotFoundError(f"no TIFF projections match {path / source.pattern}")
 		return files
 
+	# Set by the runner on a copy of the Stage when a sweep reads ahead: it
+	# starts the next window's read and returns this window's, started
+	# earlier, or the error starting it raised. The Stage then finishes that
+	# read instead of starting one.
+	_started: "Callable[[], _StartedRead | Exception] | None" = None
+
 	def run(self, state: PipelineState) -> PipelineState:
-		from lftomo.util.io import distribute_tiff_read, distribute_tiff_sinogram_read
+		started = self._start_read(state) if self._started is None else self._started()
+		if isinstance(started, Exception):
+			raise started
+		if started.window is not state.source_window:
+			raise AssertionError("a read started for another window")
+		if started.futures:
+			started.executor._collect(started.futures)
+		return _bind_source_state(state, started.memory, _read_window(state), self)
+
+	def _start_read(self, state: PipelineState) -> _StartedRead:
+		"""Allocate the window's raw buffer and start reading it.
+
+		With the run's process executor, worker processes read contiguous shares
+		of the window's files into the shared buffer, at most ``threads`` of them,
+		and generate their projections' edges; ``run`` waits for them. Without
+		one, as when a Stage runs on a storage backend outside a run context,
+		this process reads the files in order before returning: Stages start no
+		pools or threads of their own.
+		"""
+		from lftomo.util.io import _tiff_read_sources
 
 		if state.backend.name != "numpy":
 			raise TypeError("TIFFStackReadStage currently requires the NumPy backend")
@@ -571,11 +598,43 @@ class TIFFStackReadStage(Stage):
 			shape, dataset.dtype, role="raw_staging",
 			reuse_from=("raw_staging", "reconstruction"),
 		)
-		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
-		kwargs["source_page_offset"] = dataset.source_page_offset
-		if layout is ProjOrder:
-			distribute_tiff_read(files, memory, read_window, **kwargs)
-		else:
-			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
-		_fill_generated_edges(memory.array(), read_window.internal, layout)
-		return _bind_source_state(state, memory, read_window, self)
+		physical_shape, sources = _tiff_read_sources(files, memory, read_window, dataset.source_page_offset)
+		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
+		if executor is None or not isinstance(memory, ManagedBuffer):
+			_read_tiff_share(memory, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources)
+			return _StartedRead(state.source_window, memory)
+		count = min(self.params.threads or executor.max_workers, executor.max_workers, len(sources))
+		bounds = [len(sources) * share // count for share in range(count + 1)]
+		futures = executor._submit(_read_tiff_share, (
+			(memory, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop])
+			for start, stop in zip(bounds, bounds[1:])
+		))
+		return _StartedRead(state.source_window, memory, futures, executor)
+
+
+@dataclass(frozen=True)
+class _StartedRead:
+	"""A window's raw buffer and the worker tasks still reading into it."""
+
+	window: TomoWindow
+	memory: ManagedBuffer
+	futures: tuple = ()
+	executor: object = None
+
+	def abandon(self) -> None:
+		"""Stop reading a window that will not run: the caller is failing."""
+
+		if self.futures:
+			self.executor._abandon(self.futures)
+
+
+def _read_tiff_share(memory, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources) -> None:
+	"""Read one share of a window's files into the held buffer and generate their projections' edges.
+
+	``projections`` holds the buffer's Theta positions of ``sources``. Each
+	projection's edges come from its own rows and columns.
+	"""
+	from lftomo.util.io import _read_tiff_files
+
+	_read_tiff_files(memory, read_window, physical_shape, projections, sources)
+	_fill_generated_edges(memory.array()[projections.slice_index(memory.shape)], read_window.internal, type(memory.shape))

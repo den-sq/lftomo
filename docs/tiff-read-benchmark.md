@@ -18,12 +18,13 @@ ordered arrays.
 
 The per-file strategy was 77% faster in this bounded comparison, well beyond
 the project's 10% canonical-selection threshold. `read.tiff_stack` therefore
-uses a current-API port named `distribute_tiff_read`: it inspects TIFF metadata
-once, dispatches one contiguous read per projection, and supports bounded Y
-windows so large Tier-2 scans do not require full-frame buffers.
+inspects TIFF metadata once, reads each projection's rows with one positioned
+read per file, and supports bounded Y windows so large Tier-2 scans do not
+require full-frame buffers. The run's worker processes read shares of a
+window's files (see [the pipeline API](api-pipeline.md#run-scoped-dispatch)).
 
-For sinogram-order working storage, `distribute_tiff_sinogram_read` places each
-source row directly at its strided destination in the manager-issued buffer.
+For sinogram-order working storage, the same read places each source row
+directly at its strided destination in the manager-issued buffer.
 The former contiguous projection read followed by a full-volume transpose copy
 is no longer part of the Stage path, structurally eliminating that second
 full-volume buffer. The removed strategy remains reproducible as the
