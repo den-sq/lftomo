@@ -180,6 +180,14 @@ requirements stay invariant on the class. The base owns parameter validation
 and contract resolution; a Stage needs no constructor or `from_config` wrapper
 for the ordinary case.
 
+If a configuration (such as `enabled: false`) makes `run()` return its input
+unchanged, with the same buffer, values, dtype, layout, domain and window and no
+artifacts, set `no_op=True` in the contract `contract_for` returns for it.
+Execution then skips the Stage, so spans form around it; see
+[Stages that change nothing](api-pipeline.md#stages-that-change-nothing). Set it
+only when that is true of `run()`, and add the configuration to the identity
+cases in `tests/pipeline/test_no_op_stages.py`.
+
 ## Register it and configure it
 
 Make both edits before importing the Stage registry; registry/dispatch

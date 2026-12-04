@@ -937,6 +937,60 @@ def test_real_stripe_and_phase_mutation_chains_match_independent_execution(tmp_p
 		np.testing.assert_allclose(cached.working_array, fresh.working_array, rtol=1e-6)
 
 
+def test_a_prefix_ending_in_a_stage_that_changes_nothing_is_cached_and_split_from_the_plan(tmp_path):
+	from lftomo.pipeline import validate_pipeline
+	from lftomo.pipeline.stages.phase import NegativeLogStage
+	from lftomo.pipeline.stages.stripe import VoLargeStripeStage, VoSortStripeStage
+	from lftomo.pipeline.telemetry import ExecutionSpanPhase
+
+	values = np.random.default_rng(7).random((8, 3, 16), dtype=np.float32) + 0.25
+	shared = (
+		config("source", "array"),
+		StageConfig(id="stripe-sort", kind="stripe", algorithm="vo_sort", params={"size": 5}),
+		StageConfig(id="log", kind="phase", algorithm="negative_log", params={"enabled": False}),
+	)
+
+	def stages(size):
+		return (
+			SourceStage(values), VoSortStripeStage(size=5), NegativeLogStage(enabled=False),
+			VoLargeStripeStage(size=size),
+		)
+
+	policy = enabled_policy(tmp_path)
+	candidates = tuple(PrefixPlanningCandidate(
+		candidate_id=f"large-{size}",
+		configs=shared + (StageConfig(id="stripe-large", kind="stripe", algorithm="vo_large", params={"size": size}),),
+		stages=stages(size), share_identity={"dataset": "stripe"}, estimated_snapshot_bytes=values.nbytes,
+	) for size in (5, 7))
+	plan = plan_common_prefixes(candidates, policy)
+	assert [item.stage_ids for item in plan.decisions] == [("source", "stripe-sort", "log")] * 2
+	executor = PrefixCachingPipelineExecutor(policy)
+	for candidate, decision, status in zip(candidates, plan.decisions, ("miss", "hit")):
+		initial = state(candidate.configs, values)
+		# One bounded segment holds vo_sort and vo_large across the disabled log and the cache boundary.
+		full_plan = validate_pipeline(
+			candidate.stages, initial.scan, initial.backend, mode="fragment",
+			initial_layout=initial.layout, initial_domain=initial.domain,
+		)
+		assert [(item.start, item.stop, item.kind.name) for item in full_plan.segments] == [
+			(0, 1, "SEQUENTIAL"), (1, 4, "BOUNDED_SINOGRAM"),
+		]
+		events = []
+		cached, event = executor.execute(
+			decision, initial, candidate.stages, candidate.configs,
+			runtime_identity=candidate.share_identity, plan=full_plan, execution_observer=events.append,
+		)
+		independent = _independent(stages(candidate.configs[-1].params["size"]), candidate.configs)
+
+		assert event.status == status
+		np.testing.assert_array_equal(cached.working_array, independent.working_array)
+		spans = [(item.span.kind.name, tuple(member.index for member in item.span.members))
+			for item in events if item.phase is ExecutionSpanPhase.COMPLETED]
+		assert spans == (
+			[("SEQUENTIAL", (0,)), ("BOUNDED_SINOGRAM", (1,))] if status == "miss" else []
+		) + [("BOUNDED_SINOGRAM", (3,))]
+
+
 def test_bounds_bypass_before_cache_creation(tmp_path):
 	values = np.ones((2, 3, 4), dtype=np.float32)
 	policy = PrefixCachePolicy(

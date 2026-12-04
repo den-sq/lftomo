@@ -146,6 +146,11 @@ TIME  |BOUNDED_SINOGRAM    |00:00:02.742220|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2
 TIME  |window 1/2          |00:00:02.769556|0007.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s; RSS 0.16 GiB"
 ```
 
+A Stage that [changes nothing](api-pipeline.md#stages-that-change-nothing) as
+configured, such as one with `enabled: false`, is not run and has no `TIME`
+line. While the run is planned, an `INFO` line named `Plan` gives the run, the
+Stage's index and name, and says it is not executed.
+
 `recon/` then contains one float32 TIFF per reconstructed row (`01080.tif`, …)
 and `recon_run.yaml`, a run record (not a pipeline file). Its `resolved_recon`
 section is the `Recon` that produced the slices, with every `Recon` field filled

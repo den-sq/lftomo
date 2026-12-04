@@ -377,6 +377,42 @@ def test_windowed_run_without_an_engine_logs_each_stage_and_window_completion(tm
 	assert len(lines) == 2 * (len(names) + 1)
 
 
+def test_a_stage_that_changes_nothing_has_one_plan_line_and_no_time_lines(tmp_path, capsys):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "filter", "algorithm": "zinger", "params": {"enabled": False}},
+		{"kind": "phase", "algorithm": "negative_log"},
+	]})
+
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	err = capsys.readouterr().err
+	plans = [
+		fields[5].strip().strip('"') for fields in (line.split("|", 5) for line in err.splitlines())
+		if len(fields) == 6 and fields[0].strip() == "INFO" and fields[1].strip() == "Plan"
+	]
+	assert plans == ["run 0: 2:filter.zinger changes nothing as configured; it is not executed"]
+	lines = _time_lines(err)
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [step for step, statement in lines if f" {rows} " in f" {statement}"]
+		assert window == ["read.hdf5_dxchange", "normalize.weighted", "phase.negative_log", f"window {done}/2"]
+
+
 @pytest.mark.system
 def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 	tmp_path, monkeypatch,

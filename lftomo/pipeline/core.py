@@ -135,8 +135,22 @@ class StageContract:
 	# registry tests can catch missing declarations. This describes the
 	# algorithm, including when a configured instance is disabled.
 	extent_sensitive_axes: tuple[str, ...] | None = None
+	# This configured instance returns its input unchanged: same values, dtype,
+	# layout, domain and window, no artifacts and no other effect. Validation
+	# and the plan keep it; execution skips it and spans form around it.
+	no_op: bool = False
 
 	def __post_init__(self):
+		if self.no_op and (
+			self.mutates_input or self.produces is not PRESERVE
+			or self.produces_domain not in (None, PRESERVE)
+			or self.produces_artifacts or self.managed_artifacts
+			or self.forks_pipeline or self.fused_transition
+			or self.resamples_detector or self.resources.requires_gpu
+			or type(self.required_pad) is not PadRequirement
+			or any(any(side.as_tuple()) for side in self.required_pad.resolve(None, None))
+		):
+			raise ValueError("a no_op contract cannot declare an effect or its own padding")
 		for name in ("required_window_axis", "preferred_window_axis"):
 			axis = getattr(self, name)
 			if axis is None:
@@ -312,6 +326,8 @@ def collect_bounded_work(
 
 	requests: dict[str, BoundedWorkRequest] = {}
 	for stage in stages:
+		if stage.contract.no_op:
+			continue
 		for request in stage.bounded_work_requests(input_spec):
 			previous = requests.get(request.artifact_key)
 			if previous is None:
@@ -752,6 +768,10 @@ class Pipeline:
 			segments = tuple(PlanSegment(
 				index, index + 1, ExecutionKind.SEQUENTIAL, (stage.name,),
 			) for index, stage in enumerate(self.stages))
+		# A segment may cover no-op Stages; only its other members run.
+		segments = tuple((segment, positions) for segment in segments if (positions := tuple(
+			index for index in range(segment.start, segment.stop) if not self.stages[index].contract.no_op
+		)))
 		from lftomo.pipeline.planning import ExecutionKind
 		if self.execution_observer is not None:
 			from lftomo.pipeline.dispatch import dispatch_for_stage
@@ -764,15 +784,15 @@ class Pipeline:
 				WorkerTimingAggregate,
 			)
 			run_id = uuid.uuid4().hex
-		for ordinal, segment in enumerate(segments):
-			segment_stages = self.stages[segment.start:segment.stop]
+		for ordinal, (segment, positions) in enumerate(segments):
+			segment_stages = tuple(self.stages[index] for index in positions)
 			if self.execution_observer is not None:
 				members = tuple(LogicalStageMember(
 					index=self.stage_indices[index],
 					stage_name=stage.name,
 					stage_type=f"{type(stage).__module__}.{type(stage).__qualname__}",
 					dispatch_kind=dispatch_for_stage(stage).kind,
-				) for index, stage in enumerate(segment_stages, start=segment.start))
+				) for index, stage in zip(positions, segment_stages))
 				span = ExecutionSpan(
 					run_id=run_id,
 					span_id=f"{run_id}:{ordinal}",
@@ -801,10 +821,10 @@ class Pipeline:
 				expected_domain = state.domain
 				stage_indices = {
 					id(stage): offset
-					for offset, stage in enumerate(segment_stages, start=segment.start)
+					for offset, stage in zip(positions, segment_stages)
 				}
 				if self.observer is not None:
-					for offset, stage in enumerate(segment_stages, start=segment.start):
+					for offset, stage in zip(positions, segment_stages):
 						self.observer("started", offset, stage, None, state.source_window)
 				member_samples: tuple[tuple[float, ...], ...] = ()
 
@@ -873,7 +893,7 @@ class Pipeline:
 						))
 					raise
 				if self.observer is not None:
-					for offset, stage in enumerate(segment_stages, start=segment.start):
+					for offset, stage in zip(positions, segment_stages):
 						self.observer("completed", offset, stage, None, state.source_window)
 				for stage in segment_stages:
 					expected_layout = stage.contract.output_layout(expected_layout)
@@ -923,7 +943,7 @@ class Pipeline:
 					)))
 				_log_time(segment.kind.name, state.source_window, f"{wall_seconds:.3f} s; {detail}")
 				continue
-			for index, stage in enumerate(segment_stages, start=segment.start):
+			for index, stage in zip(positions, segment_stages):
 				input_layout = state.layout
 				input_domain = state.domain
 				if self.observer is not None:
