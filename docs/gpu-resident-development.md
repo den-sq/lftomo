@@ -292,6 +292,29 @@ float64 maps and intermediates of a batch are CuPy allocations, additional to
 managed storage. `timing_source` is accepted, but neither path uses it: the
 weights come from the projection's index in the physical Theta range.
 
+### Reading the next window
+
+A TIFF stack is read by the run's worker processes, not by threads in the
+coordinator, whose interpreter lock the span's kernel launches need: the
+reader's Python work in coordinator threads had made each window's CUDA issue
+several times slower. Each worker reads a share of the window's files with one
+positioned read per file. When the read feeds a CUDA projection span, each
+window's read Stage starts the next window's read before it waits for its
+own, so the workers read window n + 1 while the coordinator issues window n's
+span. One more raw window is held in shared memory, which the shared-memory
+capacity check counts. See [windowed streaming](windowed-streaming.md) for
+the sweeps that qualify and for errors.
+
+On AAA588 rows 2400:2432, in Theta windows of 512 projections on 40 workers, a
+window took 2.3 s with the coordinator threads and 1.25 s with the worker
+processes, whose read takes 0.11 s from the page cache and 0.26 s from disk.
+Read-ahead puts 95% of the next read inside the span, but the span is about
+0.1 s slower while the workers read, with the same CUDA issue time: memory
+traffic, not the interpreter lock. Per window it saves at most 2% from the
+page cache (1.23 and 1.26 s against 1.25 s, in two sets of runs) and 11% from
+disk (1.26 s against 1.41 s, the rows dropped from the page cache before each
+run).
+
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages accept `device: cuda`.
@@ -347,7 +370,14 @@ before; a Stage that changes nothing does not, so the span and its fused
 reconstruction are the same as without it. The runner starts a window's
 reconstruction phase (its background recon-and-write thread) at the first
 Stage of such a span, so the next
-window's gather overlaps the whole span. The next window's Vo no longer
+window's gather overlaps the whole span. The gather's eight coordinator
+threads (`distribute_npy_read`) slow the span: on 8-row AAA588 windows with
+writes discarded, spans that overlap a gather took 9.75 s against 9.05 s
+without one, and the Vo host loop 7.28 s against 6.92 s. A gather on the run's
+worker processes was measured and not kept: it takes 0.8 s instead of 4.2 s
+and leaves the Vo host loop at 6.87 s, but the span is as slow (9.83 s), and
+its tasks would share the pool with the writer thread's slice writes, a
+failure of either stopping the other. The next window's Vo no longer
 overlaps this window's writer; instead the writer overlaps the next window's
 span: the next span waits only for this window's reconstruction, and windows
 are still written one at a time, in order. This keeps one more

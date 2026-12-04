@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +30,7 @@ from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import _read_spec
-from lftomo.util.mem import SharedNPArray
+from lftomo.util.mem import SharedNPArray, SharedNPManager
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 
 
@@ -302,8 +303,9 @@ def test_legacy_tiff_chunk_parameters_are_not_runtime_stage_state():
 	assert not hasattr(stage, "chunk_overlap")
 
 
-def _stack_scan(path, count, rows, columns):
+def _stack_scan(path, count, rows, columns, **fields):
 	return Scan(
+		**fields,
 		energy_keV=20,
 		pixel_size_um=1.0,
 		n_projections=count,
@@ -479,3 +481,184 @@ def test_process_workers_keep_dataset_provenance_after_a_tiff_stack_read(tmp_pat
 		np.testing.assert_array_equal(
 			np.asarray(result.working_array), stack + np.arange(count, dtype=np.uint16)[:, None, None],
 		)
+
+
+def _padded_windows(scan, config, window):
+	"""Plan windows whose reads carry Y context from Paganin and X context from distortion."""
+
+	return resolve_streaming_plan([
+		create_stage(config),
+		create_stage(StageConfig(kind="geometry", algorithm="detector_distortion", params={
+			"center_px": 4.0, "coefficients": [0.0, 0.2, 0.05],
+		})),
+		create_stage(StageConfig(kind="phase", algorithm="paganin_filter", params={"alpha": 0.5})),
+	], scan, window)
+
+
+def _expected_window(stack, source_window):
+	"""The window's projections with every row and column outside the detector copied from its edge."""
+
+	pad = 32
+	padded = np.pad(stack, ((0, 0), (pad, pad), (pad, pad)), mode="edge")
+	held = source_window.with_pad()
+	rows = slice(held.pos.Y + pad, held.pos.Y + held.shape.Y + pad)
+	columns = slice(held.pos.X + pad, held.pos.X + held.shape.X + pad)
+	return padded[source_window.index[0], rows, columns]
+
+
+def _read_without_executor(scan, config, dataset):
+	"""Read every window on a storage backend that has no run executor."""
+
+	results = []
+	with SharedNPManager() as (manager,):
+		for source_window in dataset:
+			state = PipelineState(
+				working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config]),
+				dataset=dataset, source_window=source_window,
+			)
+			state.storage = manager
+			result = create_stage(config).run(state)
+			data = np.asarray(result.working_array).copy()
+			results.append((source_window, data if result.layout is ProjOrder else data.transpose(1, 0, 2)))
+	return results
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("window", [WindowConfig(rows=3), WindowConfig(axis="Theta", theta=3)], ids=["Y", "Theta"])
+@pytest.mark.parametrize("executor", ["workers", "none", "none_without_preadv"])
+def test_tiff_stack_reads_padded_windows_of_mixed_strip_layouts(tmp_path, monkeypatch, order, window, executor):
+	"""Files of different strip layouts and header lengths give each padded window the same values.
+
+	The run's workers read shares of the files; without a run executor, the
+	Stage reads them in order, with ``preadv`` or, where it is missing, ``readinto``.
+	"""
+
+	count, rows, columns = 7, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 7
+	projection_dir = tmp_path / "projections"
+	projection_dir.mkdir()
+	for index, image in enumerate(stack, start=1):
+		tf.imwrite(
+			projection_dir / f"projection_{index}.tif", image, rowsperstrip=(1, 3, rows)[index % 3],
+			**({"description": "x" * (50 * index)} if index % 2 else {}),
+		)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "threads": 2})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, window)
+	assert any(source_window.pad_before.X for source_window in dataset)
+	assert any(source_window.pad_before.Y for source_window in dataset)
+
+	if executor == "workers":
+		windows = _read_windows(scan, config, dataset)
+	else:
+		if executor == "none_without_preadv":
+			monkeypatch.delattr(os, "preadv", raising=False)
+		windows = _read_without_executor(scan, config, dataset)
+
+	assert len(windows) > 2
+	for source_window, data in windows:
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
+
+
+@pytest.mark.parametrize("executor", ["workers", "none", "none_without_preadv"])
+def test_tiff_stack_read_rejects_a_file_that_ends_before_its_rows(tmp_path, monkeypatch, executor):
+	count, size = 4, 6
+	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	scan = _stack_scan(projection_dir, count, size, size)
+	dataset = resolve_streaming_plan([create_stage(config)], scan)
+	truncated = projection_dir / "projection_3.tif"
+	with tf.TiffFile(truncated) as handle:
+		end = handle.pages[0].dataoffsets[0] + 2 * size * stack.itemsize
+	with open(truncated, "r+b") as handle:
+		handle.truncate(end)
+
+	if executor == "none_without_preadv":
+		monkeypatch.delattr(os, "preadv", raising=False)
+	with pytest.raises(ValueError, match="ends before the image rows"):
+		if executor == "workers":
+			_read_windows(scan, config, dataset)
+		else:
+			_read_without_executor(scan, config, dataset)
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+def test_tiff_stack_read_finishes_short_positioned_reads(tmp_path, monkeypatch, order):
+	"""Rows that the kernel returns in parts, and more rows than one positioned read takes, are read whole."""
+
+	import itertools
+
+	import lftomo.util.io as io
+
+	if not hasattr(os, "preadv"):
+		pytest.skip("the platform has no os.preadv")
+	count, rows, columns = 5, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 5
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack, rowsperstrip=3)
+	preadv = os.preadv
+	# Bytes returned per call: part of a row, a row and a byte, ... A row holds 12 bytes.
+	limits = itertools.cycle((1, 7, 2, 13, 30))
+	requested = []
+
+	def short_preadv(descriptor, buffers, offset):
+		requested.append(len(buffers))
+		limit, parts = next(limits), []
+		for buffer in buffers:
+			if limit <= 0:
+				break
+			parts.append(buffer[:limit])
+			limit -= len(parts[-1])
+		return preadv(descriptor, parts, offset)
+
+	monkeypatch.setattr(os, "preadv", short_preadv)
+	monkeypatch.setattr(io, "_IOV_MAX", 3)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, WindowConfig(axis="Theta", theta=2))
+	# Every row of a projection is its own run in the target, more of them than one call takes.
+	assert all(source_window.pad_before.X for source_window in dataset)
+	assert all(source_window.shape.Y > 3 for source_window in dataset)
+
+	for source_window, data in _read_without_executor(scan, config, dataset):
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
+	assert max(requested) == 3
+
+
+def test_tiff_stack_read_rejects_files_of_the_other_byte_order(tmp_path):
+	"""Rows are copied as stored, so a stack in the other byte order is an error, not swapped values."""
+
+	import sys
+
+	count, size = 3, 4
+	stack = np.linspace(1, 2, count * size * size, dtype=np.float32).reshape(count, size, size)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack, byteorder=">" if sys.byteorder == "little" else "<")
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	state = _state(projection_dir, count, size, config)
+	with SharedNPManager() as (manager,):
+		state.storage = manager
+		with pytest.raises(ValueError, match="byte order"):
+			create_stage(config).run(state)
+
+
+def test_a_direct_read_after_a_run_context_starts_no_workers(tmp_path):
+	"""A caller-owned backend that a run context used reads in this process once that context has ended."""
+
+	import multiprocessing
+
+	count, size = 4, 6
+	stack = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	_write_stack(tmp_path / "projections", stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack")
+	with SharedNPManager() as (manager,):
+		with PipelineRunContext(storage=manager, max_workers=2):
+			pass
+		children = set(multiprocessing.active_children())
+		state = _state(tmp_path / "projections", count, size, config)
+		state.storage = manager
+		result = create_stage(config).run(state)
+		np.testing.assert_array_equal(np.asarray(result.working_array), stack)
+		assert set(multiprocessing.active_children()) <= children
