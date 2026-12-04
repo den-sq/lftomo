@@ -1,6 +1,11 @@
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import os
+import re
+import shutil
+import tempfile
+import threading
 
 import h5py
 import numpy as np
@@ -36,6 +41,7 @@ from lftomo.runner import (
 	run_reconstruction,
 )
 from lftomo.util.window import TomoWindow
+from tests.pipeline.test_directional_streaming import directional_scan  # noqa: F401
 from tests.pipeline.test_execution_telemetry import _time_lines
 from tests.pipeline.test_streaming import _prefer_theta
 
@@ -571,6 +577,250 @@ def test_shared_memory_preflight_does_not_assume_linux_mount_on_other_platforms(
 		raise AssertionError("/dev/shm is Linux-specific")
 	monkeypatch.setattr(mem_module.os, "statvfs", unexpected_probe)
 	mem_module.SharedNPManager.check_capacity(1)
+
+
+def _shm_preflight(monkeypatch):
+	"""Record each checked peak; set ``room["available"]`` to fake free /dev/shm bytes."""
+
+	import lftomo.runner as runner_module
+	import lftomo.util.mem as mem_module
+
+	peaks, room = [], {"available": None}
+	monkeypatch.setattr(mem_module, "platform", "linux")
+	statvfs = mem_module.os.statvfs
+
+	def space(path):
+		if path != "/dev/shm" or room["available"] is None:
+			return statvfs(path)
+		return SimpleNamespace(f_bavail=room["available"], f_frsize=1)
+	monkeypatch.setattr(mem_module.os, "statvfs", space)
+	check_capacity = runner_module.SharedNPManager.check_capacity
+
+	def record_capacity(peak):
+		peaks.append(peak)
+		check_capacity(peak)
+
+	monkeypatch.setattr(runner_module.SharedNPManager, "check_capacity", staticmethod(record_capacity))
+	return peaks, room
+
+
+def _peak_parts(message):
+	"""Byte counts that a shared-memory error names as parts of its peak."""
+
+	patterns = {
+		"planned": "of planned shared buffers",
+		"overlap": "that overlapping windows keep live",
+		"intermediate": "of intermediate files",
+		"retained": "of them retained by earlier candidates",
+	}
+	return {
+		key: int(match.group(1)) for key, pattern in patterns.items()
+		if (match := re.search(rf"(\d+) bytes \([\d.]+ MiB\) {pattern}", message))
+	}
+
+
+def _skip_if_tmp_path_shares_dev_shm(tmp_path):
+	if not Path("/dev/shm").is_dir():
+		pytest.skip("intermediates share capacity only with a Linux /dev/shm")
+	if os.stat(tmp_path).st_dev == os.stat("/dev/shm").st_dev:
+		pytest.skip("the comparison root under tmp_path must not be on the /dev/shm filesystem")
+
+
+class _SequencedThread:
+	"""A reconstruction thread that runs when started, or only when joined, as ``order`` says."""
+
+	def __init__(self, order, *, target, **_options):
+		self.order, self.target, self.pending = order, target, True
+
+	def start(self):
+		if self.order and self.order.pop(0) == "start":
+			self.join()
+
+	def join(self, timeout=None):
+		if self.pending:
+			self.pending = False
+			self.target()
+
+
+_NEGATIVE_LOG = {"kind": "phase", "algorithm": "negative_log"}
+_PAGANIN_SWEEP = {"kind": "phase", "algorithm": "paganin", "sweep": {
+	"kind": "list", "params": {"slope": [1e-10, 2e-10]},
+}}
+
+
+def _reconstruct_and_write(path, phase):
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		phase,
+		{"kind": "recon", "algorithm": "gridrec", "params": {"center": 7.5, "ncore": 1}},
+		{"kind": "write", "algorithm": "tiff_slices"},
+	]})
+	return path
+
+
+def test_shared_memory_preflight_names_overlapping_windows_and_intermediates_on_dev_shm(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	_skip_if_tmp_path_shares_dev_shm(tmp_path)
+	_prefer_theta(monkeypatch, PaganinFilterStage)
+	import lftomo.runner as runner_module
+	from lftomo.pipeline import WindowConfig
+
+	peaks, room = _shm_preflight(monkeypatch)
+
+	class ReachedManager(Exception):
+		pass
+
+	def stop_before_manager(_context):
+		raise ReachedManager
+
+	monkeypatch.setattr(runner_module.PipelineRunContext, "__enter__", stop_before_manager)
+
+	def preflight(phase, root, available):
+		room["available"] = available
+		peaks.clear()
+		with pytest.raises((MemoryError, ReachedManager)) as raised:
+			run_reconstruction(
+				_reconstruct_and_write(tmp_path / "pipeline.yaml", phase), directional_scan,
+				window_config=WindowConfig(
+					rows=4, theta=4, intermediate_root=root, retain_intermediates=True,
+				),
+			)
+		return tuple(peaks), raised.value
+
+	# One sweep of row windows: the next window allocates while one reconstructs.
+	(peak,), _ = preflight(_NEGATIVE_LOG, tmp_path, 2**62)
+	_, error = preflight(_NEGATIVE_LOG, tmp_path, peak - 1)
+	assert isinstance(error, MemoryError)
+	parts = _peak_parts(str(error))
+	assert parts.keys() == {"planned", "overlap"}
+	assert parts["planned"] + parts["overlap"] == peak
+
+	# Two candidates whose phase sweep publishes intermediates, both retained.
+	# The root on /dev/shm is never created: planning stops before the manager.
+	elsewhere = tmp_path / "intermediates"
+	on_shm = Path("/dev/shm") / f"lftomo-test-{tmp_path.name}" / "intermediates"
+	planned, _ = preflight(_PAGANIN_SWEEP, elsewhere, 2**62)
+	shared, _ = preflight(_PAGANIN_SWEEP, on_shm, 2**62)
+	files = shared[0] - planned[0]
+	assert files > 0
+	# The second candidate's files coexist with the first candidate's.
+	assert shared[1] - planned[1] == 2 * files
+	_, error = preflight(_PAGANIN_SWEEP, on_shm, shared[0] - 1)
+	assert isinstance(error, MemoryError)
+	assert _peak_parts(str(error)) == {"planned": planned[0], "intermediate": files}
+	assert str(on_shm) in str(error)
+	_, error = preflight(_PAGANIN_SWEEP, on_shm, shared[0])
+	assert isinstance(error, MemoryError)
+	assert _peak_parts(str(error)) == {
+		"planned": planned[1], "intermediate": 2 * files, "retained": files,
+	}
+	# Elsewhere, the same free /dev/shm space fits both candidates.
+	assert isinstance(preflight(_PAGANIN_SWEEP, elsewhere, planned[1])[1], ReachedManager)
+	assert isinstance(preflight(_PAGANIN_SWEEP, on_shm, planned[1])[1], MemoryError)
+
+
+def test_shared_memory_preflight_counts_a_custom_executor_plan_once(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	peaks, _room = _shm_preflight(monkeypatch)
+	plans = []
+
+	def executor(state, _stages, _configs, plan):
+		plans.append(plan)
+		return state
+
+	# Without buffer reuse, a replayed center prepass would add its buffers again.
+	write_yaml(tmp_path / "pipeline.yaml", {"process_workers": 1, "buffer_aliasing": False, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		_NEGATIVE_LOG,
+		{"kind": "center", "algorithm": "vo", "params": {"smin": -2, "smax": 2}},
+		{"kind": "recon", "algorithm": "gridrec", "params": {"ncore": 1}},
+	]})
+	run_reconstruction(tmp_path / "pipeline.yaml", directional_scan, state_executor=executor)
+	# A custom executor runs the whole selection once, with no center prepass.
+	assert peaks == [plans[0].shared_memory_peak_bytes]
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("order", [None, ("start", "join", "join", "join")])
+def test_shared_memory_preflight_covers_the_buffers_of_overlapping_windows(
+	tmp_path, monkeypatch, directional_scan, order,  # noqa: F811
+):
+	import lftomo.runner as runner_module
+	from lftomo.pipeline import WindowConfig
+
+	if order is not None:
+		# Window 0 reconstructs before window 1 gathers; each later window only
+		# after the next one has gathered and filtered. The two threads race,
+		# so the check must cover every order, not one taken by all windows.
+		pending = list(order)
+		monkeypatch.setattr(runner_module, "threading", SimpleNamespace(
+			Thread=lambda **options: _SequencedThread(pending, **options), Event=threading.Event,
+		))
+	peaks, room = _shm_preflight(monkeypatch)
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", _NEGATIVE_LOG)
+	result, = run_reconstruction(
+		pipeline, directional_scan, tmp_path / "out", window_config=WindowConfig(rows=4),
+	)
+	peak, = peaks
+	measured = result.artifacts["measured_shared_memory_bytes"]
+	assert measured <= peak
+	room["available"] = peak - 1
+	with pytest.raises(MemoryError) as error:
+		run_reconstruction(
+			pipeline, directional_scan, tmp_path / "again", window_config=WindowConfig(rows=4),
+		)
+	# The run allocated more than its window plans alone.
+	assert _peak_parts(str(error.value))["planned"] < measured
+
+
+@pytest.mark.system
+def test_shared_memory_preflight_counts_the_intermediate_files_on_dev_shm(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	_skip_if_tmp_path_shares_dev_shm(tmp_path)
+	_prefer_theta(monkeypatch, PaganinFilterStage)
+	import lftomo.runner as runner_module
+	from lftomo.pipeline import WindowConfig
+
+	peaks, _room = _shm_preflight(monkeypatch)
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", _PAGANIN_SWEEP)
+	directory = Path(tempfile.mkdtemp(prefix="lftomo-test-", dir="/dev/shm"))
+	try:
+		results = run_reconstruction(
+			pipeline, directional_scan, tmp_path / "out", window_config=WindowConfig(
+				rows=4, theta=4, intermediate_root=directory / "nested", retain_intermediates=True,
+			),
+		)
+		files = [
+			sum(Path(item["path"]).stat().st_size for item in result.artifacts["intermediates"])
+			for result in results
+		]
+	finally:
+		shutil.rmtree(directory, ignore_errors=True)
+	on_shm = list(peaks)
+	peaks.clear()
+
+	def stop_before_manager(_context):
+		raise RuntimeError("planned")
+
+	monkeypatch.setattr(runner_module.PipelineRunContext, "__enter__", stop_before_manager)
+	with pytest.raises(RuntimeError, match="planned"):
+		run_reconstruction(pipeline, directional_scan, window_config=WindowConfig(
+			rows=4, theta=4, intermediate_root=tmp_path / "nested", retain_intermediates=True,
+		))
+	assert len(files) == len(on_shm) == len(peaks) == 2 and files[0] > 0
+	assert on_shm[0] - peaks[0] == files[0]
+	assert on_shm[1] - peaks[1] == files[0] + files[1]
+	for result, peak in zip(results, peaks, strict=True):
+		assert result.artifacts["measured_shared_memory_bytes"] <= peak
 
 
 def test_external_bundle_overrides_hdf5_and_reads_only_y_window(tmp_path):

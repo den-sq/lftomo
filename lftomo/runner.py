@@ -57,7 +57,9 @@ from lftomo.pipeline import (
 from lftomo.pipeline.core import _log_time
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
-from lftomo.pipeline.planning import PipelinePlan, reserve_streaming_buffers, stage_output_spec
+from lftomo.pipeline.planning import (
+	PipelinePlan, _overlapped_streaming_peak, reserve_streaming_buffers, stage_output_spec,
+)
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
 from lftomo.pipeline.validation import _fused_reconstruction_start
@@ -474,6 +476,28 @@ def _center_prepass_stop(stages: list[Stage]) -> int | None:
 	), default=None)
 
 
+def _window_phases(stages: list[Stage]) -> tuple[int, int | None, bool]:
+	"""Where a window's writers and reconstruction phase start, and if the phase is fused.
+
+	Writers start at the first ``write.`` Stage. The reconstruction phase, which
+	a final-sweep window runs in a thread, starts at the first ``recon.`` Stage
+	before them, or earlier at a CUDA span that ends in it.
+	"""
+
+	writer_start = next((
+		index for index, stage in enumerate(stages) if stage.name.startswith("write.")
+	), len(stages))
+	reconstruction_start = next((
+		index for index, stage in enumerate(stages[:writer_start])
+		if stage.name.startswith("recon.")
+	), None)
+	if reconstruction_start is None:
+		return writer_start, None, False
+	# A device span that ends in the reconstruction runs with it.
+	span_start = _fused_reconstruction_start(stages[:writer_start], reconstruction_start)
+	return writer_start, span_start, span_start < reconstruction_start
+
+
 def _detached_artifact(value: Any) -> Any:
 	if isinstance(value, ManagedBuffer):
 		return buffer_view(value).copy()
@@ -613,6 +637,8 @@ def _run_streaming_pipeline(
 		# reuse it only afterwards. With ``writing``, the newest window may keep
 		# writing if it writes after its reconstruction (``reconstructed``):
 		# wait only for that reconstruction, so the next one can start.
+		# planning._overlapped_streaming_peak replays this retirement order
+		# for the shared-memory check; change both together.
 		while pending:
 			thread, outcome, reconstructed, window, center_artifacts = pending[0]
 			if writing and len(pending) == 1 and reconstructed is not None:
@@ -693,10 +719,7 @@ def _run_streaming_pipeline(
 				else stage
 				for stage in window_stages
 			]
-		writer_start = next((
-			index for index, stage in enumerate(window_stages)
-			if stage.name.startswith("write.")
-		), len(window_stages))
+		writer_start, reconstruction_start, fused = _window_phases(window_stages)
 		compute_stages = window_stages[:writer_start]
 		writer_stages = window_stages[writer_start:]
 		writer = Pipeline(
@@ -716,15 +739,6 @@ def _run_streaming_pipeline(
 			return writer.run(state)
 
 		state = initial_state(window_initial)
-		reconstruction_start = next((
-			stage_index for stage_index, stage in enumerate(compute_stages)
-			if stage.name.startswith("recon.")
-		), None)
-		fused = False
-		if reconstruction_start is not None:
-			# A device span that ends in the reconstruction runs with it.
-			span_start = _fused_reconstruction_start(compute_stages, reconstruction_start)
-			fused, reconstruction_start = span_start < reconstruction_start, span_start
 		if reconstruction_start is None:
 			settle_pending()
 			compute = _planned_pipeline(
@@ -890,11 +904,10 @@ def _run_directional_pipeline(
 	return artifacts
 
 
-def _plan_intermediate_storage(
+def _intermediate_boundaries(
 	segments: tuple[StreamingSegment, ...], buffer_plans: tuple[PipelinePlan, ...],
-	root: Path,
-) -> dict[str, Any]:
-	"""Report coexisting NPY bytes and advisory free space before execution."""
+) -> list[dict[str, int]]:
+	"""The NPY file each direction change publishes, with its estimated bytes."""
 
 	boundaries = []
 	for index, (segment, plan) in enumerate(zip(segments[:-1], buffer_plans[:-1], strict=True)):
@@ -905,6 +918,24 @@ def _plan_intermediate_storage(
 			"payload_bytes": shape.nbytes(output.dtype),
 			"estimated_file_bytes": FileBackedNPArray.estimated_file_bytes(shape, output.dtype),
 		})
+	return boundaries
+
+
+def _existing_ancestor(path: Path) -> Path:
+	"""Nearest existing directory, which names the filesystem of a root created lazily."""
+
+	while not path.exists() and path != path.parent:
+		path = path.parent
+	return path
+
+
+def _plan_intermediate_storage(
+	segments: tuple[StreamingSegment, ...], buffer_plans: tuple[PipelinePlan, ...],
+	root: Path,
+) -> dict[str, Any]:
+	"""Report coexisting NPY bytes and advisory free space before execution."""
+
+	boundaries = _intermediate_boundaries(segments, buffer_plans)
 	# Completed boundaries remain present until the run context exits, even
 	# after their mappings close. Retention changes cleanup, not this peak.
 	peak_bytes = sum(boundary["estimated_file_bytes"] for boundary in boundaries)
@@ -922,13 +953,9 @@ def _plan_intermediate_storage(
 		f"peak coexisting bytes={peak_bytes} (including NPY headers)",
 		LOG.INFO, out=sys.stderr,
 	)
-	# A configured root may be created lazily at first publication. Its nearest
-	# existing ancestor identifies the filesystem without creating directories.
+	# A configured root may be created lazily at first publication.
 	try:
-		capacity_root = root
-		while not capacity_root.exists() and capacity_root != capacity_root.parent:
-			capacity_root = capacity_root.parent
-		available = shutil.disk_usage(capacity_root).free
+		available = shutil.disk_usage(_existing_ancestor(root)).free
 	except OSError as error:
 		log.write(
 			"Intermediate storage", f"Cannot inspect free space for {root}: {error}; proceeding.",
@@ -945,6 +972,71 @@ def _plan_intermediate_storage(
 				LOG.WARN, out=sys.stderr,
 			)
 	return result
+
+
+def _check_shared_memory(
+	stages: list[Stage], segments: tuple[StreamingSegment, ...],
+	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
+	whole_selection: bool, retained_bytes: int,
+) -> int:
+	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
+
+	The manager keeps every shared segment until the run ends, so the peak is
+	the replay of all sweeps, plus what overlapping windows of the final sweep
+	keep live. A custom executor's whole selection has no center prepass and
+	no overlap. Intermediate files on the same tmpfs also remain until the run
+	ends, as do the ``retained_bytes`` of earlier candidates. Return the
+	intermediate bytes retained on it after this run.
+	"""
+
+	window_counts = tuple(len(segment.dataset.frange) for segment in segments)
+	prepass_stops = tuple(
+		None if whole_selection else _center_prepass_stop(stages[segment.start:segment.stop])
+		for segment in segments
+	)
+	planned = reserve_streaming_buffers(
+		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
+	)
+	_writer_start, phase_start, fused = _window_phases(stages[segments[-1].start:segments[-1].stop])
+	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
+		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
+		phase=(phase_start, fused),
+	) - planned)
+	intermediate = 0
+	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
+	boundaries = _intermediate_boundaries(segments, buffer_plans)
+	if boundaries:
+		try:
+			if os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev:
+				intermediate = sum(boundary["estimated_file_bytes"] for boundary in boundaries)
+		except OSError as error:
+			log.write(
+				"Shared memory",
+				f"Cannot compare the filesystem of {root} with /dev/shm: {error}; "
+				"intermediate files are left out of the shared-memory peak.",
+				LOG.WARN, out=sys.stderr,
+			)
+	try:
+		SharedNPManager.check_capacity(planned + overlap + intermediate + retained_bytes)
+	except MemoryError as error:
+		def amount(count):
+			return f"{count} bytes ({count / 1024**2:.1f} MiB)"
+
+		parts = [f"{amount(planned)} of planned shared buffers"]
+		if overlap:
+			parts.append(f"{amount(overlap)} that overlapping windows keep live")
+		files = intermediate + retained_bytes
+		if files:
+			parts.append(
+				f"{amount(files)} of intermediate files under {root}"
+				+ (f", {amount(retained_bytes)} of them retained by earlier candidates" if retained_bytes else "")
+			)
+		raise MemoryError(f"{error}. The peak is {' + '.join(parts)}" + (
+			". The intermediate files are on the /dev/shm filesystem, and smaller windows do not "
+			"reduce them: put --intermediate-root on another filesystem or narrow the "
+			"y_start/y_stop selection" if files else ""
+		)) from None
+	return retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes
 
 
 def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
@@ -1009,6 +1101,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			"or raise the configured limit explicitly"
 		)
 	prepared = []
+	# Intermediate bytes that earlier candidates retain on /dev/shm.
+	retained = 0
 	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
 		resolution = resolve_calibration(
 			run_scan,
@@ -1092,16 +1186,9 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 					)
 			buffer_plans.append(plan)
 			resolved_segments.append(replace(segment, dataset=dataset))
-		SharedNPManager.check_capacity(
-			buffer_plans[0].shared_memory_peak_bytes if len(buffer_plans) == 1
-			else reserve_streaming_buffers(
-				buffer_plans,
-				window_counts=tuple(len(segment.dataset.frange) for segment in resolved_segments),
-				prepass_stops=tuple(
-					_center_prepass_stop(stages[segment.start:segment.stop])
-					for segment in resolved_segments
-				),
-			),
+		retained = _check_shared_memory(
+			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
+			whole_selection=whole_selection, retained_bytes=retained,
 		)
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,
