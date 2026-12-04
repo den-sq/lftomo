@@ -42,7 +42,7 @@ class ZingerFilterStage(ProjectionStage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		contract = replace(cls.contract, mutates_input=params.enabled,
+		contract = replace(cls.contract, mutates_input=params.enabled, no_op=not params.enabled,
 			required_pad=cls.contract.required_pad if params.enabled else PadRequirement())
 		if not params.enabled or params.device == "cpu":
 			return contract
@@ -145,12 +145,14 @@ class BilateralFilterStage(ProjectionStage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
+		# A disabled filter returns each projection unchanged and reads no context.
 		return replace(
 			cls.contract,
 			mutates_input=params.enabled,
+			no_op=not params.enabled,
 			required_pad=PadRequirement(
 				fixed=Proj(Y=params.diameter // 2, X=params.diameter // 2),
-			),
+			) if params.enabled else PadRequirement(),
 		)
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:

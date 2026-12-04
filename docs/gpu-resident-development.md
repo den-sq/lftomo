@@ -140,8 +140,10 @@ GPU access. Validation-only tests also run without CUDA hardware.
 
 The beam model accepts measured pre/post gains and darks. See the endpoint
 contract in [calibration bundles](calibration-bundles.md). When an enabled
-CUDA alpha Paganin filter immediately precedes an enabled negative-log stage,
-the planner selects one `CUDA_PROJECTION` segment. The storage backend leases
+CUDA alpha Paganin filter precedes an enabled negative-log stage, the planner
+selects one `CUDA_PROJECTION` segment. Only
+[stages that change nothing](api-pipeline.md#stages-that-change-nothing), such
+as a disabled negative log, may stand between them. The storage backend leases
 one coordinator-local padded projection for the segment. The filter writes
 the working dtype into this allocation and negative log consumes that view.
 The point operation honors the configured clipping and sign. Only the
@@ -178,9 +180,12 @@ displacement. Interpolation uses OpenCV's cubic kernel (`a = -0.75`) and
 repeats the physical detector edge. Generated rows and columns in the write
 region are copies of the corrected detector edge. Zero coefficients or
 `enabled: false` leave the data unchanged on any backend. Such a stage, like
-skew at zero degrees, requires no GPU even with `device: cuda`. It runs as a
-CPU no-op between, not inside, CUDA projection spans, so CUDA stages on either
-side of it form two spans, each with its own upload and download.
+skew at zero degrees, requires no GPU even with `device: cuda`. It
+[changes nothing](api-pipeline.md#stages-that-change-nothing), so it is
+validated and planned but not executed. CUDA stages on either side of it form
+one span with one upload and one download. The same holds for a disabled zinger,
+skew or Paganin with `device: cuda`. Their CUDA kernels do not check `enabled`,
+but the kernel of a stage that changes nothing is never bound.
 
 The CPU stage remaps each written row with `cv2.remap` into a per-worker row
 and copies it back in place. OpenCV's x map (the physical source column of
@@ -246,7 +251,9 @@ come from the projection's index in the physical Theta range.
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages accept `device: cuda`.
-Adjacent enabled CUDA Vo stages use a `CUDA_SINOGRAM` span. The coordinator
+Adjacent enabled CUDA Vo stages use a `CUDA_SINOGRAM` span; only
+[stages that change nothing](api-pipeline.md#stages-that-change-nothing) may
+stand between them. The coordinator
 uploads each assigned detector row once, applies the authored sequence on
 device, and downloads the corrected row. The same bounded-work declarations
 used for the CPU path supply the logical work planes. Their CUDA leases are
@@ -292,8 +299,10 @@ artifact and run first, so they do not break it. The span reconstructs each
 slice pair from the device rows: a device copy fills Gridrec's `(Theta, 2, X)`
 band with the pair's input columns, and only the reconstructed planes return
 to the host. Any other Stage between them, or a CPU Vo Stage, ends the span as
-before. The runner starts a window's reconstruction phase (its background
-recon-and-write thread) at the first Stage of such a span, so the next
+before; a Stage that changes nothing does not, so the span and its fused
+reconstruction are the same as without it. The runner starts a window's
+reconstruction phase (its background recon-and-write thread) at the first
+Stage of such a span, so the next
 window's gather overlaps the whole span. The next window's Vo no longer
 overlaps this window's writer; instead the writer overlaps the next window's
 span: the next span waits only for this window's reconstruction, and windows

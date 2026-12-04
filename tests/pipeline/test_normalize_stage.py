@@ -21,6 +21,7 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.planning import ExecutionKind
 from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, TIFFStackReadStage, ZingerFilterStage
+from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.stages.normalize import TaperBlendedNormalizeStage, ThetaSwitchNormalizeStage, WeightedNormalizeStage
 from lftomo.prep.flat import weighted_normalize
 from lftomo.util.mem import SharedNPArray
@@ -380,3 +381,68 @@ def test_cuda_weighted_zinger_phase_log_chain_matches_cpu(layout, tail):
 	assert len(outputs[True]) == len(outputs[False]) == 3
 	for actual, expected in zip(outputs[True], outputs[False]):
 		np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-7)
+
+
+# Stages that change nothing; the zinger and Paganin CUDA kernels would change the data if they ran.
+_CHANGES_NOTHING = {
+	"disabled-zinger": lambda: ZingerFilterStage(enabled=False, device="cuda"),
+	"zero-distortion": lambda: create_stage(StageConfig(kind="geometry", algorithm="detector_distortion", params={
+		"center_px": 14.5, "coefficients": [0, 0, 0], "device": "cuda",
+	})),
+	"disabled-paganin": lambda: PaganinFilterStage(alpha=0.5, enabled=False, device="cuda"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("changes_nothing", _CHANGES_NOTHING.values(), ids=_CHANGES_NOTHING.keys())
+def test_a_stage_that_changes_nothing_after_a_cuda_normalizer_stays_in_its_span(layout, changes_nothing):
+	pytest.importorskip("cupy")
+	physical = ProjOrder(Theta=5, Y=36, X=30)
+	flats, raw = _detector_counts(np.random.default_rng(805), physical)
+	scan = _scan(flats, rows=physical.Y, columns=physical.X, projections=physical.Theta)
+
+	def stages(*middle):
+		return [
+			WeightedNormalizeStage(device="cuda"), *middle, ZingerFilterStage(device="cuda"),
+			PaganinFilterStage(alpha=0.5, device="cuda"), NegativeLogStage(),
+		]
+
+	without, actual = stages(), stages(changes_nothing())
+	dataset = resolve_streaming_plan(without, scan, WindowConfig(rows=12))
+	resolve_streaming_plan(actual, scan, WindowConfig(rows=12))
+	outputs = {}
+	with PipelineRunContext(max_workers=2) as context:
+		# Top-edge, interior and bottom-edge windows with phase context.
+		for window in dataset:
+			held = [
+				np.clip(np.fromiter(window.with_pad().int_iter(axis), dtype=np.intp), 0, getattr(physical, axis) - 1)
+				for axis in ("Y", "X")
+			]
+			values = raw[:, held[0][:, None], held[1]]
+			values = values if layout is ProjOrder else values.transpose(1, 0, 2)
+			for members in (without, actual):
+				buffer = context.storage.allocate(layout(*values.shape), values.dtype, role="raw_staging")
+				buffer.array()[...] = values
+				events = []
+				result = Pipeline(
+					members, backend=Backend(name="numpy", supports_gpu=True), initial_layout=layout,
+					initial_domain=DataDomain.RAW, execution_observer=events.append,
+				).run(PipelineState(
+					buffer, scan, Recon(pipeline=[StageConfig(kind="normalize")]),
+					dataset=dataset, source_window=window, domain=DataDomain.RAW,
+					storage=context.storage, executor=context.executor,
+				))
+				outputs.setdefault(members is actual, []).append(np.asarray(result.working_array).copy())
+				spans = [event for event in events if event.phase.name == "COMPLETED"]
+				assert [(span.span.kind, tuple(member.index for member in span.span.members)) for span in spans] == [
+					(ExecutionKind.CUDA_PROJECTION, (0, 1, 2, 3) if members is without else (0, 2, 3, 4)),
+				]
+				# Raw counts go up once; the final work-dtype projection comes down once.
+				assert {r.metric: r.value for r in spans[0].resource_observations} == {
+					"host_to_device": values.nbytes, "device_to_host": values.size * np.dtype(np.float32).itemsize,
+				}
+
+	assert len(outputs[True]) == len(outputs[False]) == 3
+	for actual_output, expected in zip(outputs[True], outputs[False]):
+		np.testing.assert_array_equal(actual_output, expected)

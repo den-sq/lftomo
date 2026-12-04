@@ -76,7 +76,11 @@ class PlanStep:
 
 @dataclass(frozen=True)
 class PlanSegment:
-	"""Adjacent Stages sharing one execution strategy."""
+	"""Adjacent Stages sharing one execution strategy.
+
+	``start`` and ``stop`` may cover Stages whose contract is ``no_op``; they
+	do not run, and ``stage_names`` lists only the Stages that do.
+	"""
 
 	start: int
 	stop: int

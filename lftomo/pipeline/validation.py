@@ -87,28 +87,41 @@ def _cuda_projection_source(stage: Stage) -> bool:
 	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "run_projections", None))
 
 
+def _executed(stages: Sequence[Stage], index: int) -> int:
+	"""First position from ``index`` whose Stage runs; execution skips no-op Stages."""
+	while index < len(stages) and stages[index].contract.no_op:
+		index += 1
+	return index
+
+
+def _executed_names(stages: Sequence[Stage], start: int, stop: int) -> tuple[str, ...]:
+	return tuple(stage.name for stage in stages[start:stop] if not stage.contract.no_op)
+
+
 def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
 	"""Exclusive stop of the ``CUDA_SINOGRAM`` span starting at ``index``, if one starts there.
 
 	Consecutive CUDA Vo Stages form the span. A following ``recon.gridrec_cuda``
 	joins it and reconstructs from the device rows; manual centers between them
-	only supply the center artifact, so they do not break it.
+	only supply the center artifact, and no-op Stages do not run, so neither
+	breaks it.
 	"""
 	from lftomo.pipeline.stages.center import ManualCenterStage
 	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
 	from lftomo.pipeline.stages.stripe import _VoStage
 
 	def cuda_vo(position):
-		return isinstance(stages[position], _VoStage) and stages[position].params.device == "cuda"
+		return (position < len(stages) and isinstance(stages[position], _VoStage)
+			and stages[position].params.device == "cuda")
 
 	if not cuda_vo(index):
 		return None
 	stop = index + 1
-	while stop < len(stages) and cuda_vo(stop):
-		stop += 1
-	tail = stop
+	while cuda_vo(_executed(stages, stop)):
+		stop = _executed(stages, stop) + 1
+	tail = _executed(stages, stop)
 	while tail < len(stages) and type(stages[tail]) is ManualCenterStage:
-		tail += 1
+		tail = _executed(stages, tail + 1)
 	return tail + 1 if tail < len(stages) and type(stages[tail]) is GridrecCudaStage else stop
 
 
@@ -299,6 +312,10 @@ def validate_pipeline(
 			)
 
 		step_warnings: list[str] = []
+		if contract.no_op:
+			message = f"{stage_name} changes nothing as configured; it is planned but not executed"
+			step_warnings.append(message)
+			warnings.append(message)
 		preferred = contract.preferred_layout
 		if input_layout is not None and preferred is not None and input_layout is not preferred:
 			message = (
@@ -389,26 +406,33 @@ def validate_pipeline(
 		stage = stages[index]
 		step = steps[index]
 		contract = stage.contract
+		# A no-op Stage gets no segment of its own, and spans are planned as if
+		# it were absent: one may cover its position without running it.
+		if contract.no_op:
+			index += 1
+			continue
 		# CUDA projection kernels consume their own canonical read extent on
-		# the same lease, which a CUDA normalizer can produce. An enabled point
-		# log can terminate that sequence.
+		# the same lease, which a CUDA normalizer can produce. A point log can
+		# terminate that sequence.
+		following = _executed(stages, index + 1)
 		if (_cuda_projection_kernel(stage) or (
 			_cuda_projection_source(stage)
-			and index + 1 < len(stages) and _cuda_projection_kernel(stages[index + 1])
+			and following < len(stages) and _cuda_projection_kernel(stages[following])
 		)):
 			stop = index + 1
-			while stop < len(stages) and _cuda_projection_kernel(stages[stop]):
-				stop += 1
-			if stop < len(stages) and type(stages[stop]) is NegativeLogStage and stages[stop].params.enabled:
-				stop += 1
+			while (following := _executed(stages, stop)) < len(stages) and _cuda_projection_kernel(stages[following]):
+				stop = following + 1
+			following = _executed(stages, stop)
+			if following < len(stages) and type(stages[following]) is NegativeLogStage:
+				stop = following + 1
 			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_PROJECTION,
-				tuple(item.name for item in stages[index:stop])))
+				_executed_names(stages, index, stop)))
 			index = stop
 			continue
 		stop = _cuda_sinogram_stop(stages, index)
 		if stop is not None:
 			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_SINOGRAM,
-				tuple(item.name for item in stages[index:stop])))
+				_executed_names(stages, index, stop)))
 			index = stop
 			continue
 		bounded = (
@@ -429,9 +453,9 @@ def validate_pipeline(
 			index += 1
 			continue
 		stop = index + 1
-		while stop < len(stages):
-			next_stage = stages[stop]
-			next_step = steps[stop]
+		while (following := _executed(stages, stop)) < len(stages):
+			next_stage = stages[following]
+			next_step = steps[following]
 			next_contract = next_stage.contract
 			if not (
 				not (isinstance(next_stage, _VoStage) and next_stage.params.device == "cuda")
@@ -445,10 +469,10 @@ def validate_pipeline(
 				and callable(getattr(next_stage, "run_sinogram", None))
 			):
 				break
-			stop += 1
+			stop = following + 1
 		segments.append(PlanSegment(
 			start=index, stop=stop, kind=ExecutionKind.BOUNDED_SINOGRAM,
-			stage_names=tuple(item.name for item in stages[index:stop]),
+			stage_names=_executed_names(stages, index, stop),
 		))
 		index = stop
 
