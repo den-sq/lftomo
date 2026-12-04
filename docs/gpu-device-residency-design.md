@@ -53,10 +53,10 @@ changes to scientific semantics.
 - `StorageBackend` allocates device `ManagedBuffer`s for planned handoffs;
   `TypedBuffer` carries the location so execution reads it from the buffer.
 - A new planner input: a VRAM budget. (There is no `/dev/shm` budget today:
-  windows come from `WindowConfig`, and intermediate-storage planning only
-  reports.) The estimate must include the CUDA context, the WDDM reservation
-  on WSL2, the cuFFT plan cache, pool fragmentation, halos, double buffers and
-  external workspaces (below).
+  windows come from `WindowConfig`, and the shared-memory capacity check only
+  refuses a run that does not fit.) The estimate must include the CUDA context,
+  the WDDM reservation on WSL2, the cuFFT plan cache, pool fragmentation, halos,
+  double buffers and external workspaces (below).
 - A device buffer reaching a host-only stage is a planning error; staging is
   explicit in the plan.
 - The same accounting is needed for host tmpfs. With `--intermediate-root`
@@ -66,6 +66,10 @@ changes to scientific semantics.
   of working buffers exceeded the 71 GB `/dev/shm` and the run died with
   SIGBUS part-way through the projection phase (the report had said 54.7 GB
   peak).
+  The shared-memory capacity check now adds an intermediate on that tmpfs,
+  and the windows the final sweep overlaps, to its peak and refuses such a run
+  before it starts. Page-locked staging and device memory are left to the
+  location-aware schedule of decision 5.
 
 ### 2. Device-in/device-out kernels and cross-kind fusion
 

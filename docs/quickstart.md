@@ -192,9 +192,12 @@ for the return value and the optional controls.
   arrays in POSIX shared memory (`/dev/shm`) and checks their planned peak against
   the free space before reading projections. Containers often limit it. Docker's
   default of 64 MB may hold only one row of a large scan. The required capacity
-  also depends on the phase batch and selected detector extent. Raise the limit
-  (for Docker, `--shm-size`) or reduce the working set with `--window-rows`,
-  `--window-theta`, or the `y_start`/`y_stop` source selection.
+  also depends on the phase batch and selected detector extent. With
+  `--intermediate-root` on `/dev/shm`, the peak also includes the intermediate
+  files of direction changes, which smaller windows do not reduce; the message
+  lists what made up the peak. Raise the limit (for Docker, `--shm-size`), move
+  `--intermediate-root` to another filesystem, or reduce the working set with
+  `--window-rows`, `--window-theta`, or the `y_start`/`y_stop` source selection.
 - **`Bus error`, `BrokenProcessPool`, or a worker dies with no traceback.** Usually
   the same shortage, in memory the check doesn't count. Vo stripe Stages
   (`stripe.vo_*`, used by `r254-canonical` and `recon-minimal-canonical`) allocate
