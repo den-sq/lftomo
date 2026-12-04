@@ -1127,3 +1127,216 @@ def test_plain_runner_executes_algorithm_candidates_with_stable_outputs(tmp_path
 			for stage in result.resolved_recon["pipeline"]
 		)
 	assert Recon.model_validate(results[0].resolved_recon)
+
+
+@pytest.fixture
+def tiff_stack_scan(tmp_path):
+	"""The directional phantom as a stack of TIFF files with four legacy flat-field maps."""
+
+	from tests.fixtures.tier1 import flat_dark_frames, projection_stack
+
+	size, theta, columns = 16, 13, 15
+	flats, darks = flat_dark_frames(size=size, n_flats=2, gain=10000, dark_level=20)
+	transmission = np.exp(-0.7 * projection_stack(size=size, n_projections=theta))
+	projections = np.rint(darks[0] + transmission * (flats[0] - darks[0]))[..., :columns].astype(np.uint16)
+	folder = tmp_path / "tiff_projections"
+	folder.mkdir()
+	for index, image in enumerate(projections):
+		tf.imwrite(folder / f"proj_{index:03d}.tif", image, rowsperstrip=3)
+	maps = []
+	for name, values in (("pre_gain", flats[0]), ("post_gain", flats[1]), ("pre_dark", darks[0]), ("post_dark", darks[1])):
+		tf.imwrite(tmp_path / f"{name}.tif", values[:, :columns].astype(np.float32))
+		maps.append(str(tmp_path / f"{name}.tif"))
+	scan_path = tmp_path / "tiff_scan.yaml"
+	write_yaml(scan_path, {
+		"energy_keV": 20, "pixel_size_um": 1, "ssd_cm": 10, "n_projections": theta, "degrees_per_fov": 180,
+		"detector": {"pixel_size_um": 1, "rows": size, "columns": columns},
+		"acquisition": {"n_projections": theta, "rotation_end_deg": 180},
+		"projections": {"format": "tiff_stack", "path": str(folder), "pattern": "proj_*.tif"},
+		"metadata": {"flat_fields": maps},
+	})
+	return scan_path
+
+
+def _cuda_projection_pipeline(path, *, device="cuda", order="projection", workers=1, reconstruct=True):
+	"""Read a TIFF stack, then a CUDA projection span; optionally reconstruct and write each slice."""
+
+	write_yaml(path, {"process_workers": workers, "pipeline": [
+		{"kind": "read", "algorithm": "tiff_stack", "params": {"order": order}},
+		{"kind": "normalize", "algorithm": "weighted", "params": {"device": device}},
+		{"kind": "filter", "algorithm": "zinger", "params": {"device": device}},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": {
+			"alpha": 0.5, "device": device, "precision": "float64",
+		}},
+		{"kind": "phase", "algorithm": "negative_log"},
+		*([
+			{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3}},
+			{"kind": "recon", "algorithm": "gridrec", "params": {"center": 7.5, "ncore": 1}},
+			{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+		] if reconstruct else []),
+	]})
+	return path
+
+
+def _reads_at_spans(monkeypatch, fail_at=None):
+	"""Record, as each CUDA projection span starts, how many window reads have allocated their raw buffer.
+
+	With ``fail_at``, that span (counted from 1) raises instead of running.
+	"""
+
+	import lftomo.pipeline.execution as execution
+
+	stream = execution._stream_cuda_projections
+	reads = []
+
+	def recorded(state, *args, **kwargs):
+		reads.append(sum(
+			event["role"] == "raw_staging" and event["action"] in ("allocate", "alias")
+			for event in state.storage.allocation_events
+		))
+		if len(reads) == fail_at:
+			raise RuntimeError(f"window {state.source_window.pos.Theta} failed")
+		return stream(state, *args, **kwargs)
+
+	monkeypatch.setattr(execution, "_stream_cuda_projections", recorded)
+	return reads
+
+
+@pytest.mark.system
+@pytest.mark.integration
+@pytest.mark.parametrize("order, workers", [("projection", 1), ("projection", 3), ("sinogram", 2)])
+def test_cuda_projection_sweep_reads_each_next_window_during_the_span(
+	tmp_path, monkeypatch, capsys, tiff_stack_scan, order, workers,
+):
+	"""Theta windows that read ahead reconstruct the slices of one Theta window, bit for bit.
+
+	Each window's span starts after the next window's read has started.
+	"""
+
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend, WindowConfig
+
+	pipeline = _cuda_projection_pipeline(tmp_path / "pipeline.yaml", order=order, workers=workers)
+
+	def run(output, theta):
+		reads = _reads_at_spans(monkeypatch)
+		run_reconstruction(
+			pipeline, tiff_stack_scan, output, Backend(name="numpy", supports_gpu=True),
+			window_config=WindowConfig(rows=6, theta=theta, axis="Theta"),
+		)
+		paths = sorted(output.glob("slice_*.tif"))
+		return [path.name for path in paths], np.stack([tf.memmap(path, mode="r") for path in paths]), reads
+
+	# One Theta window has no next read; four end with an edge window of one projection.
+	whole = run(tmp_path / "whole", 13)
+	assert "Read ahead" not in capsys.readouterr().err
+	assert whole[2] == [1]
+	windowed = run(tmp_path / "windowed", 4)
+	assert "Read ahead" in capsys.readouterr().err
+	assert windowed[2] == [2, 3, 4, 4]
+	assert windowed[0] == whole[0] == [f"slice_{row:03d}.tif" for row in range(16)]
+	assert np.ptp(whole[1]) > 0
+	np.testing.assert_array_equal(windowed[1], whole[1])
+
+
+@pytest.mark.system
+@pytest.mark.integration
+@pytest.mark.parametrize("device, theta", [("cuda", 4), ("cuda", 13), ("cpu", 4)])
+def test_shared_memory_preflight_counts_the_window_read_ahead(
+	tmp_path, monkeypatch, tiff_stack_scan, device, theta,
+):
+	"""The check replays the next window's read, which a CUDA projection sweep holds with its own window."""
+
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend, WindowConfig
+
+	peaks, room = _shm_preflight(monkeypatch)
+	pipeline = _cuda_projection_pipeline(tmp_path / "pipeline.yaml", device=device, reconstruct=False)
+	window_config = WindowConfig(theta=theta, axis="Theta")
+	result, = run_reconstruction(
+		pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True), window_config=window_config,
+	)
+	peak, = peaks
+	measured = result.artifacts["measured_shared_memory_bytes"]
+	# Windows run in one order here, which the check replays exactly.
+	assert measured == peak
+	room["available"] = peak - 1
+	with pytest.raises(MemoryError) as error:
+		run_reconstruction(
+			pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True), window_config=window_config,
+		)
+	parts = _peak_parts(str(error.value))
+	reads_ahead = device == "cuda" and theta < 13
+	assert parts["planned"] + parts.get("overlap", 0) == peak
+	assert (parts["planned"] < measured) is reads_ahead
+
+
+def _record_window_events(events):
+	def observe(phase, index, stage, error, source_window):
+		events.append((phase, stage.name, source_window.pos.Theta))
+	return observe
+
+
+@pytest.mark.system
+@pytest.mark.integration
+@pytest.mark.parametrize("fault", ["truncated", "other_shape"])
+def test_a_failed_read_ahead_is_raised_by_its_own_window(tmp_path, monkeypatch, tiff_stack_scan, fault):
+	"""A read started during an earlier window fails in its own window, after the earlier ones finish.
+
+	A truncated file fails in a worker; a file of another shape fails while
+	the coordinator starts the read, during the window before.
+	"""
+
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend, WindowConfig
+
+	pipeline = _cuda_projection_pipeline(tmp_path / "pipeline.yaml", workers=2, reconstruct=False)
+	broken = tmp_path / "tiff_projections" / "proj_009.tif"
+	if fault == "truncated":
+		with tf.TiffFile(broken) as handle:
+			end = handle.pages[0].dataoffsets[0] + 64
+		with open(broken, "r+b") as handle:
+			handle.truncate(end)
+		message = "ends before the image rows"
+	else:
+		tf.imwrite(broken, np.zeros((15, 16), dtype=np.uint16))
+		message = "TIFF files must have one shape and dtype"
+	events = []
+	reads = _reads_at_spans(monkeypatch)
+	with pytest.raises(ValueError, match=message):
+		run_reconstruction(
+			pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True),
+			stage_observer=_record_window_events(events), window_config=WindowConfig(theta=4, axis="Theta"),
+		)
+	stages = ["read.tiff_stack", "normalize.weighted", "filter.zinger", "phase.paganin_filter", "phase.negative_log"]
+	finished = [(name, start) for phase, name, start in events if phase == "completed"]
+	assert finished == [(name, start) for start in (0, 4) for name in stages]
+	assert events[-1] == ("failed", "read.tiff_stack", 8)
+	# The read of window 8 had started before window 4's span.
+	assert reads == [2, 3]
+
+
+@pytest.mark.system
+@pytest.mark.integration
+def test_a_window_error_precedes_the_next_window_read_it_started(tmp_path, monkeypatch, tiff_stack_scan):
+	"""A window that fails raises its own error, not that of the next window's read, which stops."""
+
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend, WindowConfig
+
+	pipeline = _cuda_projection_pipeline(tmp_path / "pipeline.yaml", workers=2, reconstruct=False)
+	broken = tmp_path / "tiff_projections" / "proj_009.tif"
+	with tf.TiffFile(broken) as handle:
+		end = handle.pages[0].dataoffsets[0] + 64
+	with open(broken, "r+b") as handle:
+		handle.truncate(end)
+	reads = _reads_at_spans(monkeypatch, fail_at=2)
+	events = []
+	with pytest.raises(RuntimeError, match="window 4 failed"):
+		run_reconstruction(
+			pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True),
+			stage_observer=_record_window_events(events), window_config=WindowConfig(theta=4, axis="Theta"),
+		)
+	# Window 8's read, of the truncated file, had started when window 4 failed.
+	assert reads == [2, 3]
+	assert ("started", "read.tiff_stack", 8) not in events

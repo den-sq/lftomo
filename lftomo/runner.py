@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 import json
 import os
 from pathlib import Path
@@ -498,6 +498,70 @@ def _window_phases(stages: list[Stage]) -> tuple[int, int | None, bool]:
 	return writer_start, span_start, span_start < reconstruction_start
 
 
+def _reads_ahead(stages: list[Stage], plan: PipelinePlan, windows: int) -> bool:
+	"""Whether a sweep reads each next window while the current one runs its CUDA projection span.
+
+	A TIFF stack is read on the run's worker processes, so the coordinator
+	issues the span while they read. The sweep needs another window, the read
+	followed by a CUDA projection span, no center prepass, which reads its
+	window again, and no reconstruction, whose thread would race the next read
+	for retired buffers.
+	"""
+
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages.read import TIFFStackReadStage
+
+	return (
+		windows > 1 and bool(stages) and isinstance(stages[0], TIFFStackReadStage)
+		and _center_prepass_stop(stages) is None
+		and not any(stage.name.startswith("recon.") for stage in stages)
+		and len(plan.segments) > 1 and plan.segments[0].stop == 1
+		and plan.segments[1].kind is ExecutionKind.CUDA_PROJECTION
+	)
+
+
+class _ReadAhead:
+	"""A sweep's read of the next window, started while the current window runs.
+
+	``take`` gives each window a copy of the read Stage that, when it runs,
+	starts the next window's read and then waits for its own, which the
+	previous window started: the workers read window n + 1 while the
+	coordinator runs window n. The next read allocates its raw buffer in this
+	window's read span, before the window allocates anything after its read,
+	as planning._overlapped_streaming_peak replays. Only the next read is
+	held here; an error starting it is raised by that window's read Stage.
+	"""
+
+	def __init__(self, stage: Stage, state: PipelineState):
+		self.stage, self.state, self.next = stage, state, None
+
+	def _start(self, window: TomoWindow):
+		try:
+			return self.stage._start_read(replace(self.state, source_window=window))
+		except Exception as error:
+			return error
+
+	def take(self, window: TomoWindow, following: TomoWindow | None) -> Stage:
+		def begin():
+			if self.next is None:
+				self.next = self._start(window)
+			current = self.next
+			# This window's read stays held until the next one has started.
+			self.next = None if following is None or isinstance(current, Exception) else self._start(following)
+			return current
+
+		reader = copy(self.stage)
+		reader._started = begin
+		return reader
+
+	def abandon(self) -> None:
+		"""Stop the next window's read when the sweep fails, before its buffers are released."""
+
+		if self.next is not None and not isinstance(self.next, Exception):
+			self.next.abandon()
+		self.next = None
+
+
 def _detached_artifact(value: Any) -> Any:
 	if isinstance(value, ManagedBuffer):
 		return buffer_view(value).copy()
@@ -595,6 +659,20 @@ def _run_streaming_pipeline(
 	# Windows whose reconstruction thread has started, oldest first: at most one
 	# still writing and one reconstructing.
 	pending = []
+	reads = None
+	if incoming is None and _reads_ahead(stages, buffer_plan, len(dataset.frange)):
+		reads = _ReadAhead(stages[0], PipelineState(
+			np.empty((0,), dtype=np.float32), run_scan, concrete,
+			artifacts=dict(initial_artifacts), backend=backend,
+			storage=run_context.storage, executor=run_context.executor,
+			dataset=dataset, source_window=dataset.full_window(),
+		))
+		log.write(
+			"Read ahead",
+			f"{stages[0].name} reads each next window on the worker processes during the CUDA "
+			"projection span; one more raw window is held in shared memory",
+			LOG.INFO, out=sys.stderr,
+		)
 	started = time.perf_counter()
 	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
 	# Persistent artifacts of the latest window, carried into the next one.
@@ -695,6 +773,8 @@ def _run_streaming_pipeline(
 			)
 
 		window_stages = list(stages)
+		if reads is not None:
+			window_stages[0] = reads.take(window, following)
 		window_initial = {**initial_artifacts, **carried}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
@@ -810,9 +890,11 @@ def _run_streaming_pipeline(
 			run_window(window, following)
 		settle_pending()
 	except BaseException:
-		# Never leave a writer thread using buffers the caller is about to release.
+		# Never leave a writer thread or a read using buffers the caller is about to release.
 		for thread, *_ in pending:
 			thread.join()
+		if reads is not None:
+			reads.abandon()
 		raise
 	finally:
 		retire_carried()
@@ -992,9 +1074,10 @@ def _check_shared_memory(
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
 	The manager keeps every shared segment until the run ends, so the peak is
-	the replay of all sweeps, plus what overlapping windows of the final sweep
-	keep live. A custom executor's whole selection has no center prepass and
-	no overlap. Intermediate files on the same tmpfs also remain until the run
+	the replay of all sweeps, plus what overlapping windows keep live: the next
+	window's read in a sweep that reads ahead, and the windows the final sweep
+	overlaps. A custom executor's whole selection has no center prepass and no
+	overlap. Intermediate files on the same tmpfs also remain until the run
 	ends, as do the ``retained_bytes`` of earlier candidates. Return the
 	intermediate bytes retained on it after this run.
 	"""
@@ -1008,10 +1091,16 @@ def _check_shared_memory(
 		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
 	)
 	_writer_start, phase_start, fused = _window_phases(stages[segments[-1].start:segments[-1].stop])
-	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
-		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
-		phase=(phase_start, fused),
-	) - planned)
+	reads_ahead = tuple(
+		not whole_selection and index == 0 and _reads_ahead(stages[segment.start:segment.stop], plan, count)
+		for index, (segment, plan, count) in enumerate(zip(segments, buffer_plans, window_counts, strict=True))
+	)
+	overlap = 0 if whole_selection or (phase_start is None and not any(reads_ahead)) else max(
+		0, _overlapped_streaming_peak(
+			buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
+			phase=None if phase_start is None else (phase_start, fused), reads_ahead=reads_ahead,
+		) - planned,
+	)
 	intermediate = 0
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	boundaries = _intermediate_boundaries(segments, buffer_plans)
