@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Any
@@ -149,66 +150,234 @@ def reserve_streaming_buffers(
 		prepass_stops = (None,) * len(plans)
 	if len(prepass_stops) != len(plans):
 		raise ValueError("prepass_stops must contain one optional stop per plan")
-	capacities: dict[str, int] = {}
-	for plan in plans:
-		for event in plan.allocation_schedule:
-			capacities[event.role] = max(capacities.get(event.role, 0), event.bytes)
+	replay = _ScheduleReplay(plans)
 	reserve = getattr(storage, "reserve", None)
 	if reserve is not None:
-		for role, capacity in capacities.items():
+		for role, capacity in replay.capacities.items():
 			reserve(role, capacity)
-	physical: dict[str, int] = {}
-	retired: dict[str, list[str]] = {}
-	live: dict[str, str] = {}
+	for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True):
+		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
+	return replay.total
 
-	def retire(role: str) -> None:
+
+def _prepass(plan: PipelinePlan, stop: int | None) -> tuple[BufferScheduleEvent, ...]:
+	return tuple(
+		event for event in plan.allocation_schedule
+		if stop is not None and event.stage_index < stop
+	)
+
+
+class _ScheduleReplay:
+	"""Physical shared segments that replaying allocation schedules creates.
+
+	The manager keeps every segment until the run ends and reuses retired ones
+	through ``select_buffer_alias``. Each window in flight holds its live roles
+	in a named slot, so a replay can hold several windows at once, as the
+	runner does, and be copied to follow each order of two threads. A segment
+	retired from a role that no event reuses only adds to ``spent``.
+	"""
+
+	def __init__(self, plans: tuple[PipelinePlan, ...] | list[PipelinePlan]):
+		events = [event for plan in plans for event in plan.allocation_schedule]
+		self.capacities: dict[str, int] = {}
+		for event in events:
+			self.capacities[event.role] = max(self.capacities.get(event.role, 0), event.bytes)
+		self.reusable = {role for event in events for role in event.reuse_from}
+		self.pins = {name for event in events for name in event.external_pins}
+		self.physical: dict[str, int] = {}
+		self.created: dict[str, int] = {}
+		self.retired: dict[str, list[str]] = {}
+		self.windows: dict[str, dict[str, str]] = {}
+		self.spent = 0
+
+	@property
+	def total(self) -> int:
+		return self.spent + sum(self.physical.values())
+
+	def key(self) -> tuple:
+		"""What later events depend on: states with equal keys gain the same bytes.
+
+		Segments are labelled in order of use, as their names do not matter
+		unless they are pinned.
+		"""
+
+		labels: dict[str, Any] = {}
+
+		def label(name):
+			return labels.setdefault(name, name if name in self.pins else len(labels))
+
+		return (
+			tuple(
+				(slot, tuple((role, label(name)) for role, name in self.windows[slot].items()))
+				for slot in sorted(self.windows)
+			),
+			tuple(
+				(role, tuple(label(name) for name in self.retired[role]))
+				for role in sorted(self.retired) if self.retired[role]
+			),
+			tuple(self.physical[name] for name in labels),
+			tuple(sorted(size for name, size in self.physical.items() if name not in labels)),
+		)
+
+	def copy(self) -> _ScheduleReplay:
+		replay = copy(self)
+		replay.physical, replay.created = dict(self.physical), dict(self.created)
+		replay.retired = {role: list(names) for role, names in self.retired.items()}
+		replay.windows = {slot: dict(live) for slot, live in self.windows.items()}
+		return replay
+
+	def retire(self, live: dict[str, str], role: str) -> None:
 		selected = live.pop(role, None)
-		if selected is not None and selected not in live.values():
-			candidates = retired.setdefault(role, [])
-			if selected not in candidates:
-				candidates.append(selected)
+		if selected is None or any(selected in window.values() for window in self.windows.values()):
+			return
+		if role not in self.reusable:
+			self.spent += self.physical.pop(selected)
+			return
+		candidates = self.retired.setdefault(role, [])
+		if selected not in candidates:
+			candidates.append(selected)
 
-	def replay(events: tuple[BufferScheduleEvent, ...]) -> None:
+	def apply(self, slot: str, events: tuple[BufferScheduleEvent, ...]) -> None:
+		live = self.windows.setdefault(slot, {})
 		for event in events:
 			if event.action is BufferAction.RETIRE:
-				retire(event.role)
+				self.retire(live, event.role)
 				continue
 			if event.action not in (BufferAction.ALLOCATE, BufferAction.ALIAS):
 				continue
 			selected, _proof = select_buffer_alias(
-				event.bytes, retired, event.reuse_from,
-				capacity=physical.__getitem__,
+				event.bytes, self.retired, event.reuse_from,
+				capacity=self.physical.__getitem__,
 				pinned=lambda key: key in event.external_pins,
 				alias_from=live.get(event.alias_from), proof=event.proof,
 			)
 			if selected is None:
-				selected = event.role
-				suffix = 1
-				while selected in physical:
-					suffix += 1
-					selected = f"{event.role}:{suffix}"
-				physical[selected] = max(event.bytes, capacities[event.role])
+				created = self.created[event.role] = self.created.get(event.role, 0) + 1
+				selected = event.role if created == 1 else f"{event.role}:{created}"
+				self.physical[selected] = max(event.bytes, self.capacities[event.role])
 			else:
-				for candidates in retired.values():
+				for candidates in self.retired.values():
 					while selected in candidates:
 						candidates.remove(selected)
 			# Producer artifacts replace their previous handle only after the
 			# new allocation succeeds, so both must fit during the handoff.
-			retire(event.role)
+			self.retire(live, event.role)
 			live[event.role] = selected
-		for role in tuple(live):
-			retire(role)
 
-	for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True):
-		prepass = tuple(
-			event for event in plan.allocation_schedule
-			if stop is not None and event.stage_index < stop
-		)
+	def close(self, slot: str) -> None:
+		live = self.windows.get(slot, {})
+		for role in tuple(live):
+			self.retire(live, role)
+		self.windows.pop(slot, None)
+
+	def sweep(self, schedule, prepass, count: int) -> None:
+		"""Replay windows one at a time, retiring each before the next starts."""
+
 		for _ in range(count):
-			if prepass:
-				replay(prepass)
-			replay(plan.allocation_schedule)
-	return sum(physical.values())
+			for events in (prepass, schedule) if prepass else (schedule,):
+				self.apply("window", events)
+				self.close("window")
+
+
+def _keep(states: dict[tuple, _ScheduleReplay], state: _ScheduleReplay) -> None:
+	# Of states that gain alike from here on, the largest sets the peak.
+	key = state.key()
+	if key not in states or states[key].total < state.total:
+		states[key] = state
+
+
+def _advance(states: dict[tuple, _ScheduleReplay], step) -> dict[tuple, _ScheduleReplay]:
+	"""Apply one event (``(slot, event)``), or retire a window (``(slot, None)``), to each state."""
+
+	slot, event = step
+	advanced: dict[tuple, _ScheduleReplay] = {}
+	for state in states.values():
+		state = state.copy()
+		if event is None:
+			state.close(slot)
+		else:
+			state.apply(slot, (event,))
+		_keep(advanced, state)
+	return advanced
+
+
+def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleReplay]:
+	"""States after two threads run their steps in every possible order."""
+
+	# column[k]: the states after the steps of ``first`` so far and k of ``second``.
+	column = [states]
+	for step in second:
+		column.append(_advance(column[-1], step))
+	for step in first:
+		previous, column = column, [_advance(column[0], step)]
+		for index, other in enumerate(second):
+			merged = _advance(previous[index + 1], step)
+			for state in _advance(column[index], other).values():
+				_keep(merged, state)
+			column.append(merged)
+	return column[-1]
+
+
+def _overlapped_streaming_peak(
+	plans: tuple[PipelinePlan, ...] | list[PipelinePlan], *, window_counts: tuple[int, ...],
+	prepass_stops: tuple[int | None, ...], phase: tuple[int, bool],
+) -> int:
+	"""Shared-memory peak of directional sweeps whose final sweep overlaps windows.
+
+	Replay the earlier sweeps as ``reserve_streaming_buffers`` does, and the
+	final one as ``_run_streaming_pipeline`` overlaps its windows: window N's
+	events from ``phase[0]``, its reconstruction phase, run in a thread while
+	window N+1 runs its prepass and earlier events. The runner retires window N
+	after both, or, after a fused CUDA span (``phase[1]``), keeps it while it is
+	written and retires it after window N+2's earlier events. The threads may
+	take turns after any event, and differently in each window, so follow every
+	order and take the largest peak.
+	"""
+
+	replay = _ScheduleReplay(plans)
+	for plan, count, stop in zip(plans[:-1], window_counts[:-1], prepass_stops[:-1], strict=True):
+		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
+	start, fused = phase
+	schedule = plans[-1].allocation_schedule
+	main = [
+		*(("held", event) for event in _prepass(plans[-1], prepass_stops[-1])), ("held", None),
+		*(("window", event) for event in schedule if event.stage_index < start),
+	]
+	thread = [("running", event) for event in schedule if event.stage_index >= start]
+	moves = {"running": "writing", "window": "running"} if fused else {"window": "running"}
+	states = {replay.key(): replay}
+	count, index, seen = window_counts[-1], 0, {}
+	while index < count:
+		if index >= 2:
+			# From the third window on, each window maps the states alike. Once
+			# they repeat, each gaining the same bytes, skip whole repeats.
+			totals = {key: state.total for key, state in states.items()}
+			earlier, seen[frozenset(totals)] = seen.get(frozenset(totals)), (index, totals)
+			gains = earlier and {totals[key] - earlier[1][key] for key in totals}
+			if gains and len(gains) == 1:
+				period, gain = index - earlier[0], gains.pop()
+				repeats = (count - index) // period
+				index += repeats * period
+				for state in states.values():
+					state.spent += repeats * gain
+				if index == count:
+					break
+		# Window N's gather and filters race window N-1's reconstruction thread;
+		# after them, the runner retires N-2 while N-1 may still reconstruct
+		# (fused), or N-1 once its thread has ended.
+		steps = main + ([("writing", None)] if fused and index >= 2 else [])
+		states = _interleavings(states, steps, thread if index else [])
+		if not fused and index:
+			states = _advance(states, ("running", None))
+		moved: dict[tuple, _ScheduleReplay] = {}
+		for state in states.values():
+			state.windows = {moves.get(slot, slot): live for slot, live in state.windows.items()}
+			_keep(moved, state)
+		states = moved
+		index += 1
+	# The last reconstruction, while the window before it may still be written.
+	states = _interleavings(states, [("writing", None)] if fused and count >= 2 else [], thread)
+	return max(state.total for state in _advance(states, ("running", None)).values())
 
 
 def _nbytes(spec: BufferSpec | None) -> int:

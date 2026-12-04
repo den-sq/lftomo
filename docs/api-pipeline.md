@@ -280,16 +280,26 @@ artifacts. See [GPU-resident development](gpu-resident-development.md#managed-si
 
 Before starting a run's manager or reading projection pixels, the runner checks
 the largest padded windows' planned shared-memory peak against available
-`/dev/shm` space on Linux. For directional sweeps it replays the allocation
-schedules across windows and segments, including intermediate reloads,
-per-role reservation maxima, and retirement between windows. Planning and the
-manager share the same alias-selection policy. Those same plans supply the
-run's buffer reservations. See [windowed streaming](windowed-streaming.md) for
-direction selection and intermediate storage lifecycle.
-Insufficient capacity raises an error naming both byte counts and suggesting
-smaller `--window-rows` or a larger `/dev/shm` (`--shm-size` in Docker). This is
-a capacity snapshot, not a reservation against concurrent allocations. Platforms
-without Linux's `/dev/shm` convention keep their existing allocation behavior.
+`/dev/shm` space on Linux. It replays the allocation schedules across windows
+and segments, including intermediate reloads, per-role reservation maxima, and
+retirement between windows. The manager keeps each segment until the run ends,
+so the peak is everything the replay allocates. The final segment is replayed as
+the runner overlaps its windows, in every order the two threads can take,
+which keeps an extra window's buffers live (see
+[windowed streaming](windowed-streaming.md)). When `--intermediate-root`
+is on the `/dev/shm` filesystem, the peak also includes the intermediate files
+and those that earlier candidates retain. Planning and the manager share the
+same alias-selection policy. Those same plans supply the run's buffer
+reservations. See [windowed streaming](windowed-streaming.md) for direction
+selection and intermediate storage lifecycle.
+Insufficient capacity raises an error naming both byte counts and what made up
+the peak (planned shared buffers, overlapping windows, intermediate files), and
+suggesting smaller `--window-rows` or a larger `/dev/shm` (`--shm-size` in
+Docker); when intermediate files count, which smaller windows do not reduce, it
+suggests an `--intermediate-root` on another filesystem or a narrower
+`y_start`/`y_stop` selection. This is a capacity snapshot, not a reservation against concurrent
+allocations. Platforms without Linux's `/dev/shm` convention keep their existing
+allocation behavior.
 
 ## Run-scoped dispatch
 
