@@ -212,7 +212,7 @@ class SkewCorrectStage(ProjectionStage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		active = params.enabled and params.degrees != 0
-		contract = replace(cls.contract, resamples_detector=active, mutates_input=active)
+		contract = replace(cls.contract, resamples_detector=active, mutates_input=active, no_op=not active)
 		if params.detector_context and active:
 			contract = replace(contract, required_pad=SkewPadRequirement(params=params),
 				window_axes=("Y", "Theta"))
@@ -338,7 +338,8 @@ class DetectorDistortionStage(ProjectionStage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		if not _distortion_active(params):
-			return replace(cls.contract, mutates_input=False, produces_artifacts=(), managed_artifacts=())
+			return replace(cls.contract, mutates_input=False, produces_artifacts=(), managed_artifacts=(),
+				no_op=True)
 		contract = replace(cls.contract, resamples_detector=True,
 			required_pad=DistortionPadRequirement(params=params))
 		if params.device == "cuda":
@@ -476,7 +477,7 @@ class MovementCorrectStage(Stage):
 	def contract_for(cls, params: Params) -> StageContract:
 		active = params.enabled and (params.y != 0 or params.x != 0)
 		return replace(
-			cls.contract, resamples_detector=active, mutates_input=active,
+			cls.contract, resamples_detector=active, mutates_input=active, no_op=not active,
 			required_pad=PadRequirement(fixed=Proj(
 				Y=int(np.ceil(abs(params.y))) if active else 0,
 				X=int(np.ceil(abs(params.x))) if active else 0,
@@ -552,7 +553,7 @@ class AffineSkewMovementStage(Stage):
 		if params.transition_to is None:
 			return replace(
 				cls.contract, resamples_detector=active, mutates_input=active,
-				required_pad=pad,
+				required_pad=pad, no_op=not active and params.pad_x == 0,
 			)
 		target = ProjOrder if params.transition_to == "projection" else SinoOrder
 		source = SinoOrder if target is ProjOrder else ProjOrder

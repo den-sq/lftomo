@@ -406,6 +406,7 @@ class PaganinFilterStage(ProjectionStage):
 			produces_artifacts=(),
 			managed_artifacts=(),
 			required_pad=PadRequirement(),
+			no_op=True,
 		)
 
 	def __init__(self, **params):
@@ -487,6 +488,7 @@ class NegativeLogStage(ProjectionStage):
 			mutates_input=False,
 			accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
 			produces_domain=PRESERVE,
+			no_op=True,
 		)
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
@@ -525,6 +527,7 @@ class BetaScaleStage(Stage):
 			mutates_input=False,
 			required_metadata=(),
 			accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
+			no_op=True,
 		)
 
 	def run(self, state: PipelineState) -> PipelineState:
@@ -659,6 +662,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			produces_domain=PRESERVE,
 			produces_artifacts=(),
 			managed_artifacts=(),
+			no_op=True,
 		)
 
 	def finish_projections(self, state: PipelineState) -> PipelineState:

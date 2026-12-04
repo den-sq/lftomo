@@ -356,3 +356,57 @@ checks:
 
 Each failure mode raises a specific validation exception that includes the Stage
 index/name and contract field that failed.
+
+### Stages that change nothing
+
+A configured Stage whose `run()` returns its input unchanged sets
+`StageContract.no_op` in `contract_for`. Examples are a disabled
+`filter.zinger`, `phase.paganin_filter` or `phase.negative_log`, skew at zero
+degrees, and `geometry.detector_distortion` with zero coefficients. Validation
+checks such a Stage like any other, and the plan keeps its `PlanStep`. The step
+and `PipelinePlan.warnings` report that it "changes nothing as configured; it is
+planned but not executed". The runner writes one `INFO` line named `Plan` for
+each such Stage of each run while it plans, with the run and the Stage's index
+in the authored pipeline.
+
+Segments are planned as if the Stage were absent, and a segment may cover its
+position. On a GPU backend, `filter.zinger` (CUDA), a zero
+`geometry.detector_distortion`, `phase.paganin_filter` (CUDA) and
+`phase.negative_log` plan one `CUDA_PROJECTION` segment `[0, 4)`. Its
+`stage_names` list the three Stages that run, and it has one upload and one
+download. Execution skips the Stage on every backend. It gets no Stage observer
+events, no execution-span membership, no `TIME` line and no worker pass.
+Span members keep their authored indices, and `member_start` and `member_stop`
+bound the members that ran.
+
+Because the plan is the plan without the Stage, a GPU run gives the output of
+the pipeline without it. Where running the Stage would split a span, that
+differs from running it in two ways:
+
+- An enabled `phase.negative_log` separated from the last CUDA projection
+  kernel only by Stages that change nothing ends the `CUDA_PROJECTION`
+  segment, as it would directly after the kernel, so the logarithm runs on the
+  device instead of the CPU. Turning off the only Paganin filter in
+  `filter.zinger` (CUDA), `phase.paganin_filter` (CUDA), `phase.negative_log`
+  is an example: the zinger and the logarithm run in one segment. The two
+  float32 logarithms can differ in the last bit (5.96e-08 on the test data).
+- A Stage that changes nothing between CUDA Vo Stages, `center.manual` and
+  `recon.gridrec_cuda` does not split their `CUDA_SINOGRAM` segment, so the
+  runner fuses the reconstruction as it does without the Stage: it starts the
+  reconstruction phase at the segment's first Stage and keeps one more
+  reconstruction window in memory while it is written (see
+  [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution)).
+
+`no_op` is a promise about `run()`: the same buffer, values, dtype, layout,
+domain and window, and no artifacts. `StageContract` rejects it together with
+any declared effect: `mutates_input`, a layout or domain change,
+`produces_artifacts`, `managed_artifacts`, `forks_pipeline`,
+`fused_transition`, `resamples_detector`, `resources.requires_gpu`, or padding
+of its own (a non-zero `required_pad` or a `PadRequirement` subclass). A
+disabled `filter.bilateral` requests no context rows and is a no-op.
+
+Window planning is unchanged: a Stage that changes nothing still takes part
+through its `window_axes`, full-axis requirements and extent declarations, so
+windows and padding are those it would have if it ran. Where its window
+axis differs from its neighbours', the directional planner can still change
+streaming direction at it, as before, and materialize an intermediate there.

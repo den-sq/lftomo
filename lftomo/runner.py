@@ -947,6 +947,16 @@ def _plan_intermediate_storage(
 	return result
 
 
+def _log_skipped_stages(run_index: int, stages, plan) -> None:
+	"""Say once that each Stage that changes nothing is skipped; it has no TIME line or events."""
+	for stage, step in zip(stages, plan.steps, strict=True):
+		if stage.contract.no_op:
+			log.write(
+				"Plan", f"run {run_index}: {step.index}:{stage.name} changes nothing as configured; it is not executed",
+				LOG.INFO, out=sys.stderr,
+			)
+
+
 def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			backend: Backend | None = None, *, pipeline_root: str | Path = ".",
 			calibration_bundle: CalibrationBundleRef | None = None,
@@ -1047,6 +1057,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			source_window=largest,
 			workers=workers,
 		)
+		_log_skipped_stages(run.index, stages, complete_plan)
 		buffer_plans = []
 		resolved_segments = []
 		previous = None
