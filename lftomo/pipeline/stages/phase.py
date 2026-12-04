@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import Any, Callable, Literal
 
 import numpy as np
@@ -97,23 +96,49 @@ def _managed_phase_filter(
 	return run_artifact(state, "phase_filter", signature, shape, dtype, build, matches=matches)
 
 
+# Planes per float32 Paganin transform on CUDA. A cuFFT plan's work area grows
+# with its batch, and CuPy's plan cache keeps it after the span: about 20
+# bytes per sample and direction for a width with a large prime factor, such
+# as 11,905 = 5 x 2,381, and 4 for a smooth one. Four planes ran within 7% of
+# a 31-plane transform on an RTX A6000; their plan pair holds 165 MiB on a
+# 90 x 11,905 canvas and 32 MiB on the 88 x 11,760 one of an AAA588 span.
+_CUDA_FFT_PLANES = 4
+
+
+def _phase_precision(params) -> str:
+	"""Fourier filter precision; Stages without the parameter keep float64."""
+
+	return getattr(params, "precision", "float64")
+
+
+def _paganin_filter_shape(shape, precision: str) -> ImgSlice:
+	"""Allocation of the alpha transfer for a read canvas.
+
+	float64 keeps the full complex spectrum of the original transform pair;
+	float32 holds the half spectrum of single-precision real transforms.
+	"""
+	return ImgSlice(shape.Y, shape.X if precision == "float64" else shape.X // 2 + 1)
+
+
 def _resolved_phase_filter(
-	state: PipelineState, shape: tuple[int, int], alpha: float,
+	state: PipelineState, shape: tuple[int, int], alpha: float, precision: str = "float64",
 ) -> np.ndarray:
 	signature = (
 		"paganin", shape, float(alpha), float(state.scan.energy_keV),
-		float(state.scan.pixel_size_um), float(state.scan.ssd_cm),
+		float(state.scan.pixel_size_um), float(state.scan.ssd_cm), precision,
 	)
+	allocation = _paganin_filter_shape(ImgSlice(*shape), precision)
 	return _managed_phase_filter(
 		state,
+		# The float32 half spectrum is the float64 transfer rounded once.
 		lambda: _paganin_transfer(
 			shape,
 			alpha=alpha,
 			energy_kev=state.scan.energy_keV,
 			pixel_size_um=state.scan.pixel_size_um,
 			ssd_cm=state.scan.ssd_cm,
-		),
-		ImgSlice(*shape), np.float64, signature,
+		)[:, :allocation.X],
+		allocation, np.dtype(precision), signature,
 	)
 
 
@@ -124,10 +149,13 @@ def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 		return
 	reads = stage._window(state, read=True)
 	shape = (reads.internal.shape.Y, reads.internal.shape.X)
+	precision = _phase_precision(stage.params)
 	if getattr(stage.params, "slope", None) is None:
-		_resolved_phase_filter(state, shape, stage.params.alpha)
+		_resolved_phase_filter(state, shape, stage.params.alpha, precision)
 	else:
-		_resolved_slope_filter(state, shape, slope=stage.params.slope, pad=stage.params.fft_pad)
+		_resolved_slope_filter(
+			state, shape, slope=stage.params.slope, pad=stage.params.fft_pad, precision=precision,
+		)
 		_prepare_material_envelope(stage, state)
 
 
@@ -139,10 +167,11 @@ def slope_filter_shape(shape, pad: bool) -> ImgSlice:
 
 def _resolved_slope_filter(
 	state: PipelineState, shape: tuple[int, int], *, slope: float, pad: bool,
+	precision: str = "float64",
 ) -> np.ndarray:
 	window = phase_fft_window(shape, pad)
 	pixel_m, distance_m = state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2
-	signature = ("slope", window, pixel_m, distance_m, slope)
+	signature = ("slope", window, pixel_m, distance_m, slope, precision)
 
 	def matches(previous, signature):
 		return (
@@ -154,7 +183,7 @@ def _resolved_slope_filter(
 
 	return _managed_phase_filter(
 		state, lambda: slope_denominator(window, pixel_m, distance_m, slope),
-		slope_filter_shape(ImgSlice(*shape), pad), np.float64, signature, matches,
+		slope_filter_shape(ImgSlice(*shape), pad), np.dtype(precision), signature, matches,
 	)
 
 
@@ -207,6 +236,7 @@ def _slope_filtered(stage: Stage, state: PipelineState, image: np.ndarray) -> np
 		envelope=_material_envelope(state), pad=stage.params.fft_pad,
 		denominator=_resolved_slope_filter(
 			state, image.shape, slope=stage.params.slope, pad=stage.params.fft_pad,
+			precision=_phase_precision(stage.params),
 		), workers=1,
 	)
 
@@ -253,10 +283,25 @@ def _paganin_transfer(
 
 
 def _paganin_filter(image, transfer, *, array_namespace=np):
-	"""Return the transmission-like result of the Paganin Fourier filter."""
+	"""Return the transmission-like result of the Paganin Fourier filter.
+
+	A float64 ``transfer`` is the full spectrum of one ``(Y, X)`` image: the
+	complex transform pair runs as it always has, so ``precision: float64``
+	reproduces earlier outputs. A float32 ``transfer`` is the half spectrum of
+	real transforms over the last two axes, which keep single precision for a
+	float32 image and accept a ``(K, Y, X)`` batch.
+	"""
 
 	xp = array_namespace
-	return xp.real(xp.fft.ifft2(xp.fft.fft2(image) * transfer))
+	if transfer.dtype == np.float64:
+		return xp.real(xp.fft.ifft2(xp.fft.fft2(image) * transfer))
+	if xp is np:
+		import scipy.fft as fft
+	else:
+		import cupyx.scipy.fft as fft
+	spectrum = fft.rfft2(image)
+	spectrum *= transfer
+	return fft.irfft2(spectrum, s=image.shape[-2:], overwrite_x=True)
 
 
 def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
@@ -348,6 +393,7 @@ class PaganinFilterStage(ProjectionStage):
 		material_alpha: float = 0.0
 		envelope_m: float | list | None = None
 		fft_pad: bool = True
+		precision: Literal["float32", "float64"] = "float32"
 
 		@model_validator(mode="after")
 		def validate_material_line(self):
@@ -424,14 +470,34 @@ class PaganinFilterStage(ProjectionStage):
 		return run_cuda_projection_segment(state, (self,))
 
 	def cuda_kernel(self, state: PipelineState):
-		"""Bind the canonical filter to the device for one execution segment."""
+		"""Bind the canonical filter to the device for a batch of ``(K, Y, X)`` planes.
+
+		float32 transforms ``_CUDA_FFT_PLANES`` planes at a time and pads a
+		shorter remainder with zero planes, so one cuFFT plan pair per canvas
+		serves every batch. float64 keeps the original single-plane transform
+		pair, so each plane matches earlier outputs.
+		"""
 		import cupy
 
 		self.prepare_projections(state)
-		return partial(
-			_paganin_filter, transfer=cupy.asarray(buffer_view(state.artifacts["phase_filter"])),
-			array_namespace=cupy,
-		)
+		transfer = cupy.asarray(buffer_view(state.artifacts["phase_filter"]))
+		single = transfer.dtype == np.float64
+		chunk = 1 if single else _CUDA_FFT_PLANES
+
+		def apply(planes):
+			result = cupy.empty_like(planes)
+			for start in range(0, len(planes), chunk):
+				block = planes[start:start + chunk]
+				count = len(block)
+				if single:
+					block = block[0]
+				elif count < chunk:
+					block = cupy.concatenate((block, cupy.zeros((chunk - count, *block.shape[1:]), block.dtype)))
+				filtered = _paganin_filter(block, transfer, array_namespace=cupy)
+				result[start:start + count] = filtered if single else filtered[:count]
+			return result
+
+		return apply
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		if self.params.enabled:
@@ -439,7 +505,7 @@ class PaganinFilterStage(ProjectionStage):
 
 	def phase_filter_shape(self, shape) -> ImgSlice:
 		return (
-			ImgSlice(shape.Y, shape.X) if self.params.slope is None
+			_paganin_filter_shape(shape, self.params.precision) if self.params.slope is None
 			else slope_filter_shape(shape, self.params.fft_pad)
 		)
 
@@ -448,7 +514,7 @@ class PaganinFilterStage(ProjectionStage):
 			return None
 		if self.params.slope is not None:
 			return _slope_filtered(self, state, image)
-		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
+		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha, self.params.precision)
 		return _paganin_filter(image, transfer)
 
 

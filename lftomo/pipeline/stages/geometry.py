@@ -255,18 +255,19 @@ class SkewCorrectStage(ProjectionStage):
 			flags=getattr(cv2, _INTERPOLATION[self.params.interpolation]), borderMode=border)
 
 	def cuda_kernel(self, state):
+		"""Resample a ``(K, Y, X)`` block of planes, each on its own."""
 		from lftomo.prep.affine_cuda import bind_cubic_warp
 		if self.params.degrees == 0:
-			return lambda image: image
+			return lambda planes: planes
 		reads = self._window(state, read=True)
 		warp = bind_cubic_warp(self._matrix(state), reads.internal.shape.extract(Proj))
 
-		# Check the plane this kernel receives: a CUDA normalizer at the head of the span
+		# Check the planes this kernel receives: a CUDA normalizer at the head of the span
 		# hands float32 device planes on while the host working array is still raw.
-		def apply(image):
-			if image.dtype != np.dtype(np.float32):
+		def apply(planes):
+			if planes.dtype != np.dtype(np.float32):
 				raise TypeError("CUDA affine skew requires float32 projection data")
-			return warp(image)
+			return warp(planes)
 
 		return apply
 
@@ -421,8 +422,9 @@ class DetectorDistortionStage(ProjectionStage):
 		_fill_generated_edges(image[selection], local, Proj)
 
 	def cuda_kernel(self, state):
+		"""Remap the rows of a ``(K, Y, X)`` block of planes."""
 		if not _distortion_active(self.params):
-			return lambda image: image
+			return lambda planes: planes
 		from lftomo.prep.affine_cuda import bind_cubic_column_remap
 
 		self.prepare_projections(state)
@@ -435,13 +437,13 @@ class DetectorDistortionStage(ProjectionStage):
 			replace(self._window(state, read=True).internal.shape.extract(Proj), X=physical.shape.X),
 		)
 
-		def apply(image):
-			# Checked per plane: a CUDA normalizer at the span head supplies float32 planes
+		def apply(planes):
+			# Checked per call: a CUDA normalizer at the span head supplies float32 planes
 			# while the host working array still holds the raw input.
-			if image.dtype != np.dtype(np.float32):
+			if planes.dtype != np.dtype(np.float32):
 				raise TypeError("CUDA detector distortion requires float32 projection data")
-			result = remap(image[:, columns])
-			_fill_generated_edges(result[selection], local, Proj)
+			result = remap(planes[..., columns])
+			_fill_generated_edges(result[(slice(None), *selection)], local, ProjOrder)
 			return result
 
 		return apply

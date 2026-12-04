@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import TracebackType
 from typing import Any, Callable, Self
@@ -367,6 +368,14 @@ class StorageBackend(ABC):
 		"""Release one external liveness pin."""
 
 
+def _release_pinned_staging() -> None:
+	"""Free the pinned host blocks CUDA spans left in CuPy's pool for later windows."""
+
+	cupy = sys.modules.get("cupy")
+	if cupy is not None:
+		cupy.get_default_pinned_memory_pool().free_all_blocks()
+
+
 class PipelineRunContext:
 	"""Own the storage backend for the complete lifetime of a pipeline run.
 
@@ -487,6 +496,7 @@ class PipelineRunContext:
 					cleanup.callback(buffer.close)
 				if self.executor is not None:
 					cleanup.callback(self.executor.close)
+				cleanup.callback(_release_pinned_staging)
 		finally:
 			self.executor = None
 			self._entered = False

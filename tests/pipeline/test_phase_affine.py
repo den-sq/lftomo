@@ -38,8 +38,9 @@ def _state(values, layout=ProjOrder, *, theta_start=0, theta_stride=1, y_start=0
 		physical_theta=7, physical_y=10)
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
 @pytest.mark.parametrize("terminal", [False, True])
-def test_defaults_preserve_the_original_paganin_bitwise(reference, terminal):
+def test_float64_preserves_the_original_paganin_bitwise(reference, terminal, precision):
 	values = reference["transmission"].copy()
 	shape = values.shape[-2:]
 	# Frozen pre-#319 operator: full complex NumPy FFT and original constants.
@@ -52,12 +53,22 @@ def test_defaults_preserve_the_original_paganin_bitwise(reference, terminal):
 	if terminal:
 		expected = -np.log(np.clip(expected, 1e-8, None))
 	expected = expected.astype(values.dtype)
-	stage = PaganinStage() if terminal else PaganinFilterStage()
+	stage = (PaganinStage if terminal else PaganinFilterStage)(precision=precision)
 	stage.run(_state(values))
-	np.testing.assert_array_equal(values, expected)
+	if precision == "float64":
+		np.testing.assert_array_equal(values, expected)
+	else:
+		# Single-precision real transforms of a 10 x 12 image: a few float32
+		# roundings (eps 1.2e-7) per value, on values of order one.
+		np.testing.assert_allclose(values, expected, rtol=0, atol=1e-6)
+		assert not np.array_equal(values, expected)
 	np.testing.assert_array_equal(transfer, _paganin_transfer(
 		shape, alpha=0.06, energy_kev=20, pixel_size_um=1, ssd_cm=10,
 	))
+
+
+def test_default_precision_is_float32():
+	assert PaganinFilterStage().params.precision == PaganinStage().params.precision == "float32"
 
 
 @pytest.mark.parametrize("pad", [False, True])
@@ -128,8 +139,9 @@ def test_projection_dispatch_uses_source_envelope_and_managed_filter(reference, 
 	selected = reference["transmission"][1:7:2, 2:7, :].copy()
 	if layout is SinoOrder:
 		selected = selected.transpose(1, 0, 2).copy()
+	# The frozen reference is the float64 slope path.
 	stage = _ObservedAffineStage(
-		slope=1e-9, material_alpha=2e-8,
+		slope=1e-9, material_alpha=2e-8, precision="float64",
 		envelope_m=reference["envelope"].tolist(), fft_pad=pad,
 	)
 	with PipelineRunContext(max_workers=2) as context:
@@ -164,28 +176,36 @@ def test_projection_dispatch_uses_source_envelope_and_managed_filter(reference, 
 
 
 @pytest.mark.parametrize("kind", ["scalar", "spatial"])
-def test_serial_affine_stage_prepares_envelope_once(reference, kind):
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_serial_affine_stage_prepares_envelope_once(reference, kind, precision):
 	values = reference["transmission"].copy()
 	state = _state(values)
 	state.scan.geometry.ssd_cm = 1
 	stage = PaganinStage(
-		slope=1e-9, material_alpha=2e-8,
+		slope=1e-9, material_alpha=2e-8, precision=precision,
 		envelope_m=3e-4 if kind == "scalar" else reference["envelope"].tolist(),
 	)
 	stage.run(state)
-	np.testing.assert_array_equal(values, reference[f"{kind}_1"])
+	if precision == "float64":
+		np.testing.assert_array_equal(values, reference[f"{kind}_1"])
+	else:
+		# The float32 denominator keeps the transforms in single precision. The
+		# attenuation is of order one; the affine step adds a few roundings.
+		np.testing.assert_allclose(values, reference[f"{kind}_1"], rtol=0, atol=2e-6)
+	assert state.artifacts["phase_filter"].dtype == np.dtype(precision)
 	if kind == "spatial":
 		assert state.artifacts["phase_envelope"].shape == values.shape
 
 
-def test_planning_counts_the_real_frequency_canvas(reference):
-	stage = PaganinStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_planning_counts_the_real_frequency_canvas(reference, precision):
+	stage = PaganinStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]], precision=precision)
 	state = _state(reference["transmission"])
 	plan = validate_pipeline(
 		[TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), stage],
 		state.scan, dataset=state.dataset, source_window=state.source_window,
 	)
 	allocation = next(event for event in plan.allocation_schedule if event.role == "phase_filter")
-	assert allocation.bytes == 15 * 10 * np.dtype(np.float64).itemsize
+	assert allocation.bytes == 15 * 10 * np.dtype(precision).itemsize
 	envelope = next(event for event in plan.allocation_schedule if event.role == "phase_envelope")
 	assert envelope.bytes == 7 * 10 * 12 * np.dtype(np.float32).itemsize

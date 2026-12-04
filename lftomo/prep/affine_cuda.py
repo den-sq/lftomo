@@ -4,7 +4,11 @@ import numpy as np
 
 
 def bind_cubic_warp(matrix, shape):
-	"""Prepare separable weights once for all angles in a padded detector window."""
+	"""Prepare separable weights once for all angles in a padded detector window.
+
+	The returned function warps a float32 ``(..., shape.Y, shape.X)`` device
+	block plane by plane into a new block of the same shape.
+	"""
 	import cv2
 	import cupy as cp
 
@@ -25,7 +29,8 @@ def bind_cubic_warp(matrix, shape):
 		"raw float32 pixels, raw float32 weights, float64 xx, float64 xy, float64 xoff, float64 yx, float64 yy, float64 yoff, int32 h, int32 w",
 		"float32 value",
 		"""
-		int row=i/w, col=i%w;
+		long long base=i-i%(h*w);
+		int pixel=i%(h*w), row=pixel/w, col=pixel%w;
 		int x0=(int)floor(xx*col+xy*row+xoff)-1, y0=(int)floor(yx*col+yy*row+yoff)-1;
 		float sum=0;
 		int last_y=-1;
@@ -33,13 +38,13 @@ def bind_cubic_warp(matrix, shape):
 			int rr=min(h-1,max(0,y0+j));
 			if (rr==last_y) continue;
 			last_y=rr;
-			float sy=weights[((rr&3)+4)*h*w+i], row_sum=0;
+			float sy=weights[((rr&3)+4)*h*w+pixel], row_sum=0;
 			int last_x=-1;
 			for (int k=0; k<4; ++k) {
 				int cc=min(w-1,max(0,x0+k));
 				if (cc==last_x) continue;
 				last_x=cc;
-				row_sum+=pixels[rr*w+cc]*weights[(cc&3)*h*w+i];
+				row_sum+=pixels[base+rr*w+cc]*weights[(cc&3)*h*w+pixel];
 			}
 			sum+=sy*row_sum;
 		}
@@ -47,7 +52,7 @@ def bind_cubic_warp(matrix, shape):
 		""", "lftomo_detector_native_cubic",
 	)
 	def apply(image):
-		return warp(image, weights, *inverse.ravel(), height, width, size=height * width).reshape(height, width)
+		return warp(image, weights, *inverse.ravel(), height, width, size=image.size).reshape(image.shape)
 	return apply
 
 
@@ -58,12 +63,13 @@ def bind_cubic_column_remap(columns, shape):
 	long. ``shape`` is the source plane: each of its ``shape.Y`` output rows
 	reads only its own source row, which is ``shape.X`` samples wide and
 	replicates its edge samples. The returned function maps a float32 source
-	device plane, which may be strided, to a new ``(shape.Y, N)`` plane.
+	device block ``(..., shape.Y, shape.X)``, which may be strided, to a new
+	``(..., shape.Y, N)`` block.
 	"""
 	import cv2
 	import cupy as cp
 
-	height, width = shape.Y, shape.X
+	width = shape.X
 	columns = np.ascontiguousarray(columns, np.float32).reshape(1, -1)
 	count = columns.shape[1]
 	rows = np.zeros_like(columns)
@@ -95,5 +101,6 @@ def bind_cubic_column_remap(columns, shape):
 	)
 
 	def apply(image):
-		return remap(image, weights, sources, count, width, size=height * count).reshape(height, count)
+		rows = image.shape[:-1]
+		return remap(image, weights, sources, count, width, size=image.size // width * count).reshape(*rows, count)
 	return apply
