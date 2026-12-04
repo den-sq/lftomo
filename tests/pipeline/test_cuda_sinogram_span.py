@@ -169,6 +169,43 @@ def test_fused_gridrec_matches_the_unfused_spans(layout, block_rows, monkeypatch
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("block_rows", ["window", 2])
+def test_stages_that_change_nothing_leave_the_fused_span_whole(layout, block_rows, monkeypatch):
+	pytest.importorskip("cupy")
+	pytest.importorskip("gridrec_gpu")
+	sinograms = _sinograms(rows=9)
+	_forced_blocks(monkeypatch, block_rows)
+	expected, _plan = _run(_stages(), _state(sinograms, layout), layout)
+
+	def changes_nothing(kind, algorithm, **params):
+		return create_stage(StageConfig(kind=kind, algorithm=algorithm, params=params))
+
+	vo_dead, vo_large, vo_sort, center, gridrec = _stages()
+	# Between Vo Stages, before the manual center and before Gridrec.
+	stages = [
+		vo_dead, changes_nothing("geometry", "movement", y=0, x=0), vo_large, vo_sort,
+		changes_nothing("phase", "beta_scale", enabled=False), center,
+		changes_nothing("phase", "negative_log", enabled=False), gridrec,
+	]
+	events = []
+	actual, plan = _run(stages, _state(sinograms, layout), layout, events)
+
+	assert [(segment.kind, segment.start, segment.stop) for segment in plan.segments] == [
+		(ExecutionKind.CUDA_SINOGRAM, 0, 8),
+	]
+	np.testing.assert_array_equal(np.asarray(actual.working_array), np.asarray(expected.working_array))
+	assert actual.domain is DataDomain.RECON and actual.artifacts["center"].shape == (9,)
+	rows, theta, columns = sinograms.shape
+	completed, = (event for event in events if event.phase.value == "completed")
+	assert tuple(member.index for member in completed.span.members) == (0, 2, 3, 5, 7)
+	assert {(o.metric, o.scope): o.value for o in completed.resource_observations} == {
+		("host_to_device", "sinogram_data"): rows * theta * columns * 4,
+		("device_to_host", "reconstruction_data"): rows * columns * columns * 4,
+	}
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("edge_buffer_input", [False, True])
 def test_fused_gridrec_reads_its_cropped_input_columns(edge_buffer_input, monkeypatch):
 	pytest.importorskip("cupy")
