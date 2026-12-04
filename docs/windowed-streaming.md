@@ -163,8 +163,15 @@ reconstructs on the device, the next window has only its gather left, so the
 writers of a window overlap the next window's span instead: the next
 reconstruction waits only for this window's reconstruction, and windows are
 still written one at a time, in order. One more reconstruction window is then
-live while it is written. The shared-memory capacity check does not model
-either overlap. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
+live while it is written. The shared-memory capacity check replays both
+overlaps. The next window allocates while the previous one holds its
+reconstruction input, its reconstruction and its per-window artifacts, which
+the runner retires only after the next window's gather and filters; after a
+fused span, one more window holds its reconstruction while it is written. The
+two threads race, and the winner can change from window to window, so the
+check follows every order of the two threads' allocations and retirements in
+each window and takes the largest peak; orders that leave the same buffers
+are followed once. A segment that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
 segments share the same run-owned process executor.
@@ -183,11 +190,15 @@ Before each candidate starts, the run log reports the resolved root, each
 boundary's estimated file bytes, and their coexisting peak. All boundary files
 remain on disk until that candidate exits, so this peak is their sum, including
 NPY headers and excluding filesystem overhead. Free space is sampled at that
-point, including the effect of any retained earlier candidates. Insufficient
-space produces an advisory warning; it does not refuse the run. Select a root
-with enough capacity for the reported files. The `intermediate_storage` record
-in the resolved plan, result artifacts, and `recon_run.yaml` preserves these
-estimates and the sampled available bytes.
+point, including the effect of any retained earlier candidates. When the root
+is on the `/dev/shm` filesystem (the nearest existing directory has the same
+device), the files take the tmpfs that also holds the shared buffers, so the
+shared-memory capacity check adds them, and the files earlier candidates
+retain, to its peak and refuses a run that does not fit. Otherwise,
+insufficient space produces only an advisory warning; it does not refuse the
+run. Select a root with enough capacity for the reported files. The
+`intermediate_storage` record in the resolved plan, result artifacts, and
+`recon_run.yaml` preserves these estimates and the sampled available bytes.
 
 Successful `recon_run.yaml` manifests also record segment geometry,
 intermediate paths, completion, layout, dtype, domain, and retention policy.

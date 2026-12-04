@@ -352,8 +352,8 @@ overlaps this window's writer; instead the writer overlaps the next window's
 span: the next span waits only for this window's reconstruction, and windows
 are still written one at a time, in order. This keeps one more
 reconstruction window in shared memory while it is written (8.7 GB for 16
-slices of 11,632 columns), which the capacity check does not model. The span
-reports the row upload as `sinogram_data` and the plane download as
+slices of 11,632 columns), which the shared-memory capacity check counts. The
+span reports the row upload as `sinogram_data` and the plane download as
 `reconstruction_data`.
 
 ## CUDA Gridrec

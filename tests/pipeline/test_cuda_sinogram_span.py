@@ -399,6 +399,30 @@ def test_runner_reconstructs_in_the_fused_span(tmp_path, directional_scan, axis,
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("axis", ["Y", "Theta"])
+def test_capacity_check_covers_the_window_written_during_the_next_fused_span(
+	tmp_path, directional_scan, axis, monkeypatch,  # noqa: F811
+):
+	pytest.importorskip("cupy")
+	pytest.importorskip("gridrec_gpu")
+	from lftomo.runner import run_reconstruction
+	from tests.test_runner import _peak_parts, _shm_preflight
+
+	peaks, room = _shm_preflight(monkeypatch)
+	config = WindowConfig(rows=6) if axis == "Y" else WindowConfig(rows=6, theta=4, axis="Theta")
+	pipeline = _fused_pipeline(tmp_path)
+	result, = run_reconstruction(pipeline, directional_scan, tmp_path / "out", GPU, window_config=config)
+	peak, = peaks
+	measured = result.artifacts["measured_shared_memory_bytes"]
+	assert measured <= peak
+	room["available"] = peak - 1
+	with pytest.raises(MemoryError) as error:
+		run_reconstruction(pipeline, directional_scan, tmp_path / "again", GPU, window_config=config)
+	# The run allocated more than its window plans alone.
+	assert _peak_parts(str(error.value))["planned"] < measured
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("failing", ["write", "reconstruction"])
 def test_runner_raises_a_failure_of_a_window_written_after_its_fused_span(
 	tmp_path, directional_scan, failing, monkeypatch,  # noqa: F811
