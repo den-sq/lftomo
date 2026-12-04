@@ -366,9 +366,7 @@ class StorageBackend(ABC):
 		CuPy's device allocator keeps the freed device blocks cached.
 		"""
 		self.__dict__.pop("_cuda_artifacts", None)
-		cupy = sys.modules.get("cupy")
-		if cupy is not None:
-			cupy.get_default_pinned_memory_pool().free_all_blocks()
+		_release_pinned_staging()
 
 	def create_intermediate_directory(self, root: Path, *, retain: bool) -> Path:
 		"""Create a fresh directory; process-backed owners also track owner death."""
@@ -410,6 +408,14 @@ class StorageBackend(ABC):
 	@abstractmethod
 	def unpin(self, buffer: ManagedBuffer, *, owner: str) -> None:
 		"""Release one external liveness pin."""
+
+
+def _release_pinned_staging() -> None:
+	"""Free the pinned host blocks CUDA spans left in CuPy's pool for later windows."""
+
+	cupy = sys.modules.get("cupy")
+	if cupy is not None:
+		cupy.get_default_pinned_memory_pool().free_all_blocks()
 
 
 class PipelineRunContext:
@@ -535,6 +541,9 @@ class PipelineRunContext:
 					cleanup.callback(buffer.close)
 				if self.executor is not None:
 					cleanup.callback(self.executor.close)
+				if self.storage is None:
+					# Spans without a backend lease staging from StorageBackend directly.
+					cleanup.callback(_release_pinned_staging)
 		finally:
 			self.executor = None
 			self._entered = False

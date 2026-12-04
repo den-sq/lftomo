@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import ExitStack
 from dataclasses import asdict, replace
 from typing import Literal
 
@@ -33,7 +32,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import LocalArray, StorageBackend, buffer_view
+from lftomo.storage import LocalArray, buffer_view
 from lftomo.util.shapes import FlatFieldOrder, Proj, ProjOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
 from .read import _fill_generated_edges, _read_window
@@ -179,8 +178,11 @@ class WeightedNormalizeStage(Stage):
 		return self.run_projections(state)
 
 	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
-		"""Normalize assigned projections; a CUDA plane can feed its planned device tail."""
-		from lftomo.prep.flat import _weighted_normalize_projection
+		"""Normalize assigned projections; CUDA batches can feed their planned device tail.
+
+		``consume`` receives each normalized ``(K, Y, X)`` device block before its download.
+		"""
+		from lftomo.prep.flat import _ZERO_GAIN_MESSAGE, _weighted_normalize_projection
 
 		if state.backend.name != "numpy":
 			raise TypeError("WeightedNormalizeStage currently requires the NumPy backend")
@@ -206,37 +208,19 @@ class WeightedNormalizeStage(Stage):
 		flats = _flat_fields(state, working, layout)[FlatFieldOrder.point_index(
 			Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 		)]
-		selection = layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))
-		working, raw = working[selection], raw[selection]
-
 		scope = TomoWindow.from_bounds(
 			state.dataset.physical_shape, dtype=state.dataset.dtype,
 			work_dtype=state.dataset.work_dtype,
 		)
-		held = state.source_window.with_pad().int_iter("Theta")
-		uploaded = downloaded = 0
-		with ExitStack() as leases:
-			if xp is not np:
-				storage = state.storage if state.storage is not None else StorageBackend
-				plane = writes.internal.shape.extract(Proj)
-				# CuPy has no non-native byte order; HDF5 or TIFF sources can supply one.
-				upload_dtype = raw.dtype.newbyteorder("=")
-				source = leases.enter_context(storage.cuda_workspace(plane, upload_dtype)).array()
-				target = leases.enter_context(storage.cuda_workspace(plane, working.dtype)).array()
-				# The run-managed host maps are uploaded once for this window.
-				flats = xp.asarray(flats)
+
+		if xp is np:
+			held = state.source_window.with_pad().int_iter("Theta")
+			selection = layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))
+			targets, sources = working[selection], raw[selection]
 			for local_index in state.work_indices("Theta"):
-				image = working[layout.point_index(Theta=local_index)]
-				if xp is np:
-					source = target = image
-				else:
-					if checkpoint is not None:
-						checkpoint()
-					source.set(np.ascontiguousarray(raw[layout.point_index(Theta=local_index)], dtype=upload_dtype))
-					uploaded += source.nbytes
 				_weighted_normalize_projection(
-					target,
-					source,
+					targets[layout.point_index(Theta=local_index)],
+					sources[layout.point_index(Theta=local_index)],
 					flats,
 					writes.rescope(
 						pos=Theta(held[local_index]),
@@ -244,13 +228,28 @@ class WeightedNormalizeStage(Stage):
 					),
 					scope,
 					self.params.pre_sub,
-					array_namespace=xp,
 				)
-				if xp is not np:
-					if consume is not None:
-						consume(target, state)
-					image[...] = xp.asnumpy(target)
-					downloaded += target.nbytes
+			return _finish_normalization(state, output)
+
+		from lftomo.pipeline.execution import _stream_cuda_projections
+
+		# The run-managed host maps go up once for this window.
+		flats = xp.asarray(flats)
+		invalid = xp.zeros((), dtype=bool)
+
+		def process(source, target, projections):
+			xp.logical_or(invalid, _weighted_normalize_projection(
+				target, source, flats, projections, scope, self.params.pre_sub, array_namespace=xp,
+			), out=invalid)
+			if consume is not None:
+				consume(target)
+
+		uploaded, downloaded = _stream_cuda_projections(
+			state, raw, working, writes, writes, dtype=working.dtype, process=process, checkpoint=checkpoint,
+		)
+		# One check per window, after the batches have finished.
+		if invalid:
+			raise ValueError(_ZERO_GAIN_MESSAGE)
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
 		return _finish_normalization(state, output)

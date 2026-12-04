@@ -257,7 +257,10 @@ class BeamBandShiftNormalizeStage(Stage):
 		return self.run_projections(state)
 
 	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
-		"""Normalize each prepared plane and optionally apply its planned device tail."""
+		"""Normalize each prepared plane and optionally apply its planned device tail.
+
+		``consume`` receives each normalized device plane as a one-plane ``(1, Y, X)`` block.
+		"""
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
 		xp = np
@@ -383,7 +386,7 @@ class BeamBandShiftNormalizeStage(Stage):
 				_fill_generated_edges(image, kept, Proj)
 				if xp is not np:
 					if consume is not None:
-						consume(image, state)
+						consume(image[None])
 					host_image[...] = xp.asnumpy(image)
 			if transfer_observer is not None:
 				transfer_observer(transferred, transferred)
