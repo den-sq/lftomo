@@ -7,6 +7,7 @@ from multiprocessing.connection import Connection
 import os
 from os import PathLike
 from pathlib import Path
+import sys
 import threading
 from typing import Sequence
 
@@ -22,7 +23,7 @@ from lftomo.storage import FileBackedNPArray, buffer_view
 
 from .mem import SharedNPArray, SharedNPManager
 from .shapes import (
-	ReconOrder, ContigMemIter, DataRange, DataShape, MemAddressIter,
+	ReconOrder, ContigMemIter, DataRange, DataShape, IntIter, MemAddressIter,
 	ProjOrder, SinoOrder, Theta, Y,
 )
 from .window import TomoWindow
@@ -79,7 +80,11 @@ def byteread_helper(target: memoryview, image: PathLike, source_offsets: int | A
 def _direct_tiff_page(page) -> tuple[tuple[int, int], np.dtype, int]:
 	if page.compression != 1 or not page.is_contiguous:
 		raise ValueError("direct TIFF reading requires uncompressed contiguous pages")
-	return page.shape, np.dtype(page.dtype), int(page.dataoffsets[0])
+	dtype = np.dtype(page.dtype)
+	# Rows are copied as stored, into a buffer of this process's byte order.
+	if dtype.itemsize > 1 and page.parent.byteorder != {"little": "<", "big": ">"}[sys.byteorder]:
+		raise ValueError("direct TIFF reading requires files in this machine's byte order")
+	return page.shape, dtype, int(page.dataoffsets[0])
 
 
 def _tiff_stack_page_offset(source_files: Sequence[PathLike]) -> int | None:
@@ -315,95 +320,110 @@ def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) 
 		advise()
 
 
-def _tiff_read_geometry(
-	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	layout: type[DataShape], source_page_offset: int | None,
-) -> tuple[list[tuple[Path, int]], DataShape, DataShape, DataRange, DataRange]:
+def _tiff_read_sources(
+	source_files: Sequence[PathLike], target_mem, window: TomoWindow, source_page_offset: int | None,
+) -> tuple[ProjOrder, list[tuple[Path, int]]]:
+	"""Check a window's target and return the stack's shape and each projection's file and data offset."""
+
 	physical_shape, dtype, sources = _tiff_window_sources(source_files, window, source_page_offset)
 	if np.dtype(window.dtype) != dtype:
 		raise ValueError("TIFF dtype changed after the plan-time metadata probe")
 	if window.pos + window.shape > physical_shape:
 		raise ValueError("TIFF source shape changed after the plan-time metadata probe")
+	layout = type(target_mem.shape)
 	expected = window.with_pad().frange.length.to(layout)
-	if target_mem.shape != expected or target_mem.dtype != dtype:
+	if layout not in (ProjOrder, SinoOrder) or target_mem.shape != expected or target_mem.dtype != dtype:
 		raise ValueError(
 			f"target must have shape {expected} and dtype {dtype}, "
 			f"got {target_mem.shape} and {target_mem.dtype}"
 		)
+	return physical_shape, sources
+
+
+try:
+	_IOV_MAX = os.sysconf("SC_IOV_MAX")
+except (AttributeError, ValueError, OSError):
+	_IOV_MAX = 1024
+
+
+def _read_runs(target: memoryview, path: PathLike, address: int, runs: list[tuple[int, int]]) -> None:
+	"""Read a file's consecutive bytes from ``address`` into the target's ``(offset, bytes)`` runs.
+
+	``os.preadv`` places all of them with one positioned system call; one more
+	follows only if the kernel returns part of the request. A file that ends
+	first is an error. Without ``preadv``, one seek and one read per run,
+	after checking the file's size.
+	"""
+
+	if not hasattr(os, "preadv"):
+		if os.stat(path).st_size < address + sum(size for _offset, size in runs):
+			raise ValueError(f"{path} ends before the image rows read at byte {address}")
+		offsets = [offset for offset, _size in runs]
+		byteread_helper(target, path, address, offsets if len(runs) > 1 else offsets[0], runs[0][1])
+		return
+	views = [target[offset:offset + size] for offset, size in runs]
+	descriptor = os.open(path, os.O_RDONLY)
+	try:
+		done = 0
+		while done < len(views):
+			count = os.preadv(descriptor, views[done:done + _IOV_MAX], address)
+			if not count:
+				raise ValueError(f"{path} ends before the image rows read at byte {address}")
+			address += count
+			while count:
+				size = len(views[done])
+				if count < size:
+					views[done] = views[done][count:]
+					break
+				count -= size
+				done += 1
+	finally:
+		os.close(descriptor)
+		for view in views:
+			view.release()
+
+
+def _read_tiff_files(
+	target_mem, window: TomoWindow, physical_shape: ProjOrder, projections: DataRange,
+	sources: Sequence[tuple[Path, int]],
+) -> None:
+	"""Read the window's rows of each file into its projection of a projection- or sinogram-order target.
+
+	``projections`` holds the target's Theta positions of ``sources``, in order.
+	A file's rows are consecutive bytes; every projection's rows lie at the same
+	offsets from its Theta position, so the addresses are found once and each file
+	takes one positioned read.
+	"""
+
+	dtype = np.dtype(target_mem.dtype)
 	source_stride = physical_shape.stride(dtype)
-	target_stride = expected.stride(dtype)
+	target_stride = target_mem.shape.stride(dtype)
 	y = window.axis_slice("Y")
-	source_rows = Y.drange(y.start, y.stop, y.step)
+	source_address, source_size = _contiguous_address(
+		Y.drange(y.start, y.stop, y.step), offset=0, shape=window.shape, stride=source_stride,
+	)
 	y = window.internal.axis_slice("Y")
-	target_rows = Y.drange(y.start, y.stop, y.step)
-	return sources, source_stride, target_stride, source_rows, target_rows
-
-
-def distribute_tiff_read(
-	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	thread_max: int = cpu_count() * 2, *, source_page_offset: int | None = None,
-) -> None:
-	"""Read a canonical source window into a projection-order buffer."""
-
-	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
-		source_files, target_mem, window, ProjOrder, source_page_offset,
-	)
-	target = byte_buffer(target_mem)
-	calls = []
-	for target_theta, (path, page_offset) in enumerate(sources):
-		source_address, source_size = _contiguous_address(
-			source_rows, offset=page_offset, shape=window.shape, stride=source_stride,
-		)
-		theta_address = _address(
-			Theta.drange(target_theta, target_theta + 1, 1), offset=0, stride=target_stride,
-		)
-		if target_stride.Y != source_stride.Y:
-			target_offsets = list(target_rows.get_iter(partial(
-				MemAddressIter,
-				offset=theta_address + window.internal.axis_slice("X").start * target_stride.X,
-				stride=target_stride,
-			)))
-			calls.append((target, path, source_address, target_offsets, source_stride.Y))
+	rows = [int(offset) for offset in Y.drange(y.start, y.stop, y.step).get_iter(partial(
+		MemAddressIter, offset=window.internal.axis_slice("X").start * target_stride.X, stride=target_stride,
+	))]
+	row_size = source_stride.Y
+	if source_size != len(rows) * row_size:
+		raise ValueError("TIFF source and target rows are not equivalent")
+	# Rows that follow each other in the target, as in a projection-order target
+	# without column padding, are one run.
+	runs = []
+	for offset in rows:
+		if runs and runs[-1][0] + runs[-1][1] == offset:
+			runs[-1][1] += row_size
 		else:
-			target_address, target_size = _contiguous_address(
-				target_rows, offset=theta_address, shape=target_mem.shape, stride=target_stride,
-			)
-			if source_size != target_size:
-				raise ValueError("TIFF source and projection target rows are not equivalent")
-			calls.append((target, path, source_address, target_address, source_size))
-	with ThreadPool(min(thread_max, len(calls))) as pool:
-		pool.starmap(byteread_helper, calls)
-
-
-def distribute_tiff_sinogram_read(
-	source_files: Sequence[PathLike], target_mem: SharedNPArray, window: TomoWindow,
-	thread_max: int = cpu_count() * 2, *, source_page_offset: int | None = None,
-) -> None:
-	"""Read a canonical source window into a sinogram-order buffer."""
-
-	(sources, source_stride, target_stride, source_rows, target_rows) = _tiff_read_geometry(
-		source_files, target_mem, window, SinoOrder, source_page_offset,
-	)
+			runs.append([offset, row_size])
 	target = byte_buffer(target_mem)
-	calls = []
-	for target_theta, (path, page_offset) in enumerate(sources):
-		source_address, source_size = _contiguous_address(
-			source_rows, offset=page_offset, shape=window.shape, stride=source_stride,
-		)
-		theta_address = _address(
-			Theta.drange(target_theta, target_theta + 1, 1), offset=0, stride=target_stride,
-		)
-		target_offsets = list(target_rows.get_iter(partial(
-			MemAddressIter,
-			offset=theta_address + window.internal.axis_slice("X").start * target_stride.X,
-			stride=target_stride,
-		)))
-		row_size = source_stride.Y
-		if source_size != len(target_offsets) * row_size:
-			raise ValueError("TIFF source and sinogram target rows are not equivalent")
-		calls.append((target, path, source_address, target_offsets, row_size))
-	with ThreadPool(min(thread_max, len(calls))) as pool:
-		pool.starmap(byteread_helper, calls)
+	try:
+		for position, (path, page_offset) in zip(projections.get_iter(IntIter), sources, strict=True):
+			base = _address(Theta.drange(position, position + 1, 1), offset=0, stride=target_stride)
+			_read_runs(target, path, page_offset + source_address, [(base + offset, size) for offset, size in runs])
+	finally:
+		target.release()
 
 
 def get_file_set(source_files: ArrayLike, shape: type = ProjOrder):

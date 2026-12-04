@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, TimeoutError
+from concurrent.futures import Future, ProcessPoolExecutor, TimeoutError, wait
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import ExitStack
 from copy import copy
@@ -1163,28 +1163,70 @@ class PipelineExecutor:
 			pool.shutdown(wait=True, cancel_futures=True)
 
 	def submit_all(self, function: Callable, arguments: Iterable[tuple]) -> list[Any]:
+		return self._collect(self._submit(function, arguments))
+
+	def _submit(self, function: Callable, arguments: Iterable[tuple]) -> list[Future]:
+		"""Queue tasks without waiting for them; ``_collect`` waits, ``_abandon`` cancels."""
+
 		futures = []
 		try:
 			pool = self._ensure_pool()
-			futures = [pool.submit(function, *args) for args in arguments]
-			return [future.result(timeout=self.timeout_seconds) for future in futures]
-		except TimeoutError as error:
-			self._kill_pool()
-			raise WorkerTimeoutError(
-				f"pipeline worker exceeded {self.timeout_seconds} seconds"
-			) from error
-		except BrokenProcessPool:
-			self._kill_pool()
+			for args in arguments:
+				futures.append(pool.submit(function, *args))
+		except BaseException as error:
+			self._stop(futures, error)
 			raise
-		except BaseException:
-			# A completed deterministic kernel error does not poison the worker.
-			# If sibling tasks remain live, terminate the pool so they cannot mutate
-			# shared buffers after the parent has observed failure.
+		return futures
+
+	def _collect(self, futures: Sequence[Future]) -> list[Any]:
+		"""Return the results of submitted tasks in order, with the Stage deadline.
+
+		Each task's deadline runs while the coordinator waits for it. A task that
+		raises ``TimeoutError`` itself, as an I/O timeout does, fails with that
+		error; only a task still running at its deadline is a worker timeout.
+		"""
+
+		results = []
+		try:
 			for future in futures:
-				future.cancel()
-			if any(not future.done() for future in futures):
-				self._kill_pool()
+				if not wait((future,), timeout=self.timeout_seconds).done:
+					break
+				results.append(future.result())
+			else:
+				return results
+		except BaseException as error:
+			self._stop(futures, error)
 			raise
+		self._kill_pool()
+		raise WorkerTimeoutError(f"pipeline worker exceeded {self.timeout_seconds} seconds")
+
+	def _stop(self, futures: Sequence[Future], error: BaseException) -> None:
+		if isinstance(error, BrokenProcessPool):
+			self._kill_pool()
+			return
+		# A completed deterministic kernel error does not poison the worker.
+		# If sibling tasks remain live, terminate the pool so they cannot mutate
+		# shared buffers after the parent has observed failure.
+		for future in futures:
+			future.cancel()
+		if any(not future.done() for future in futures):
+			self._kill_pool()
+
+	def _abandon(self, futures: Sequence[Future]) -> None:
+		"""Cancel queued tasks and wait for running ones, ignoring their outcome.
+
+		The caller is already failing, and the tasks' buffers outlive this wait.
+		"""
+
+		for future in futures:
+			future.cancel()
+		try:
+			_, running = wait(futures, timeout=self.timeout_seconds)
+		except BaseException:
+			self._kill_pool()
+			raise
+		if running:
+			self._kill_pool()
 
 	def run_projection_stage(self, state: PipelineState, stage: Stage) -> PipelineState:
 		"""Dispatch assigned projections while retaining parent-owned handoff."""

@@ -285,7 +285,8 @@ and segments, including intermediate reloads, per-role reservation maxima, and
 retirement between windows. The manager keeps each segment until the run ends,
 so the peak is everything the replay allocates. The final segment is replayed as
 the runner overlaps its windows, in every order the two threads can take,
-which keeps an extra window's buffers live (see
+which keeps an extra window's buffers live, and a sweep that reads each next
+window ahead holds that window's raw buffer as well (see
 [windowed streaming](windowed-streaming.md)). When `--intermediate-root`
 is on the `/dev/shm` filesystem, the peak also includes the intermediate files
 and those that earlier candidates retain. Planning and the manager share the
@@ -317,7 +318,17 @@ prospective outputs before the parent commits the handoff.
 
 I/O remains on I/O-oriented paths. TIFF output submits `(handle, index, path,
 dtype)` tasks, while single-file HDF5 and Neuroglancer writers retain their
-bounded chunk behavior. Engine-dispatched Stages, including TomoPy, ASTRA and
+bounded chunk behavior. `read.tiff_stack` allocates each window's raw buffer in
+the coordinator and submits contiguous shares of the window's files, at most
+`threads` of them and one per worker by default: each worker reopens the buffer
+by name, reads each file's rows with one positioned read (`os.preadv` where
+the platform has it), and copies the detector edges into its projections'
+generated rows and columns. Without a run executor, as on a storage backend
+used outside `PipelineRunContext` or after it, the Stage reads the files in
+order in its own process; it starts no pool or threads. A file that ends
+before the rows read is an error, as is one whose multi-byte samples are not
+in the machine's byte order. The HDF5 reader keeps `read_direct`. Engine-dispatched
+Stages, including TomoPy, ASTRA and
 Torch super-resolution, remain serial at the orchestration level and receive
 an internal-core budget capped by the run's worker count. Plain ndarray-only
 execution is deliberately serial so hermetic tests never depend on process
@@ -336,7 +347,10 @@ limits each pipeline independently; concurrent experiment candidates retain
 their separate worker budgets.
 
 `Recon.process_workers` selects the pool size; the production default is at
-most four workers. `Recon.worker_timeout_seconds` applies a per-task deadline.
+most four workers. `Recon.worker_timeout_seconds` applies a per-task deadline,
+counted while the coordinator waits for the task, so it includes time the task
+waits behind earlier tasks on the pool. A task that raises `TimeoutError`
+itself, such as an I/O timeout on a network mount, fails with that error.
 A shared/canonical reconstruction YAML should normally leave both unset so it
 stays portable across machines; the fields are per-run overrides until a
 runner-level machine-profile interface is added.

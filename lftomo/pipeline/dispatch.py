@@ -73,9 +73,10 @@ _OUT_OF_PLACE_PROCESS = {
 }
 _COMPOSITE_PROCESS = {"phase.multimaterial"}
 _THREAD_IO = {
-	"read.hdf5_dxchange", "read.tiff_stack", "write.hdf5_volume", "write.neuroglancer", "write.npy_volume",
+	"read.hdf5_dxchange", "write.hdf5_volume", "write.neuroglancer", "write.npy_volume",
 }
-_PROCESS_WRITERS = {"write.tiff_slices"}
+# File I/O Stages whose workers read or write their own files, by kernel.
+_PROCESS_IO = {"read.tiff_stack": "_read_tiff_share", "write.tiff_slices": "write_tiff_slice_kernel"}
 _ENGINE = {
 	"center.entropy_local", "center.pc", "center.vo",
 	"recon.bp_cuda", "recon.cgls_cuda", "recon.em_cuda", "recon.fbp_cuda",
@@ -90,7 +91,7 @@ def _build_stage_dispatch() -> dict[str, DispatchSpec]:
 
 	groups = (
 		_PROJECTION_PROCESS, _BOUNDED_PROCESS, _OUT_OF_PLACE_PROCESS,
-		_THREAD_IO, _PROCESS_WRITERS, _ENGINE, _SERIAL, _COMPOSITE_PROCESS,
+		_THREAD_IO, set(_PROCESS_IO), _ENGINE, _SERIAL, _COMPOSITE_PROCESS,
 	)
 	seen: set[str] = set()
 	for group in groups:
@@ -111,8 +112,8 @@ def _build_stage_dispatch() -> dict[str, DispatchSpec]:
 			"manager_owned_parallel_fill",
 			reason="parent allocates output; workers fill assigned ranges of the held window",
 		)
-	for key in _PROCESS_WRITERS:
-		result[key] = _dispatch(DispatchKind.PROCESS, "write_tiff_slice_kernel")
+	for key, kernel in _PROCESS_IO.items():
+		result[key] = _dispatch(DispatchKind.PROCESS, kernel)
 	for key in _THREAD_IO:
 		result[key] = _dispatch(DispatchKind.THREAD, "stage_io_chunks")
 	for key in _ENGINE:
