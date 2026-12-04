@@ -446,3 +446,49 @@ def test_intermediates_clean_up_by_default_and_retained_runs_start_fresh(tmp_pat
 	rerun = _run(pipeline, directional_scan, tmp_path / "rerun", retained_config)
 	assert first_directories < set(intermediate_root.iterdir())
 	_assert_same_reconstruction(rerun, clean, range(16))
+
+
+@pytest.mark.system
+@pytest.mark.integration
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_cuda_projection_theta_windows_match_one_theta_window(tmp_path, directional_scan, precision):
+	"""Batched CUDA projection spans give each Theta window's projections the result of one window."""
+
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend
+
+	pipeline = tmp_path / "pipeline.yaml"
+	_write_yaml(pipeline, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted", "params": {"device": "cuda"}},
+		{"kind": "filter", "algorithm": "zinger", "params": {"device": "cuda"}},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": {
+			"alpha": 0.5, "device": "cuda", "precision": precision,
+		}},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3}},
+		{"kind": "recon", "algorithm": "gridrec", "params": {"center": 8.0, "ncore": 1}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]})
+
+	def run(output, theta):
+		run_reconstruction(
+			pipeline, directional_scan, output, Backend(name="numpy", supports_gpu=True),
+			window_config=WindowConfig(rows=6, theta=theta, axis="Theta"),
+		)
+		paths = sorted(output.glob("slice_*.tif"))
+		return [path.name for path in paths], np.stack([tf.memmap(path, mode="r") for path in paths])
+
+	# All 13 projections in one Theta window, then four Theta windows.
+	whole = run(tmp_path / "whole", 13)
+	windowed = run(tmp_path / "windowed", 4)
+	assert windowed[0] == whole[0] == [f"slice_{row:03d}.tif" for row in range(16)]
+	assert np.ptp(whole[1]) > 0
+	if precision == "float64":
+		np.testing.assert_array_equal(windowed[1], whole[1])
+	else:
+		# cuFFT promises no bitwise result across batch sizes; float32
+		# rounding of order-one attenuation reaches the slices through Gridrec.
+		np.testing.assert_allclose(windowed[1], whole[1], rtol=1e-5, atol=1e-5 * np.abs(whole[1]).max())

@@ -120,8 +120,11 @@ Select the actual scientific parameters independently of the device. The
 runner needs `--gpu` and a compatible CuPy installation. Programmatic callers
 use the existing `Backend(name="numpy", supports_gpu=True)` declaration. CUDA
 Paganin currently rejects slope/material retrieval and terminal phase variants.
-The shared CPU formulas still own spline coefficients and the Fourier transfer;
-their existing precision is preserved, including float64 intermediates.
+The shared CPU formulas still own spline coefficients and the Fourier transfer.
+The Paganin filter's `precision` selects the transfer dtype and the transforms
+on both devices: `float64` keeps each device's earlier transform pair and
+`float32` runs single-precision real transforms; see
+[the pipeline API](api-pipeline.md).
 
 Portable GPU checks can run on either worker's configured CUDA environment:
 
@@ -143,17 +146,54 @@ contract in [calibration bundles](calibration-bundles.md). When an enabled
 CUDA alpha Paganin filter precedes an enabled negative-log stage, the planner
 selects one `CUDA_PROJECTION` segment. Only
 [stages that change nothing](api-pipeline.md#stages-that-change-nothing), such
-as a disabled negative log, may stand between them. The storage backend leases
-one coordinator-local padded projection for the segment. The filter writes
-the working dtype into this allocation and negative log consumes that view.
-The point operation honors the configured clipping and sign. Only the
-filter's write extent is downloaded. The same lease backs a standalone CUDA
-filter. CuPy controls the temporary FFT allocations and its allocator cache.
+as a disabled negative log, may stand between them. The filter writes the
+working dtype into the leased planes and negative log consumes that view. The
+point operation honors the configured clipping and sign. Only the filter's
+write extent is downloaded. The same leases back a standalone CUDA filter.
+CuPy controls the temporary FFT allocations and its allocator cache.
 
 The span reports projection upload and download bytes. Filter upload and FFT
 workspace are separate costs. The segment's coordinator time includes the
 completed downloads. Other stage boundaries retain their own storage and
 dispatch behavior.
+
+### Projection batches
+
+The span processes runs of up to `K` consecutive assigned projections
+together. `K` is as many projections as fit a 2 GiB device budget at 64 bytes
+per read-canvas sample, at most half the free device memory (counting CuPy's
+cached blocks, within `CUPY_GPU_MEMORY_LIMIT`), and at most the window's
+assigned projections; for an AAA588 Theta window, whose read canvas
+is 90 x 11,905 samples, it is 31. The span takes the plane shapes, the
+downloaded region and each batch's projections from the head Stage's read and
+write windows. The storage backend leases two `(K, Y, X)` upload blocks in the
+source dtype, two blocks of the head Stage's write region in the working dtype
+and, for a normalizer, one working block. Kernels and their temporaries run on
+the current CuPy stream, so later spans and stages reuse the same pool arena.
+Each batch goes up from pinned staging on one non-blocking copy stream and its
+write region comes down into pinned staging on another, while the next batch
+is computed; the host waits for a batch only to reuse its slots two batches
+later. CuPy's pinned pool keeps the four staging slots for the next window's
+span, and the run context frees them when the run ends.
+
+Every member applies to a `(K, Y, X)` block with the result each plane would
+have alone: the zinger median is 1 x 3 x 3, distortion and skew remap each
+plane, float32 Paganin transforms four planes at a time, float64 Paganin
+transforms each plane with the earlier transform pair, and negative log is a
+point operation. Edge rows and columns are generated per plane. A float32
+Paganin remainder of fewer than four planes is padded with zero planes, so
+one cuFFT plan pair per canvas serves every batch and window. CuPy's plan
+cache keeps that pair, outside the batch budget. A cuFFT work area grows with
+the transform's batch, most for a width with a large prime factor: on a
+90 x 11,905 canvas (11,905 = 5 x 2,381) the four-plane pair holds 165 MiB
+where a 31-plane pair holds 1.3 GiB. On the 88 x 11,760 canvas that Paganin
+transforms in the AAA588 span it holds 32 MiB. Four planes transform within
+7% of the time of 31 on the RTX A6000.
+
+`precision: float64` reproduces the per-projection path bit for bit for every
+`K`. At float32 the outputs were also bit-identical for every `K` on the RTX
+A6000, but cuFFT does not promise that across GPUs or versions, so the tests
+compare float32 batches within float32 rounding.
 
 ### Detector projection kernels
 
@@ -226,27 +266,31 @@ span to that method by the same rule. For example:
   algorithm: negative_log
 ```
 
-Each raw projection is uploaded once, in its source dtype, to a leased
-plane. A big-endian source, which HDF5 or TIFF input can supply, is converted
-to native byte order on the host during that upload because CuPy has no
-non-native dtypes. The Stage writes the normalized working dtype into a second leased
-plane, which the following kernels and negative log consume. The
+Each raw projection is uploaded once, in its source dtype, in a batch of
+leased planes. A big-endian source, which HDF5 or TIFF input can supply, is
+converted to native byte order on the host as it is staged, because CuPy has no
+non-native dtypes. The Stage writes the normalized working dtype into a leased
+working block, which the following kernels and negative log consume. The
 normalizer's write region is downloaded once. The `flat_fields` artifact stays
 the run-managed host calibration, and its selected maps are uploaded once per
 Stage call, which is once per window. Without a following CUDA kernel, the
-Stage downloads each normalized projection itself. The span's upload counts
-the raw projections and its download counts the work-dtype output.
-Calibration upload is a separate cost.
+Stage downloads each normalized batch itself. The span's upload counts the raw projections and its download
+counts the work-dtype output. Calibration upload is a separate cost.
 
-The device path calls the CPU function through CuPy. The blended maps,
-subtraction and division are float64 and rounded once to float32. A zero
-gain takes the smallest nonzero gain magnitude. These are correctly rounded
-IEEE operations, and the CUDA and CPU outputs were bit-identical on the RTX
-A6000 where this was tested. The tests require agreement within float32
-tolerance. Each weighted average and the zero-gain check synchronize the
-device. The float64 maps and intermediates of each projection are CuPy
-allocations, additional to managed storage. `timing_source` is accepted, but neither path uses it: the weights
-come from the projection's index in the physical Theta range.
+The device path calls the CPU function through CuPy, on a batch and the window
+over its projections. Each projection's position in the physical Theta range
+is computed on the device from that window, as the same float64 division of
+integers the host makes. The blended maps, subtraction and division are
+float64 and rounded once to float32. A zero
+gain takes the smallest nonzero gain magnitude of its projection. These are
+correctly rounded IEEE operations, and the CUDA and CPU outputs were
+bit-identical on the RTX A6000 where this was tested. The tests require
+agreement within float32 tolerance. No batch synchronizes the host: weights,
+blends and the zero-gain replacement stay on the device, and a projection whose
+gain map is all zero is reported once the window's batches are done. The
+float64 maps and intermediates of a batch are CuPy allocations, additional to
+managed storage. `timing_source` is accepted, but neither path uses it: the
+weights come from the projection's index in the physical Theta range.
 
 ## Managed sinogram execution
 
