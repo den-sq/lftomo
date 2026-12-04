@@ -115,9 +115,10 @@ def test_zinger_then_paganin_keeps_the_owner_example_row_padding(owner_phase_sca
 	assert dataset.pad_before.Y == dataset.pad_after.Y == 21
 
 
-def test_native_geometry_change_invalidates_the_prepared_phase_filter():
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_native_geometry_change_invalidates_the_prepared_phase_filter(precision):
 	state = _state()
-	stage = PaganinFilterStage(alpha=0.06)
+	stage = PaganinFilterStage(alpha=0.06, precision=precision)
 	phase.prepare_phase_filter(stage, state)
 	before = state.artifacts["phase_filter"]
 	state.scan.geometry.sample_to_detector_m = 1.0
@@ -128,9 +129,13 @@ def test_native_geometry_change_invalidates_the_prepared_phase_filter():
 	after = state.artifacts["phase_filter"]
 	assert after is not before
 	assert not np.array_equal(before, after)
-	np.testing.assert_array_equal(after, phase._paganin_transfer(
+	transfer = phase._paganin_transfer(
 		(8, 8), alpha=0.06, energy_kev=20, pixel_size_um=10 / 3, ssd_cm=100 / 3,
-	))
+	)
+	# float32 keeps the half spectrum of the real transforms, rounded once.
+	expected = transfer if precision == "float64" else transfer[:, :5].astype(np.float32)
+	assert after.dtype == expected.dtype
+	np.testing.assert_array_equal(after, expected)
 
 
 def test_helical_planning_and_execution_use_effective_sample_pitch(monkeypatch):

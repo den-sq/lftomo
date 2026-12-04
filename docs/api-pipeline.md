@@ -107,6 +107,22 @@ host filter once per Stage call. CuPy owns FFT workspace and allocator caches;
 these are additional to managed host storage. CUDA does not support the
 slope/material path or the terminal `phase.paganin` variant.
 
+`phase.paganin_filter` and `phase.paganin` accept `precision: float32`, the
+default, or `precision: float64`; for `phase.paganin_filter` this holds on
+either device. It selects the dtype of the managed `phase_filter` and which
+transforms run.
+`float64` keeps the full-spectrum float64 transfer and the complex transform
+pair of earlier releases on each device, and reproduces their output bit for
+bit. On CPU that pair is double precision. On CUDA it is what it was before:
+CuPy transforms a float32 plane forward in single precision, and the product
+with the float64 transfer and the inverse transform are double precision.
+`float32` publishes the half spectrum of the same transfer, rounded once, and
+uses single-precision real transforms in both directions: SciPy on CPU, cuFFT
+through CuPy on CUDA. CPU and CUDA agree within float32 rounding when set the
+same way, and the two precisions differ by the rounding of single-precision
+transforms. On the slope path, `precision` selects the denominator's dtype, so
+the transforms follow it. `phase.paganin_phase_absorption` keeps float64.
+
 ```yaml
 - kind: phase
   algorithm: paganin

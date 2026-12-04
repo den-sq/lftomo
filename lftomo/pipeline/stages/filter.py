@@ -78,15 +78,16 @@ class ZingerFilterStage(ProjectionStage):
 		return super().run(state)
 
 	def cuda_kernel(self, state):
+		"""Filter a ``(K, Y, X)`` block of planes, each with its own 3x3 median."""
 		import cupy
 		from cupyx.scipy.ndimage import median_filter
 
 		selection, local = _projection_write_region(state, self)
 
-		def apply(image):
-			median = median_filter(image, size=3, mode="nearest")
-			result = cupy.where(image > 1.5 * median, median, image)
-			_fill_generated_edges(result[selection], local, Proj)
+		def apply(planes):
+			median = median_filter(planes, size=(1, 3, 3), mode="nearest")
+			result = cupy.where(planes > 1.5 * median, median, planes)
+			_fill_generated_edges(result[(slice(None), *selection)], local, ProjOrder)
 			return result
 
 		return apply

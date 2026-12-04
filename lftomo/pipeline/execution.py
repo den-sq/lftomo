@@ -214,6 +214,17 @@ def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
 	return state
 
 
+def _device_budget() -> int:
+	"""Free device memory, counting CuPy's cached blocks and capped by its pool limit (``CUPY_GPU_MEMORY_LIMIT``)."""
+	import cupy
+
+	pool = cupy.get_default_memory_pool()
+	free = cupy.cuda.runtime.memGetInfo()[0] + pool.total_bytes() - pool.used_bytes()
+	if pool.get_limit():
+		free = min(free, pool.get_limit() - pool.used_bytes())
+	return free
+
+
 def run_cuda_sinogram_segment(
 	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
 	failure_observer=None, transfer_observer=None,
@@ -256,14 +267,134 @@ def run_cuda_sinogram_segment(
 	return state
 
 
+# Device bytes for one batch of CUDA projection planes, at an estimated 64
+# bytes per read-canvas sample: raw and work planes, two staging slots of
+# each, and the kernels' temporaries (normalization blends in float64). A
+# batch takes at most this cap and half of ``_device_budget()``, which leaves
+# the other half to artifacts, cuFFT plans and pool fragmentation. CUDA
+# Paganin transforms a fixed number of planes at a time
+# (``phase._CUDA_FFT_PLANES``), so its plans do not grow with the batch.
+_CUDA_BATCH_BYTES = 2 << 30
+_CUDA_SAMPLE_BYTES = 64
+
+
+def _projection_batches(indices: Iterable[int], size: int) -> Iterator[tuple[int, int]]:
+	"""Group ascending buffer positions into runs of at most ``size`` consecutive ones."""
+
+	start = stop = None
+	for index in indices:
+		if start is not None and (index != stop or stop - start == size):
+			yield start, stop
+			start = None
+		if start is None:
+			start = index
+		stop = index + 1
+	if start is not None:
+		yield start, stop
+
+
+def _stream_cuda_projections(
+	state: PipelineState, source: np.ndarray, target: np.ndarray, reads: TomoWindow, writes: TomoWindow, *,
+	dtype: np.dtype, process: Callable, checkpoint=None,
+) -> tuple[int, int]:
+	"""Process the assigned projections on device in batches; return transferred bytes.
+
+	``source`` and ``target`` are host arrays in the state's layout; ``target``
+	may be ``source``. Each run of consecutive assigned projections uploads its
+	``reads`` planes once, in ``source``'s values in native byte order, through
+	pinned staging on a copy stream. ``process(raw, planes, projections)``
+	fills the ``dtype`` planes on the current stream; ``projections`` is
+	``writes`` over the batch's projections, and ``planes`` is ``raw`` when
+	``target`` is ``source`` in that dtype. Only ``writes`` comes down into
+	``target``, through pinned staging on another copy stream, while later
+	batches are processed. The host waits for a batch only to reuse its slots,
+	two batches later, and for the last two at the end.
+
+	Device allocations stay on the current stream, whose CuPy pool arena
+	later spans and stages reuse. The copy streams are non-blocking, so they
+	overlap work on the legacy default stream, and allocate nothing.
+	"""
+	import cupy
+	import cupyx
+
+	indices = list(state.work_indices("Theta"))
+	if not indices:
+		return 0, 0
+	held = state.source_window.with_pad().int_iter("Theta")
+	canvas, region = reads.internal, writes.internal
+	budget = min(_CUDA_BATCH_BYTES, _device_budget() // 2)
+	size = max(1, min(len(indices), budget // (canvas.shape.extract(Proj).prod() * _CUDA_SAMPLE_BYTES)))
+	planes = replace(canvas.shape.extract(ProjOrder), Theta=size)
+	written = replace(region.shape.extract(ProjOrder), Theta=size)
+	relative = region.rescope(pos=region.pos - canvas.pos)
+	selected = slice(None), relative.axis_slice("Y"), relative.axis_slice("X")
+	upload = source.dtype.newbyteorder("=")
+	dtype = np.dtype(dtype)
+	in_place = target is source and dtype == source.dtype
+	theta = state.layout.axis_of("Theta")
+	source = np.moveaxis(source, theta, 0)[:, canvas.axis_slice("Y"), canvas.axis_slice("X")]
+	target = np.moveaxis(target, theta, 0)[:, region.axis_slice("Y"), region.axis_slice("X")]
+	allocator = state.storage if state.storage is not None else StorageBackend
+	compute = cupy.cuda.get_current_stream()
+	upstream, downstream = cupy.cuda.Stream(non_blocking=True), cupy.cuda.Stream(non_blocking=True)
+	transferred = [0, 0]
+	pending = [None, None]
+	with ExitStack() as leases:
+		raw = [leases.enter_context(allocator.cuda_workspace(planes, upload)).array() for _ in range(2)]
+		work = None if in_place else leases.enter_context(allocator.cuda_workspace(planes, dtype)).array()
+		down = [leases.enter_context(allocator.cuda_workspace(written, dtype)).array() for _ in range(2)]
+		# CuPy's pinned pool keeps these slots for the next window's span.
+		staged = [cupyx.empty_pinned(planes.as_tuple(), upload) for _ in range(2)]
+		fetched = [cupyx.empty_pinned(written.as_tuple(), dtype) for _ in range(2)]
+
+		def finish(slot):
+			start, stop, done = pending[slot]
+			pending[slot] = None
+			done.synchronize()
+			target[start:stop] = fetched[slot][:stop - start]
+			transferred[1] += fetched[slot][:stop - start].nbytes
+
+		try:
+			for number, (start, stop) in enumerate(_projection_batches(indices, size)):
+				slot, count = number % 2, stop - start
+				if pending[slot] is not None:
+					finish(slot)
+				if checkpoint is not None:
+					checkpoint()
+				np.copyto(staged[slot][:count], source[start:stop])
+				raw[slot][:count].set(staged[slot][:count], stream=upstream)
+				transferred[0] += staged[slot][:count].nbytes
+				compute.wait_event(upstream.record())
+				with compute:
+					block = raw[slot][:count]
+					result = block if in_place else work[:count]
+					process(block, result, writes.rescope(
+						pos=Theta(held[start]), shape=Theta(held[stop - 1] + 1 - held[start]),
+					))
+					down[slot][:count] = result[selected]
+					downstream.wait_event(compute.record())
+				down[slot][:count].get(stream=downstream, out=fetched[slot][:count], blocking=False)
+				pending[slot] = start, stop, downstream.record()
+			for slot in sorted(range(2), key=lambda slot: (pending[slot] or (0,))[0]):
+				if pending[slot] is not None:
+					finish(slot)
+		finally:
+			for stream in (upstream, compute, downstream):
+				stream.synchronize()
+	return transferred[0], transferred[1]
+
+
 def run_cuda_projection_segment(
 	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
 	failure_observer=None, transfer_observer=None,
 ) -> PipelineState:
-	"""Process each leased device projection through the planned filter and point stages."""
+	"""Process batches of device projections through the planned filter and point stages.
+
+	Each member applies to a ``(K, Y, X)`` block of planes with the same result
+	for each plane as alone.
+	"""
 	if not state.backend.supports_gpu or state.backend.name != "numpy":
 		raise TypeError("CUDA projection execution requires a GPU-capable NumPy backend")
-	import cupy
 
 	from lftomo.pipeline.validation import _cuda_projection_source
 
@@ -272,8 +403,7 @@ def run_cuda_projection_segment(
 		source = stage
 		# A planned CUDA normalizer owns its upload and the plane it writes.
 		normalizing = _cuda_projection_source(source)
-		reads = source._window(state, read=not normalizing).internal
-		writes = source._window(state).internal
+		reads = source._window(state, read=not normalizing)
 
 		def plane_index(window, base):
 			relative = window.rescope(pos=window.pos - base.pos)
@@ -285,35 +415,27 @@ def run_cuda_projection_segment(
 			member_reads = member._window(state, read=True).internal
 			member_writes = member._window(state).internal
 			kernel = member.cuda_kernel(state) if hasattr(member, "cuda_kernel") else None
-			bound.append((member, kernel, plane_index(member_reads, reads),
-				plane_index(member_writes, member_reads)))
+			bound.append((member, kernel, (slice(None), *plane_index(member_reads, reads.internal)),
+				(slice(None), *plane_index(member_writes, member_reads))))
 
-		def consume(device, projection_state):
+		def consume(block):
+			"""Apply the bound members to a ``(K, Y, X)`` block of the source's planes."""
 			nonlocal stage
 			for stage, kernel, read_index, selected in bound:
-				plane = device[read_index]
-				result = kernel(plane) if kernel is not None else stage.run_projection(plane, projection_state)
-				plane[selected] = result[selected]
+				planes = block[read_index]
+				# The planner admits only point operations without a kernel.
+				result = kernel(planes) if kernel is not None else stage.run_projection(planes, state)
+				planes[selected] = result[selected]
 			stage = source
 
 		stage = source
 		if normalizing:
 			return source.run_projections(state, consume=consume, checkpoint=checkpoint, transfer_observer=transfer_observer)
-		write_index = plane_index(writes, reads)
-		host_index = reads.axis_slice("Y"), reads.axis_slice("X")
-		allocator = state.storage if state.storage is not None else StorageBackend
-		uploaded = downloaded = 0
-		with allocator.cuda_workspace(reads.shape.extract(Proj), state.working_array.dtype) as buffer:
-			for held, projection_state in _work_states(state, "Theta", stage=stages[0]):
-				if checkpoint is not None:
-					checkpoint()
-				image = held[host_index]
-				device = buffer.array()
-				device.set(np.ascontiguousarray(image))
-				uploaded += device.nbytes
-				consume(device, projection_state)
-				image[write_index] = cupy.asnumpy(device[write_index])
-				downloaded += device[write_index].nbytes
+		host = np.asarray(state.working_array)
+		uploaded, downloaded = _stream_cuda_projections(
+			state, host, host, reads, source._window(state), dtype=host.dtype,
+			process=lambda raw, planes, projections: consume(planes), checkpoint=checkpoint,
+		)
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
 	except BaseException as error:

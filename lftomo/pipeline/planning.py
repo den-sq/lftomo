@@ -384,6 +384,8 @@ def build_allocation_schedule(
 			reuse_from=("raw_staging", "normalized", "reconstruction"),
 		)
 
+	from lftomo.pipeline.stages.phase import _phase_precision
+
 	for step, stage in zip(steps, stages):
 		artifact_specs: list[tuple[str, int]] = []
 		if "flat_fields" in stage.contract.produces_artifacts and step.output_buffer is not None:
@@ -393,7 +395,8 @@ def build_allocation_schedule(
 			shape = step.output_buffer.shape
 			resolve_shape = getattr(stage, "phase_filter_shape", None)
 			filter_shape = resolve_shape(shape) if resolve_shape is not None else ImgSlice(shape.Y, shape.X)
-			artifact_specs.append(("phase_filter", filter_shape.nbytes(np.float64)))
+			precision = _phase_precision(getattr(stage, "params", None))
+			artifact_specs.append(("phase_filter", filter_shape.nbytes(precision)))
 		if "phase_envelope" in stage.contract.managed_artifacts and step.output_buffer is not None:
 			artifact_specs.append(("phase_envelope", step.output_buffer.shape.nbytes(np.float32)))
 		for artifact_role, artifact_bytes in artifact_specs:
