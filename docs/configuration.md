@@ -151,7 +151,7 @@ that offset without opening their headers; a file changed after planning is
 checked again only if its size stops matching the first file's or the first
 file's image offset moves. Otherwise, and for every file of another size, each
 window reads and checks the file's header. The coordinator does those checks;
-the run's worker processes read the image rows, at most `threads` of them per
+the run's worker processes read the image rows, at most `workers` of them per
 window (`read.tiff_stack` parameter; by default every worker). A file that
 ends before the rows a window reads is an error. A stack of multi-byte samples
 in the other byte order (a big-endian TIFF on x86, which ImageJ writes unless

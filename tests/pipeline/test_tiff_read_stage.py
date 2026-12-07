@@ -123,7 +123,7 @@ def test_registered_tiff_stack_stage_reads_natural_order_into_pipeline(tmp_path)
 	for index in (2, 0, 3, 1):
 		tf.imwrite(projection_dir / f"projection_{index}.tif", stack[index], rowsperstrip=2)
 	config = StageConfig(
-		kind="read", algorithm="tiff_stack", params={"order": "sinogram", "threads": 2}
+		kind="read", algorithm="tiff_stack", params={"order": "sinogram", "workers": 2}
 	)
 
 	stage = create_stage(config)
@@ -542,7 +542,7 @@ def test_tiff_stack_reads_padded_windows_of_mixed_strip_layouts(tmp_path, monkey
 			projection_dir / f"projection_{index}.tif", image, rowsperstrip=(1, 3, rows)[index % 3],
 			**({"description": "x" * (50 * index)} if index % 2 else {}),
 		)
-	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "threads": 2})
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "workers": 2})
 	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
 	dataset = _padded_windows(scan, config, window)
 	assert any(source_window.pad_before.X for source_window in dataset)
@@ -647,7 +647,7 @@ def test_tiff_stack_reads_files_of_the_other_byte_order(tmp_path, order, dtype, 
 	stack = (np.arange(count * rows * columns).reshape(count, rows, columns) * 3 + 1).astype(dtype)
 	projection_dir = tmp_path / "projections"
 	_write_stack(projection_dir, stack, byteorder=">" if sys.byteorder == "little" else "<")
-	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "threads": 2})
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "workers": 2})
 	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
 	dataset = _padded_windows(scan, config, WindowConfig(rows=3))
 	assert any(source_window.pad_before.X for source_window in dataset)

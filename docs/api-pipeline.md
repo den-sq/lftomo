@@ -321,7 +321,7 @@ I/O remains on I/O-oriented paths. TIFF output submits `(handle, index, path,
 dtype)` tasks, while single-file HDF5 and Neuroglancer writers retain their
 bounded chunk behavior. `read.tiff_stack` allocates each window's raw buffer in
 the coordinator and submits contiguous shares of the window's files, at most
-`threads` of them and one per worker by default: each worker reopens the buffer
+`workers` of them and one per worker by default: each worker reopens the buffer
 by name, reads each file's rows with one positioned read (`os.preadv` where
 the platform has it), and copies the detector edges into its projections'
 generated rows and columns. Without a run executor, as on a storage backend
