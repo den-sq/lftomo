@@ -662,3 +662,47 @@ def test_a_direct_read_after_a_run_context_starts_no_workers(tmp_path):
 		result = create_stage(config).run(state)
 		np.testing.assert_array_equal(np.asarray(result.working_array), stack)
 		assert set(multiprocessing.active_children()) <= children
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+def test_thread_pool_tiff_reads_kept_for_callers_outside_a_run_fill_each_padded_window(tmp_path, order):
+	"""``distribute_tiff_read`` and ``distribute_tiff_sinogram_read`` still place every row the Stage reads.
+
+	With the generated edges filled as the Stage fills them, each window holds
+	the same values as the Stage's worker-process read.
+	"""
+
+	from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
+	from lftomo.util.io import distribute_tiff_read, distribute_tiff_sinogram_read
+
+	count, rows, columns = 7, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 7
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, WindowConfig(rows=3))
+	files = [projection_dir / f"projection_{index}.tif" for index in range(1, count + 1)]
+	read, layout = (
+		(distribute_tiff_read, ProjOrder) if order == "projection" else (distribute_tiff_sinogram_read, SinoOrder)
+	)
+
+	assert any(source_window.pad_before.X for source_window in dataset)
+	for number, source_window in enumerate(dataset):
+		state = PipelineState(
+			working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config]),
+			dataset=dataset, source_window=source_window,
+		)
+		read_window = _read_window(state)
+		target = SharedNPArray(
+			f"lftomo_kept_tiff_{os.getpid()}_{order}_{number}", read_window.with_pad().frange.length.to(layout),
+			stack.dtype, allocate=True,
+		)
+		try:
+			read(files, target, read_window, thread_max=2, source_page_offset=dataset.source_page_offset)
+			data = target.array()
+			_fill_generated_edges(data, read_window.internal, layout)
+			data = data.copy() if layout is ProjOrder else data.transpose(1, 0, 2).copy()
+		finally:
+			target.shutdown()
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
