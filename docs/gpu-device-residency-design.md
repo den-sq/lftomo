@@ -153,8 +153,9 @@ this width, and building it calls `free_all_blocks()` on the default pool).
 `run_artifact` builds arrays of a given shape and dtype, so a `GridrecGPU` plan
 needs either a stage-local cache keyed by a signature (angles, padded width,
 filter and parameters, `legacy_gain`, mode, ifft) or a new artifact kind with
-eviction under the VRAM budget. The CUDA sinogram span now keeps the plan
-across windows as a device artifact on the storage backend (decision 5).
+eviction under the VRAM budget. The CUDA sinogram span now keeps the plan,
+with its cuFFT plans, across windows as a device artifact on the storage
+backend (decision 5).
 
 ### 5. Loops, batching and asynchrony
 
@@ -210,11 +211,25 @@ bitwise; record the block size.
    Interim (owner, 2026-12-03): the plan stays a device artifact on the
    storage backend (`StorageBackend.cuda_artifact`, key `gridrec_plan`),
    reused while its signature holds, released when the run context exits and
-   never evicted. Longer term: a managed device artifact in a location-aware
-   allocation schedule (shared memory, page-locked host memory, device) that
-   reports a peak per location, so the plan, the CUDA spans' row blocks and
-   Gridrec buffers, and page-locked staging are planned with interfaces 1
-   and 3 rather than sized only at run time.
+   never evicted. CuPy's implicit per-thread cuFFT plan cache was unmanaged
+   device memory beside it: each reconstruction thread kept its own plans and
+   work areas (14.4 GB per thread at grid 32,768 on AAA588; with the last
+   window's writer thread still alive the pool reached 54-59 GB on the 48 GiB
+   A6000). Since gridrec_gpu 0.13.0 the plan owns its cuFFT plans and one
+   shared work area (8 GiB there), so they are inside the artifact and share
+   its lifecycle (owner, 2026-12-07). For the moment a pool limit
+   (`CUPY_GPU_MEMORY_LIMIT`, 48e9 bytes on that A6000 under WSL; see
+   [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution))
+   in the run environment guards against silent spill; CuPy frees cached
+   blocks at the limit, so it also bounds the pool's fragmentation, which
+   nothing else frees between spans. CUDA Paganin's cuFFT plans
+   (`cupyx.scipy.fft`) still sit in CuPy's cache of the thread that runs it:
+   one plan pair per canvas for the run, outside any artifact. Longer
+   term: a managed device artifact in a location-aware allocation schedule
+   (shared memory, page-locked host memory, device) that reports a peak per
+   location, so the plan, the CUDA spans' row blocks and Gridrec buffers, and
+   page-locked staging are planned with interfaces 1 and 3 rather than sized
+   only at run time.
 6. Resume granularity and mechanism.
 7. Tolerance policy across strategies and versus the CPU path (Vo sort ties
    differ between CPU and GPU; compare those steps with the current CUDA path).

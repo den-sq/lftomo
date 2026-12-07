@@ -336,15 +336,28 @@ once its last row is finished; a window of one or two rows takes one block.
 The blocks do not grow with the window, so a budget measured while the other
 runner thread uses the device cannot hand the span a whole window. The budget
 is the free device memory, counting CuPy's cached blocks and capped by CuPy's
-pool limit (`CUPY_GPU_MEMORY_LIMIT`, in bytes or a percentage such as `40%`,
-on a shared GPU), less one row of margin and the larger of the Vo
-temporaries (12 rows) and, with a fused Gridrec, its Fourier work areas
-(below). The two run in turn on the compute stream, so the pool returns one's
-temporaries before the other allocates; the leases are already taken when the
-budget is read. When it cannot hold the
-two blocks, blocks of one row hold what a kernel reads at once: one row for
-Vo alone, as the per-row loop did, and two rows for a fused Gridrec pair. Each row is gathered on
-the host into one of two page-locked staging rows
+pool limit (`CUPY_GPU_MEMORY_LIMIT`, in bytes or a percentage such as `40%`;
+see below), less one row of margin and the larger of the Vo
+temporaries (12 rows) and, with a fused Gridrec, its pair's Fourier arrays
+and the cuFFT work area its plan does not hold yet (below). The two run in
+turn on the compute stream, so the pool returns one's temporaries before the
+other allocates; the leases are already taken when the budget is read. When
+it cannot hold the two blocks, blocks of one row hold what a kernel reads at
+once: one row for
+Vo alone, as the per-row loop did, and two rows for a fused Gridrec pair.
+
+Set the pool limit for CUDA runs under WSL, not only on a shared GPU. There
+an allocation beyond the card does not fail: the driver moves device memory
+into system memory, which stalled AAA588 windows for 50-700 s. Nothing frees
+the pool's cached blocks between spans, so the limit is also what bounds
+their fragmentation: at the limit CuPy frees its cached blocks, of any
+stream, before it fails, and a run that needs more stops with
+`OutOfMemoryError` instead of stalling. On the 48 GiB RTX A6000, Windows
+showed spill once dedicated GPU memory reached about 50.5 GB, and dedicated
+memory ran 1.0-1.4 GB above the pool's total; use
+`CUPY_GPU_MEMORY_LIMIT=48000000000`.
+
+Each row is gathered on the host into one of two page-locked staging rows
 (`StorageBackend.cuda_host_workspace`) and copied on a non-blocking stream,
 so the next rows cross PCIe while the current row computes. Downloads of
 corrected rows use two more staging rows on the same stream. Each span owns
@@ -389,7 +402,8 @@ span reports the row upload as `sinogram_data` and the plane download as
 ## CUDA Gridrec
 
 With the optional CuPy-backed `gridrec_gpu` package installed, select
-`recon.gridrec_cuda`. Version 0.12.3 supplies the paired device-output API.
+`recon.gridrec_cuda`. It needs version 0.13.0 or newer, whose plan owns its
+cuFFT plans; with an older one the stage stops and names that version.
 The stage inherits the Gridrec angle, center, filter, `lateral_pad` and
 output-geometry contracts; see [reconstruction conventions](reconstruction-conventions.md#lateral-padding).
 Its defaults select tensor gridding, a pruned inverse FFT and
@@ -429,21 +443,28 @@ masking and angular corrections operate on those planes before their single
 download, which runs on a non-blocking stream into page-locked staging while
 the next pair reconstructs into the other set; the host copies each pair into
 the reconstruction buffer while the following pair computes. When both
-operations are requested, the mask is restored after correction. The engine
-owns its internal FFT and gridding work areas, whose size follows its Fourier
-grid: about twice the Fourier sinogram plus the gridded spectrum at the peak
-of a pair, more while a new tensor plan builds its tile lists. With a run's
+operations are requested, the mask is restored after correction. Each pair
+allocates the engine's gridded spectrum with the Fourier sinogram or, for the
+pruned inverse, the frame's columns, whichever is larger, and more while a
+new tensor plan builds its tile lists. The plan owns its cuFFT plans, which
+share one work area as large as the largest plan's (`GridrecGPU.fft_bytes`;
+on the RTX A6000 none up to a 16,384 grid with the pruned inverse and at
+least 32 views and frame rows, 8 GiB at 32,768). It holds them from its first pair until it is released, so a span
+reserves a new plan's work area once and a reused plan's not at all, since
+that is already device memory in use. Before gridrec_gpu 0.13.0 they lived in
+CuPy's per-thread plan cache, a set per reconstruction thread. With a run's
 storage backend, the plan is the device artifact `gridrec_plan`
 (`StorageBackend.cuda_artifact`), kept across windows and rebuilt only when
 the angles, padded width, filter, filter parameters, `legacy_gain`, gridding
 mode or inverse FFT change; the run context releases it on exit. The plan is
 not read-only: it builds its tile lists and keeps its last grid on first use.
 Nothing evicts it between windows, so its tile lists (about 1 GB at a 16,384
-grid, 2 GB at 32,768) stay allocated, and later spans see them only as device
-memory in use. Reusing a plan does not change the output bits. Each window
-logs its plan at `INFO` on standard error, which keeps the runner's
-`--json-output` parseable: slices, columns, lateral pad, views, the Fourier
-grid size (`pdim`), gridding mode, inverse FFT, gain and whether the plan was
+grid, 2 GB at 32,768) and its cuFFT work area stay allocated, and later spans
+see them only as device memory in use. Reusing a plan does not change the
+output bits. Each window logs its plan at `INFO` on standard error, which
+keeps the runner's `--json-output` parseable: slices, columns, lateral pad,
+views, the Fourier grid size (`pdim`), gridding mode, inverse FFT, gain and
+whether the plan was
 built or reused. The final
 host buffer remains available to ordinary reconstruction writers. Tensor mode
 requires tensor support in the installed GPU engine and device.
