@@ -7,7 +7,6 @@ from multiprocessing.connection import Connection
 import os
 from os import PathLike
 from pathlib import Path
-import sys
 import threading
 from typing import Sequence
 
@@ -80,10 +79,10 @@ def byteread_helper(target: memoryview, image: PathLike, source_offsets: int | A
 def _direct_tiff_page(page) -> tuple[tuple[int, int], np.dtype, int]:
 	if page.compression != 1 or not page.is_contiguous:
 		raise ValueError("direct TIFF reading requires uncompressed contiguous pages")
+	# The samples' dtype as stored: in the file's byte order when they have more than one byte.
 	dtype = np.dtype(page.dtype)
-	# Rows are copied as stored, into a buffer of this process's byte order.
-	if dtype.itemsize > 1 and page.parent.byteorder != {"little": "<", "big": ">"}[sys.byteorder]:
-		raise ValueError("direct TIFF reading requires files in this machine's byte order")
+	if dtype.itemsize > 1:
+		dtype = dtype.newbyteorder(page.parent.byteorder)
 	return page.shape, dtype, int(page.dataoffsets[0])
 
 
@@ -322,10 +321,12 @@ def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) 
 
 def _tiff_read_sources(
 	source_files: Sequence[PathLike], target_mem, window: TomoWindow, source_page_offset: int | None,
-) -> tuple[ProjOrder, list[tuple[Path, int]]]:
-	"""Check a window's target and return the stack's shape and each projection's file and data offset."""
+) -> tuple[ProjOrder, list[tuple[Path, int]], bool]:
+	"""Check a window's target and return the stack's shape, each projection's file and data offset,
+	and whether the files' samples are in the other byte order, so the rows read need swapping."""
 
-	physical_shape, dtype, sources = _tiff_window_sources(source_files, window, source_page_offset)
+	physical_shape, stored, sources = _tiff_window_sources(source_files, window, source_page_offset)
+	dtype = stored.newbyteorder("=")
 	if np.dtype(window.dtype) != dtype:
 		raise ValueError("TIFF dtype changed after the plan-time metadata probe")
 	if window.pos + window.shape > physical_shape:
@@ -337,7 +338,7 @@ def _tiff_read_sources(
 			f"target must have shape {expected} and dtype {dtype}, "
 			f"got {target_mem.shape} and {target_mem.dtype}"
 		)
-	return physical_shape, sources
+	return physical_shape, sources, not stored.isnative
 
 
 try:
@@ -431,6 +432,10 @@ def _tiff_read_geometry(
 	layout: type[DataShape], source_page_offset: int | None,
 ) -> tuple[list[tuple[Path, int]], DataShape, DataShape, DataRange, DataRange]:
 	physical_shape, dtype, sources = _tiff_window_sources(source_files, window, source_page_offset)
+	if not dtype.isnative:
+		raise ValueError(
+			"the thread-pool TIFF reads require files in this machine's byte order; read.tiff_stack swaps others"
+		)
 	if np.dtype(window.dtype) != dtype:
 		raise ValueError("TIFF dtype changed after the plan-time metadata probe")
 	if window.pos + window.shape > physical_shape:

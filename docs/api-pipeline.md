@@ -327,8 +327,9 @@ the platform has it), and copies the detector edges into its projections'
 generated rows and columns. Without a run executor, as on a storage backend
 used outside `PipelineRunContext` or after it, the Stage reads the files in
 order in its own process; it starts no pool or threads. A file that ends
-before the rows read is an error, as is one whose multi-byte samples are not
-in the machine's byte order. The HDF5 reader keeps `read_direct`. Engine-dispatched
+before the rows read is an error. Rows are copied as stored, so a stack whose
+multi-byte samples are in the other byte order has the rows read swapped in
+place, before the edges are made from them. The HDF5 reader keeps `read_direct`. Engine-dispatched
 Stages, including TomoPy, ASTRA and
 Torch super-resolution, remain serial at the orchestration level and receive
 an internal-core budget capped by the run's worker count. Plain ndarray-only

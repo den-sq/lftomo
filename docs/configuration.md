@@ -153,9 +153,10 @@ file's image offset moves. Otherwise, and for every file of another size, each
 window reads and checks the file's header. The coordinator does those checks;
 the run's worker processes read the image rows, at most `threads` of them per
 window (`read.tiff_stack` parameter; by default every worker). A file that
-ends before the rows a window reads is an error, and so, because rows are
-copied as stored, is a stack of multi-byte samples in the other byte order
-(a big-endian TIFF on x86).
+ends before the rows a window reads is an error. A stack of multi-byte samples
+in the other byte order (a big-endian TIFF on x86, which ImageJ writes unless
+set to Intel byte order) is read as stored and swapped in place; every file of
+a stack must share one byte order.
 
 A relative `projections.path` (and a relative `hardware_timestamps` path) is
 resolved from the directory containing `scan.yaml`, not from the working
