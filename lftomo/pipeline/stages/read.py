@@ -523,7 +523,8 @@ class TIFFStackReadStage(Stage):
 
 	class Params(StageParams):
 		order: Literal["projection", "sinogram"] = "projection"
-		threads: int | None = Field(default=None, gt=0)
+		workers: int | None = Field(default=None, gt=0)
+		"""The most worker processes that read a window's files; by default every worker of the run."""
 		y_start: int = 0
 		y_stop: int | None = None
 		theta_start: int = 0
@@ -574,7 +575,7 @@ class TIFFStackReadStage(Stage):
 		"""Allocate the window's raw buffer and start reading it.
 
 		With the run's process executor, worker processes read contiguous shares
-		of the window's files into the shared buffer, at most ``threads`` of them,
+		of the window's files into the shared buffer, at most ``workers`` of them,
 		and generate their projections' edges; ``run`` waits for them. Without
 		one, as when a Stage runs on a storage backend outside a run context,
 		this process reads the files in order before returning: Stages start no
@@ -598,15 +599,15 @@ class TIFFStackReadStage(Stage):
 			shape, dataset.dtype, role="raw_staging",
 			reuse_from=("raw_staging", "reconstruction"),
 		)
-		physical_shape, sources = _tiff_read_sources(files, memory, read_window, dataset.source_page_offset)
+		physical_shape, sources, swap = _tiff_read_sources(files, memory, read_window, dataset.source_page_offset)
 		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
 		if executor is None or not isinstance(memory, ManagedBuffer):
-			_read_tiff_share(memory, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources)
+			_read_tiff_share(memory, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources, swap)
 			return _StartedRead(state.source_window, memory)
-		count = min(self.params.threads or executor.max_workers, executor.max_workers, len(sources))
+		count = min(self.params.workers or executor.max_workers, executor.max_workers, len(sources))
 		bounds = [len(sources) * share // count for share in range(count + 1)]
 		futures = executor._submit(_read_tiff_share, (
-			(memory, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop])
+			(memory, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop], swap)
 			for start, stop in zip(bounds, bounds[1:])
 		))
 		return _StartedRead(state.source_window, memory, futures, executor)
@@ -628,13 +629,23 @@ class _StartedRead:
 			self.executor._abandon(self.futures)
 
 
-def _read_tiff_share(memory, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources) -> None:
+def _read_tiff_share(
+	memory, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources, swap: bool = False,
+) -> None:
 	"""Read one share of a window's files into the held buffer and generate their projections' edges.
 
-	``projections`` holds the buffer's Theta positions of ``sources``. Each
-	projection's edges come from its own rows and columns.
+	``projections`` holds the buffer's Theta positions of ``sources``. Rows are
+	copied as stored; with ``swap`` the files are in the other byte order, so the
+	rows read are swapped in place before each projection's edges are made from
+	its own rows and columns.
 	"""
 	from lftomo.util.io import _read_tiff_files
 
 	_read_tiff_files(memory, read_window, physical_shape, projections, sources)
-	_fill_generated_edges(memory.array()[projections.slice_index(memory.shape)], read_window.internal, type(memory.shape))
+	layout = type(memory.shape)
+	held = memory.array()[projections.slice_index(memory.shape)]
+	if swap:
+		rows, columns = read_window.internal.axis_slice("Y"), read_window.internal.axis_slice("X")
+		read = held[:, rows, columns] if layout is ProjOrder else held[rows, :, columns]
+		read.byteswap(inplace=True)
+	_fill_generated_edges(held, read_window.internal, layout)
