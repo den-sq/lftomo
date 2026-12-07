@@ -88,21 +88,25 @@ class _PairReconstruction:
 	def device_bytes(self) -> int:
 		"""Device memory the engine allocates beyond the leases, at its peak within one pair.
 
-		The Fourier sinogram, the gridded spectrum and cuFFT work areas of up to
-		their size; a newly built tensor plan first builds its tile lists.
+		The gridded spectrum with the Fourier sinogram or, for the pruned
+		inverse, the frame's columns, whichever is larger; a newly built tensor
+		plan first builds its tile lists. The plan holds its cuFFT work area
+		from its first pair until the run releases it, so only what it does not
+		hold yet counts: a reused plan's is already device memory in use.
 		"""
 		from gridrec_gpu.core import gather_table_bytes, tensor_tiles_bytes
 
 		plan = self.plan
-		spectrum = (plan.nv + plan.pdim) * plan.pdim * np.dtype(np.complex64).itemsize
-		peak = 2 * spectrum
+		rows = max(plan.nv, len(self.ys)) if plan.ifft == "pruned" else plan.nv
+		peak = (plan.pdim + rows) * plan.pdim * np.dtype(np.complex64).itemsize
 		if self.built and plan.mode in ("tensor", "tiles"):
 			tiles = tensor_tiles_bytes(plan.nv, plan.pdim)
 			peak = max(peak, tiles["build"]) + tiles["lists"]
 		elif self.built and plan.mode == "gather":
 			table = gather_table_bytes(plan.nv, plan.pdim)
 			peak = max(peak, table["build"]) + table["table"]
-		return peak
+		fft = plan.fft_bytes(len(self.ys))
+		return peak + max(0, fft["work"] - fft["held"])
 
 	def band(self, rows: int):
 		"""The lease as a contiguous ``(Theta, rows, X)`` band; a lone last row is its leading memory."""
@@ -136,6 +140,9 @@ class _PairReconstruction:
 		return commit_output(state, self.output[ReconOrder.point_index(X=self.output_x)], retire_as=None)
 
 
+_GRIDREC_GPU_ACTION = "install gridrec_gpu 0.13.0 or newer with its CuPy CUDA backend"
+
+
 class GridrecCudaStage(GridrecStage):
 	"""Reconstruct a slice pair, optionally correct its radial residual, then download."""
 
@@ -144,8 +151,9 @@ class GridrecCudaStage(GridrecStage):
 		resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
 		runtime_requirements=(RuntimeRequirement(
 			capability="gridrec_gpu", package="gridrec_gpu", module="gridrec_gpu",
-			probe_attributes=("GridrecGPU",),
-			corrective_action="install GridrecGPU with its CuPy CUDA backend",
+			# fft_work_bytes came with 0.13.0, whose plans own their cuFFT plans.
+			probe_attributes=("GridrecGPU", "fft_work_bytes"),
+			corrective_action=_GRIDREC_GPU_ACTION,
 		),))
 
 	class Params(GridrecStage.Params):
@@ -165,10 +173,16 @@ class GridrecCudaStage(GridrecStage):
 
 		A run's storage keeps it as the device artifact ``gridrec_plan`` across
 		windows; any change in angles, width, filter, gain, gridding mode or
-		inverse FFT builds a new one.
+		inverse FFT builds a new one. The plan holds its cuFFT plans and their
+		work area, so they share its lifetime.
 		"""
+		import gridrec_gpu
 		from gridrec_gpu import GridrecGPU
 
+		if not hasattr(gridrec_gpu, "fft_work_bytes"):
+			# Before 0.13.0 cuFFT plans lived in CuPy's per-thread cache, one set per reconstruction thread.
+			raise RuntimeError(f"recon.gridrec_cuda needs a plan that owns its cuFFT plans; found gridrec_gpu "
+				f"{getattr(gridrec_gpu, '__version__', 'unknown')}: {_GRIDREC_GPU_ACTION}")
 		params = self.params
 		built = []
 

@@ -271,9 +271,10 @@ page-locked host memory that stages asynchronous copies; the holder finishes
 its copies before the lease ends, and CuPy's pinned pool keeps the pages
 locked for later leases. `StorageBackend.cuda_artifact(key, signature, build)`
 keeps one coordinator-local device object per key, such as the
-`gridrec_plan` of `recon.gridrec_cuda`, and builds a new one only when the
-signature changes. `StorageBackend.release_cuda_artifacts` drops those
-objects and unlocks the cached pinned pages; `PipelineRunContext` calls it on
+`gridrec_plan` of `recon.gridrec_cuda` with its cuFFT plans and their work
+area, and builds a new one only when the signature changes.
+`StorageBackend.release_cuda_artifacts` drops those objects and unlocks the
+cached pinned pages; `PipelineRunContext` calls it on
 exit, also for a caller-owned backend. Neither the planned shared-memory peak
 nor the allocation events count device leases, page-locked staging or device
 artifacts. See [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution).
