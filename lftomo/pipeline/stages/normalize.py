@@ -175,31 +175,45 @@ class WeightedNormalizeStage(Stage):
 			)
 
 	def run(self, state: PipelineState) -> PipelineState:
-		return self.run_projections(state)
-
-	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
-		"""Normalize assigned projections; CUDA batches can feed their planned device tail.
-
-		``consume`` receives each normalized ``(K, Y, X)`` device block before its download.
-		"""
-		from lftomo.prep.flat import _ZERO_GAIN_MESSAGE, _weighted_normalize_projection
+		"""Normalize the assigned projections; on CUDA, as a projection span of its own."""
 
 		if state.backend.name != "numpy":
 			raise TypeError("WeightedNormalizeStage currently requires the NumPy backend")
-		xp = np
 		if self.params.device == "cuda":
 			if not state.backend.supports_gpu:
 				raise TypeError("CUDA weighted normalization requires a GPU-capable backend")
-			try:
-				import cupy as xp
-			except ImportError as error:
-				raise RuntimeError("CUDA weighted normalization requires a compatible CuPy build") from error
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+
+			return run_cuda_projection_segment(state, (self,))
+		return self._normalize(state, np)
+
+	def _cuda_source(self, state: PipelineState):
+		"""Bind this window's normalization for the CUDA projection span that starts with it.
+
+		Returns the work-dtype host array the span downloads into, the kernel
+		``normalize(raw, planes, projections)`` that fills a batch's planes from
+		its raw upload, and ``finish()``, which checks the window once its
+		batches are done and returns the next state.
+		"""
+		try:
+			import cupy
+		except ImportError as error:
+			raise RuntimeError("CUDA weighted normalization requires a compatible CuPy build") from error
+		return self._normalize(state, cupy)
+
+	def _normalize(self, state: PipelineState, xp):
+		"""Normalize the assigned projections on the host, or bind their normalization for the CUDA span.
+
+		With NumPy, return the next state; with CuPy, what ``_cuda_source`` returns.
+		"""
+		from lftomo.prep.flat import _ZERO_GAIN_MESSAGE, _weighted_normalize_projection
 
 		layout = state.layout
 		writes = self._window(state)
 		raw = np.asarray(state.working_array)
-		# CUDA writes its whole window from the raw upload. Only a held margin
-		# outside that window keeps the host copy of the raw input.
+		# On CUDA the span writes the rows the next Stage reads from the raw
+		# upload, and no later Stage reads the window's other rows. Only a held
+		# margin outside the window keeps the host copy of the raw input.
 		output, working = _normalization_output(
 			state, fill=xp is np or writes.shape != writes.with_pad().shape,
 		)
@@ -231,28 +245,22 @@ class WeightedNormalizeStage(Stage):
 				)
 			return _finish_normalization(state, output)
 
-		from lftomo.pipeline.execution import _stream_cuda_projections
-
 		# The run-managed host maps go up once for this window.
 		flats = xp.asarray(flats)
 		invalid = xp.zeros((), dtype=bool)
 
-		def process(source, target, projections):
+		def normalize(source, target, projections):
 			xp.logical_or(invalid, _weighted_normalize_projection(
 				target, source, flats, projections, scope, self.params.pre_sub, array_namespace=xp,
 			), out=invalid)
-			if consume is not None:
-				consume(target)
 
-		uploaded, downloaded = _stream_cuda_projections(
-			state, raw, working, writes, writes, dtype=working.dtype, process=process, checkpoint=checkpoint,
-		)
-		# One check per window, after the batches have finished.
-		if invalid:
-			raise ValueError(_ZERO_GAIN_MESSAGE)
-		if transfer_observer is not None:
-			transfer_observer(uploaded, downloaded)
-		return _finish_normalization(state, output)
+		def finish():
+			# One check per window, after the batches have finished.
+			if invalid:
+				raise ValueError(_ZERO_GAIN_MESSAGE)
+			return _finish_normalization(state, output)
+
+		return working, normalize, finish
 
 
 def _flat_fields(state: PipelineState, data: np.ndarray, layout: type) -> np.ndarray:

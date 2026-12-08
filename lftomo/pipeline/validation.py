@@ -82,9 +82,9 @@ def _cuda_projection_kernel(stage: Stage) -> bool:
 
 
 def _cuda_projection_source(stage: Stage) -> bool:
-	"""A CUDA Stage whose ``run_projections`` hands each written plane to a device tail."""
+	"""A CUDA Stage whose ``_cuda_source`` binds the kernel that fills a projection span's planes from the raw upload."""
 	params = getattr(stage, "params", None)
-	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "run_projections", None))
+	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "_cuda_source", None))
 
 
 def _executed(stages: Sequence[Stage], index: int) -> int:

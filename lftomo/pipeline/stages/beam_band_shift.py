@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -13,7 +12,7 @@ from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams, run_artifact
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import StorageBackend, TypedBuffer, buffer_view
+from lftomo.storage import TypedBuffer, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _finish_normalization, _normalization_output
@@ -254,46 +253,59 @@ class BeamBandShiftNormalizeStage(Stage):
 		state.artifacts.pop(_PREPARED, None)
 
 	def run(self, state: PipelineState) -> PipelineState:
-		return self.run_projections(state)
+		"""Normalize each prepared plane; on CUDA, as a projection span of its own."""
 
-	def run_projections(self, state: PipelineState, *, consume=None, checkpoint=None, transfer_observer=None) -> PipelineState:
-		"""Normalize each prepared plane and optionally apply its planned device tail.
-
-		``consume`` receives each normalized device plane as a one-plane ``(1, Y, X)`` block.
-		"""
-		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
-
-		xp = np
 		if self.params.device == "cuda":
 			if not state.backend.supports_gpu:
 				raise TypeError("CUDA beam normalization requires a GPU-capable backend")
-			try:
-				import cupy as xp
-			except ImportError as error:
-				raise RuntimeError("CUDA beam normalization requires a compatible CuPy build") from error
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+
+			return run_cuda_projection_segment(state, (self,))
+		return self._normalize(state, np)
+
+	def _cuda_source(self, state: PipelineState):
+		"""Bind this window's normalization for the CUDA projection span that starts with it.
+
+		Returns the work-dtype host array the span downloads into, the kernel
+		``normalize(raw, planes, projections)`` that fills a batch's planes from
+		its raw upload, and ``finish()``, which returns the next state once the
+		batches are done.
+		"""
+		try:
+			import cupy
+		except ImportError as error:
+			raise RuntimeError("CUDA beam normalization requires a compatible CuPy build") from error
+		return self._normalize(state, cupy)
+
+	def _normalize(self, state: PipelineState, xp):
+		"""Normalize each assigned projection on the host, or bind its normalization for the CUDA span.
+
+		With NumPy, return the next state; with CuPy, what ``_cuda_source`` returns.
+		"""
+		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
+
 		owned_preparation = _PREPARED not in state.artifacts
 		if owned_preparation:
 			self.prepare(state)
 		requests = ()
-		leases = ExitStack()
-		transferred = 0
 		try:
 			if xp is np and _WORK not in state.artifacts:
 				requests = _prepare_bounded_work(state, (self,), "Theta")
-			output, data = _normalization_output(state)
+			writes = self._window(state)
+			# On CUDA the span writes the rows the next Stage reads from the raw
+			# upload, and no later Stage reads the window's other rows. Only a held
+			# margin outside the window keeps the host copy of the raw input.
+			output, working = _normalization_output(
+				state, fill=xp is np or writes.shape != writes.with_pad().shape,
+			)
 			prepared = state.artifacts[_PREPARED]
 			model = prepared.bundle.component(self.params.schedule_component).band_shift
-			writes = self._window(state)
 			source = _read_window(state, writes)
-			data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
-			if xp is not np:
-				storage = state.storage if state.storage is not None else StorageBackend
-				plane = leases.enter_context(storage.cuda_workspace(writes.internal.shape.extract(Proj), data.dtype))
-
 			rows = min(_ROW_BLOCK, writes.shape.Y)
-			# CPU workers receive managed blocks. CUDA owns one call-local block
-			# and projection, selected map adapters, and the full spline adapter.
-			# Host calibration artifacts remain authoritative and reusable.
+			# CPU workers receive managed blocks. CUDA owns one call-local block,
+			# selected map adapters, and the full spline adapter; the span owns
+			# the projection planes. Host calibration artifacts remain
+			# authoritative and reusable.
 			work = (
 				buffer_view(state.artifacts[_WORK])[0] if xp is np
 				else xp.empty((3 * rows, writes.shape.X), dtype=xp.float64)
@@ -315,9 +327,9 @@ class BeamBandShiftNormalizeStage(Stage):
 				# and full detector spline planes remain managed run artifacts.
 				post_log_gain = xp.log(post_gain)
 			kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos)
-			held = state.source_window.with_pad().int_iter("Theta")
-			for index in state.work_indices("Theta"):
-				source_index = held[index]
+
+			def normalize(image, source_index):
+				"""Normalize ``image``, a plane of the write window, as projection ``source_index`` of the scan."""
 				projection = int(state.dataset.acquisition_indices[source_index])
 				bracket = prepared.bundle.read_time_bracket(self.params.schedule_component, projection)
 				if bracket.before_time != projection and bracket.after_time != projection:
@@ -344,15 +356,6 @@ class BeamBandShiftNormalizeStage(Stage):
 					# Only unexplained amplitude/static drift and dark offset use
 					# chronological endpoint blending, with no air-pixel fit.
 					fraction = source_index / max(state.dataset.physical_shape.Theta - 1, 1)
-				host_image = data[state.layout.point_index(Theta=index)]
-				if checkpoint is not None:
-					checkpoint()
-				if xp is np:
-					image = host_image
-				else:
-					image = plane.array()
-					image.set(np.ascontiguousarray(host_image))
-					transferred += image.nbytes
 				for lo in range(0, source.shape.Y, _ROW_BLOCK):
 					hi = min(source.shape.Y, lo + _ROW_BLOCK)
 					block = warped[:hi - lo]
@@ -384,14 +387,21 @@ class BeamBandShiftNormalizeStage(Stage):
 						xp.subtract(rows, dark[lo:hi], out=rows)
 					xp.divide(rows, block, out=rows)
 				_fill_generated_edges(image, kept, Proj)
-				if xp is not np:
-					if consume is not None:
-						consume(image[None])
-					host_image[...] = xp.asnumpy(image)
-			if transfer_observer is not None:
-				transfer_observer(transferred, transferred)
+
+			if xp is not np:
+				def kernel(raw, planes, projections):
+					if planes is not raw:
+						planes[...] = raw
+					for image, source_index in zip(planes, projections.int_iter("Theta")):
+						normalize(image, source_index)
+
+				# The kernel holds the selected maps; the prepared planes stay run artifacts.
+				return working, kernel, lambda: _finish_normalization(state, output)
+			data = working[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
+			held = state.source_window.with_pad().int_iter("Theta")
+			for index in state.work_indices("Theta"):
+				normalize(data[state.layout.point_index(Theta=index)], held[index])
 		finally:
-			leases.close()
 			_release_bounded_work(state, requests)
 			if owned_preparation:
 				self.finish(state)

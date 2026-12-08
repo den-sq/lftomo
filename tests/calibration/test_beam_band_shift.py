@@ -236,6 +236,24 @@ def test_schedule_queries_acquisition_slots_after_dropped_and_selected_frames(tm
 		np.broadcast_to(transmission[19:27], data[1:7:2, 19:27].shape), rtol=5e-7, atol=1e-7)
 
 
+@pytest.mark.integration
+def test_cuda_band_shift_batches_query_each_plane_s_acquisition_slot(tmp_path, monkeypatch):
+	"""Each plane of a CUDA projection batch takes the beam pose of its own projection of a thinned read."""
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import execution
+
+	acquisition_indices = [0, 2, 3, 6, 7, 9, 12]
+	data, transmission, scan, ref = _fixture(tmp_path, acquisition_indices=acquisition_indices)
+	state = _state(data[1:7:2, 19:27], scan, ref, theta_start=1, theta_stride=2, y_start=19,
+		backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset = replace(state.dataset, acquisition_indices=np.asarray(acquisition_indices))
+	# Batches of two planes of 8 x 48 samples: projections 1 and 3, then 5.
+	monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 2 * 8 * 48 * execution._CUDA_SAMPLE_BYTES)
+	result = BeamBandShiftNormalizeStage(device="cuda").run(state)
+	np.testing.assert_allclose(np.asarray(result.working_array),
+		np.broadcast_to(transmission[19:27], data[1:7:2, 19:27].shape), rtol=2e-6, atol=2e-7)
+
+
 @pytest.mark.system
 def test_process_dispatch_matches_serial(tmp_path):
 	data, _transmission, scan, ref = _fixture(tmp_path)
