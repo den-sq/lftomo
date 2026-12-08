@@ -1070,7 +1070,7 @@ def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
 	whole_selection: bool, retained_bytes: int,
-) -> int:
+) -> tuple[int, dict[str, Any]]:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
 	The manager keeps every shared segment until the run ends, so the peak is
@@ -1079,7 +1079,8 @@ def _check_shared_memory(
 	overlaps. A custom executor's whole selection has no center prepass and no
 	overlap. Intermediate files on the same tmpfs also remain until the run
 	ends, as do the ``retained_bytes`` of earlier candidates. Return the
-	intermediate bytes retained on it after this run.
+	intermediate bytes retained on it after this run, and the bytes counted
+	for the run report's ``shared_memory_check``.
 	"""
 
 	window_counts = tuple(len(segment.dataset.frange) for segment in segments)
@@ -1102,11 +1103,13 @@ def _check_shared_memory(
 		) - planned,
 	)
 	intermediate = 0
+	on_shm = False
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	boundaries = _intermediate_boundaries(segments, buffer_plans)
 	if boundaries:
 		try:
-			if os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev:
+			on_shm = os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev
+			if on_shm:
 				intermediate = sum(boundary["estimated_file_bytes"] for boundary in boundaries)
 		except OSError as error:
 			log.write(
@@ -1115,8 +1118,14 @@ def _check_shared_memory(
 				"intermediate files are left out of the shared-memory peak.",
 				LOG.WARN, out=sys.stderr,
 			)
+	# The bytes this check counts, as the run report's ``shared_memory_check`` records them.
+	files = intermediate + retained_bytes
+	check = {
+		"planned": planned, "overlap": overlap, "intermediate": files,
+		"total": planned + overlap + files, "intermediate_on_shm": on_shm,
+	}
 	try:
-		SharedNPManager.check_capacity(planned + overlap + intermediate + retained_bytes)
+		SharedNPManager.check_capacity(check["total"])
 	except MemoryError as error:
 		def amount(count):
 			return f"{count} bytes ({count / 1024**2:.1f} MiB)"
@@ -1124,7 +1133,6 @@ def _check_shared_memory(
 		parts = [f"{amount(planned)} of planned shared buffers"]
 		if overlap:
 			parts.append(f"{amount(overlap)} that overlapping windows keep live")
-		files = intermediate + retained_bytes
 		if files:
 			parts.append(
 				f"{amount(files)} of intermediate files under {root}"
@@ -1135,7 +1143,7 @@ def _check_shared_memory(
 			"reduce them: put --intermediate-root on another filesystem or narrow the "
 			"y_start/y_stop selection" if files else ""
 		)) from None
-	return retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes
+	return (retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes), check
 
 
 def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
@@ -1286,7 +1294,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 					)
 			buffer_plans.append(plan)
 			resolved_segments.append(replace(segment, dataset=dataset))
-		retained = _check_shared_memory(
+		retained, initial_artifacts["shared_memory_check"] = _check_shared_memory(
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
 		)

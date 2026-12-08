@@ -220,6 +220,15 @@ run. Select a root with enough capacity for the reported files. The
 `intermediate_storage` record in the resolved plan, result artifacts, and
 `recon_run.yaml` preserves these estimates and the sampled available bytes.
 
+The result artifacts, and so the `--json-output` report, also hold a
+`shared_memory_check` object with the bytes the shared-memory capacity check
+counted for that candidate: `planned`, the replayed shared buffers;
+`overlap`, what overlapping windows and read-ahead keep live beyond them;
+`intermediate`, the intermediate files counted on `/dev/shm`, including those
+earlier candidates retain; `total`, their sum, which is the peak the check
+compared with the free `/dev/shm` space; and `intermediate_on_shm`, true when
+the run has intermediate files and their root is on the `/dev/shm` filesystem.
+
 Successful `recon_run.yaml` manifests also record segment geometry,
 intermediate paths, completion, layout, dtype, domain, and retention policy.
 
