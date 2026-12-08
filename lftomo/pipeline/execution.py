@@ -527,8 +527,8 @@ def _projection_batches(indices: Iterable[int], size: int) -> Iterator[tuple[int
 
 
 def _stream_cuda_projections(
-	state: PipelineState, source: np.ndarray, target: np.ndarray, reads: TomoWindow, writes: TomoWindow, *,
-	dtype: np.dtype, process: Callable, checkpoint=None,
+	state: PipelineState, source: np.ndarray, target: np.ndarray, reads: TomoWindow, returns: TomoWindow, *,
+	process: Callable, checkpoint=None,
 ) -> tuple[int, int]:
 	"""Process the assigned projections on device in batches; return transferred bytes.
 
@@ -536,11 +536,12 @@ def _stream_cuda_projections(
 	may be ``source``. Each run of consecutive assigned projections uploads its
 	``reads`` planes once, in ``source``'s values in native byte order, through
 	pinned staging on a copy stream. ``process(raw, planes, projections)``
-	fills the ``dtype`` planes on the current stream; ``projections`` is
-	``writes`` over the batch's projections, and ``planes`` is ``raw`` when
-	``target`` is ``source`` in that dtype. Only ``writes`` comes down into
-	``target``, through pinned staging on another copy stream, while later
-	batches are processed. The host waits for a batch only to reuse its slots,
+	fills planes in ``target``'s dtype on the current stream; ``projections``
+	is ``reads`` over the batch's projections, and ``planes`` is ``raw`` when
+	``target`` is ``source``. Only ``returns``, the rows the Stage after the
+	span reads, comes down into ``target``, through pinned staging on another
+	copy stream, while later batches are processed; the rest of ``target``
+	keeps what it held. The host waits for a batch only to reuse its slots,
 	two batches later, and for the last two at the end.
 
 	Device allocations stay on the current stream, whose CuPy pool arena
@@ -553,7 +554,7 @@ def _stream_cuda_projections(
 	if not indices:
 		return 0, 0
 	held = state.source_window.with_pad().int_iter("Theta")
-	canvas, region = reads.internal, writes.internal
+	canvas, region = reads.internal, returns.internal
 	budget = min(_CUDA_BATCH_BYTES, _device_budget() // 2)
 	size = max(1, min(len(indices), budget // (canvas.shape.extract(Proj).prod() * _CUDA_SAMPLE_BYTES)))
 	planes = replace(canvas.shape.extract(ProjOrder), Theta=size)
@@ -561,8 +562,8 @@ def _stream_cuda_projections(
 	relative = region.rescope(pos=region.pos - canvas.pos)
 	selected = slice(None), relative.axis_slice("Y"), relative.axis_slice("X")
 	upload = source.dtype.newbyteorder("=")
-	dtype = np.dtype(dtype)
-	in_place = target is source and dtype == source.dtype
+	dtype = target.dtype
+	in_place = target is source
 	theta = state.layout.axis_of("Theta")
 	source = np.moveaxis(source, theta, 0)[:, canvas.axis_slice("Y"), canvas.axis_slice("X")]
 	target = np.moveaxis(target, theta, 0)[:, region.axis_slice("Y"), region.axis_slice("X")]
@@ -601,7 +602,7 @@ def _stream_cuda_projections(
 				with compute:
 					block = raw[slot][:count]
 					result = block if in_place else work[:count]
-					process(block, result, writes.rescope(
+					process(block, result, reads.rescope(
 						pos=Theta(held[start]), shape=Theta(held[stop - 1] + 1 - held[start]),
 					))
 					down[slot][:count] = result[selected]
@@ -624,7 +625,9 @@ def run_cuda_projection_segment(
 	"""Process batches of device projections through the planned filter and point stages.
 
 	Each member applies to a ``(K, Y, X)`` block of planes with the same result
-	for each plane as alone.
+	for each plane as alone. A CUDA normalizer at the head fills each block
+	from the raw upload with the kernel it binds for the window. Only the rows
+	the last member writes, which the Stage after the span reads, come down.
 	"""
 	if not state.backend.supports_gpu or state.backend.name != "numpy":
 		raise TypeError("CUDA projection execution requires a GPU-capable NumPy backend")
@@ -634,7 +637,7 @@ def run_cuda_projection_segment(
 	stage = stages[0]
 	try:
 		source = stage
-		# A planned CUDA normalizer owns its upload and the plane it writes.
+		# A planned CUDA normalizer writes its planes from the raw upload.
 		normalizing = _cuda_projection_source(source)
 		reads = source._window(state, read=not normalizing)
 
@@ -651,9 +654,16 @@ def run_cuda_projection_segment(
 			bound.append((member, kernel, (slice(None), *plane_index(member_reads, reads.internal)),
 				(slice(None), *plane_index(member_writes, member_reads))))
 
-		def consume(block):
-			"""Apply the bound members to a ``(K, Y, X)`` block of the source's planes."""
+		stage = source
+		host = np.asarray(state.working_array)
+		# The normalizer's work-dtype output, kernel and completion; other spans work in place.
+		target, normalize, finish = source._cuda_source(state) if normalizing else (host, None, None)
+
+		def process(raw, block, projections):
+			"""Fill a ``(K, Y, X)`` block of the source's planes and apply the bound members to it."""
 			nonlocal stage
+			if normalize is not None:
+				normalize(raw, block, projections)
 			for stage, kernel, read_index, selected in bound:
 				planes = block[read_index]
 				# The planner admits only point operations without a kernel.
@@ -661,14 +671,12 @@ def run_cuda_projection_segment(
 				planes[selected] = result[selected]
 			stage = source
 
-		stage = source
-		if normalizing:
-			return source.run_projections(state, consume=consume, checkpoint=checkpoint, transfer_observer=transfer_observer)
-		host = np.asarray(state.working_array)
+		# The rows the Stage after the span reads: those its last member writes.
 		uploaded, downloaded = _stream_cuda_projections(
-			state, host, host, reads, source._window(state), dtype=host.dtype,
-			process=lambda raw, planes, projections: consume(planes), checkpoint=checkpoint,
+			state, host, target, reads, stages[-1]._window(state), process=process, checkpoint=checkpoint,
 		)
+		if finish is not None:
+			state = finish()
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
 	except BaseException as error:

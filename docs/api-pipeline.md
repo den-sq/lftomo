@@ -77,13 +77,15 @@ not create child windows or change the held window's identity.
 
 `normalize.beam_band_shift` accepts `device: cuda`; CPU process execution
 remains the default. CUDA requires a GPU-capable backend and CuPy, and executes
-in one coordinator. Full-detector calibration preparation and managed host
-artifacts are unchanged. Each call uploads derived map/spline views and uses
-one device projection plus row-block work. Float64 spline weights are computed
-by the existing host formula; interpolation and float32 normalization share
-the CPU operation sequence. Device arrays and one downloaded host-plane
-temporary are numerical-library allocations, additional to managed storage;
-they are not persistent calibration artifacts.
+in one coordinator as the head of a CUDA projection span, alone or with the
+CUDA projection kernels that follow it. The span uploads and downloads the
+projections. Full-detector calibration preparation and managed host artifacts
+are unchanged. Each window uploads derived map/spline views once, and the Stage
+normalizes each plane of the span's batches with row-block work. Float64
+spline weights are computed by the existing host formula; interpolation and
+float32 normalization share the CPU operation sequence. Device arrays are
+numerical-library allocations, additional to managed storage; they are not
+persistent calibration artifacts.
 
 `normalize.weighted` also accepts `device: cuda` with the same backend and CuPy
 requirements and one coordinator. It applies the CPU formula to the selected

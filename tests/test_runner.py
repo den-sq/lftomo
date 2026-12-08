@@ -759,6 +759,45 @@ def test_shared_memory_preflight_names_overlapping_windows_and_intermediates_on_
 	assert isinstance(preflight(_PAGANIN_SWEEP, on_shm, planned[1])[1], MemoryError)
 
 
+@pytest.mark.system
+def test_run_report_records_the_bytes_the_shared_memory_check_counted(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	_skip_if_tmp_path_shares_dev_shm(tmp_path)
+	_prefer_theta(monkeypatch, PaganinFilterStage)
+	peaks, _room = _shm_preflight(monkeypatch)
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", {
+		"kind": "phase", "algorithm": "paganin", "params": {"slope": 1e-10},
+	})
+	shm = Path(tempfile.mkdtemp(prefix=f"lftomo-test-{tmp_path.name}-", dir="/dev/shm"))
+	reports = {}
+	try:
+		# The phase sweep publishes an intermediate for the row sweep.
+		for name, root in (("on_shm", shm / "intermediates"), ("elsewhere", tmp_path / "intermediates")):
+			peaks.clear()
+			cli_result = CliRunner().invoke(main, [
+				str(pipeline), str(directional_scan), "--output", str(tmp_path / name),
+				"--window-rows", "4", "--window-theta", "4", "--intermediate-root", str(root), "--json-output",
+			])
+			assert cli_result.exit_code == 0, cli_result.output
+			(result,) = json.loads(cli_result.stdout)
+			reports[name] = (result["artifacts"], peaks[0])
+	finally:
+		shutil.rmtree(shm, ignore_errors=True)
+
+	for name, (artifacts, peak) in reports.items():
+		check = artifacts["shared_memory_check"]
+		assert check.keys() == {"planned", "overlap", "intermediate", "total", "intermediate_on_shm"}
+		# The report holds the peak the check compared with free /dev/shm space, part by part.
+		assert check["total"] == check["planned"] + check["overlap"] + check["intermediate"] == peak
+		assert check["planned"] > 0
+		files = artifacts["intermediate_storage"]["estimated_peak_bytes"]
+		assert files > 0
+		assert check["intermediate_on_shm"] is (name == "on_shm")
+		assert check["intermediate"] == (files if name == "on_shm" else 0)
+	assert reports["on_shm"][0]["shared_memory_check"]["planned"] == reports["elsewhere"][0]["shared_memory_check"]["planned"]
+
+
 def test_shared_memory_preflight_counts_a_custom_executor_plan_once(
 	tmp_path, monkeypatch, directional_scan,  # noqa: F811
 ):

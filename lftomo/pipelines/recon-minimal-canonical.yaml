@@ -22,9 +22,10 @@ pipeline:
   - kind: geometry
     algorithm: affine_skew_movement
     params: {skew_degrees: 0.0, movement_enabled: false, transition_to: projection, pad_x: 0}
+  # precision: float64 keeps the Tier-2 reference's transforms; float32 is the default.
   - kind: phase
     algorithm: paganin
-    params: {enabled: true, alpha: 0.06, pad_y: true}
+    params: {enabled: true, alpha: 0.06, pad_y: true, precision: float64}
   - kind: center
     algorithm: vo
     params: {fallback: entropy_local, tilt_fit: polynomial}

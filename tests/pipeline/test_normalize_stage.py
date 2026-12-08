@@ -303,10 +303,10 @@ def _limit_batches(monkeypatch, projections):
 
 	stream = execution._stream_cuda_projections
 
-	def limited(state, source, target, reads, writes, **options):
+	def limited(state, source, target, reads, returns, **options):
 		plane = reads.internal.shape.Y * reads.internal.shape.X
 		monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", projections * plane * execution._CUDA_SAMPLE_BYTES)
-		return stream(state, source, target, reads, writes, **options)
+		return stream(state, source, target, reads, returns, **options)
 
 	monkeypatch.setattr(execution, "_stream_cuda_projections", limited)
 
@@ -402,7 +402,9 @@ def test_cuda_weighted_zinger_phase_log_chain_matches_cpu(layout, tail):
 					storage=context.storage, executor=context.executor,
 				))
 				assert result.domain is DataDomain.ATTENUATION
-				outputs.setdefault(members is cuda, []).append(np.asarray(result.working_array).copy())
+				# The chain's output: the window's rows and columns, which a following Stage would read.
+				written = layout.point_index(Y=window.internal.axis_slice("Y"), X=window.internal.axis_slice("X"))
+				outputs.setdefault(members is cuda, []).append(np.asarray(result.working_array)[written].copy())
 				if members is cuda:
 					spans = [event for event in events if event.phase.name == "COMPLETED"]
 					kinds = [(span.span.kind, [member.stage_name for member in span.span.members]) for span in spans]
@@ -411,9 +413,9 @@ def test_cuda_weighted_zinger_phase_log_chain_matches_cpu(layout, tail):
 						assert kinds == [(ExecutionKind.SEQUENTIAL, [stage.name]) for stage in cuda]
 						continue
 					assert kinds == [(ExecutionKind.CUDA_PROJECTION, [stage.name for stage in cuda])]
-					# Raw counts go up once; the final work-dtype projection comes down once.
+					# Raw counts go up once; only the work-dtype output rows come down, once.
 					assert {r.metric: r.value for r in spans[0].resource_observations} == {
-						"host_to_device": values.nbytes, "device_to_host": values.size * np.dtype(np.float32).itemsize,
+						"host_to_device": values.nbytes, "device_to_host": window.internal.shape.nbytes(np.float32),
 					}
 
 	assert len(outputs[True]) == len(outputs[False]) == 3
@@ -485,7 +487,9 @@ def test_cuda_projection_batches_give_each_plane_its_own_result(layout, geometry
 				if device == "cuda":
 					spans = [event.span.kind for event in events if event.phase.name == "COMPLETED"]
 					assert spans == [ExecutionKind.CUDA_PROJECTION]
-				outputs.append(np.asarray(result.working_array).copy())
+				# The window's rows and columns: those a following Stage would read.
+				written = layout.point_index(Y=window.internal.axis_slice("Y"), X=window.internal.axis_slice("X"))
+				outputs.append(np.asarray(result.working_array)[written].copy())
 		return outputs
 
 	whole = run("cuda")
@@ -549,14 +553,15 @@ def test_a_stage_that_changes_nothing_after_a_cuda_normalizer_stays_in_its_span(
 					dataset=dataset, source_window=window, domain=DataDomain.RAW,
 					storage=context.storage, executor=context.executor,
 				))
-				outputs.setdefault(members is actual, []).append(np.asarray(result.working_array).copy())
+				written = layout.point_index(Y=window.internal.axis_slice("Y"), X=window.internal.axis_slice("X"))
+				outputs.setdefault(members is actual, []).append(np.asarray(result.working_array)[written].copy())
 				spans = [event for event in events if event.phase.name == "COMPLETED"]
 				assert [(span.span.kind, tuple(member.index for member in span.span.members)) for span in spans] == [
 					(ExecutionKind.CUDA_PROJECTION, (0, 1, 2, 3) if members is without else (0, 2, 3, 4)),
 				]
-				# Raw counts go up once; the final work-dtype projection comes down once.
+				# Raw counts go up once; only the work-dtype output rows come down, once.
 				assert {r.metric: r.value for r in spans[0].resource_observations} == {
-					"host_to_device": values.nbytes, "device_to_host": values.size * np.dtype(np.float32).itemsize,
+					"host_to_device": values.nbytes, "device_to_host": window.internal.shape.nbytes(np.float32),
 				}
 
 	assert len(outputs[True]) == len(outputs[False]) == 3
