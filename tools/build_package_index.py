@@ -9,13 +9,12 @@ Usage::
 The input holds one GitHub release object per line. The index links each
 published release's wheel and sdist at its download URL, with the asset's
 ``sha256`` digest as the URL fragment pip verifies. Draft releases are
-skipped. The output directory is replaced, so the index is always the full set
-of published releases.
+skipped. Only ``index.html`` and ``lftomo/index.html`` are written; both are
+regenerated from the full release list, so a removed release drops out.
 """
 
 import html
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -58,9 +57,7 @@ def page(title, links):
 
 
 def write_index(files, root: Path) -> None:
-	if root.exists():
-		shutil.rmtree(root)
-	(root / PROJECT).mkdir(parents=True)
+	(root / PROJECT).mkdir(parents=True, exist_ok=True)
 	(root / "index.html").write_text(page("Simple index", [(PROJECT, f"{PROJECT}/")]))
 	(root / PROJECT / "index.html").write_text(page(
 		f"Links for {PROJECT}",

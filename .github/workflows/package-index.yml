@@ -42,6 +42,7 @@ jobs:
                   python source/tools/build_package_index.py releases.jsonl pages/docs/simple
 
             - name: Commit and push the index
+              id: push
               working-directory: pages
               run: |
                   git add -A docs/simple
@@ -53,8 +54,31 @@ jobs:
                       -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
                       commit -m "Update package index"
                   git push origin HEAD:documentation/pages
+                  echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-            - name: Request a Pages build
+            - name: Build Pages and wait for the pushed index
+              if: steps.push.outputs.sha != ''
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds"
+                  SHA: ${{ steps.push.outputs.sha }}
+              run: |
+                  gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" > /dev/null
+                  for attempt in $(seq 60); do
+                      read -r status commit < <(gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
+                          --jq '"\(.status) \(.commit)"')
+                      if [ "$commit" = "$SHA" ]; then
+                          case "$status" in
+                              built)
+                                  echo "Pages built ${SHA}"
+                                  exit 0
+                                  ;;
+                              errored)
+                                  gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" --jq '.error.message'
+                                  exit 1
+                                  ;;
+                          esac
+                      fi
+                      sleep 10
+                  done
+                  echo "Pages build of ${SHA} did not finish within 10 minutes"
+                  exit 1
