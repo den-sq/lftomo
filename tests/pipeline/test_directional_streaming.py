@@ -282,15 +282,17 @@ def test_direction_changes_preserve_strided_angles_and_selected_row_offsets(tmp_
 
 @pytest.mark.system
 @pytest.mark.parametrize("affine", [False, True])
-@pytest.mark.parametrize("rows, slope", [(48, 1e-9), (96, 1e-12)])
+@pytest.mark.parametrize("rows, columns, y_start, y_stop, slope", [
+	(192, 96, 48, 144, 1e-9),
+	(96, 31, 32, 64, 1e-12),
+])
 def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
-	tmp_path, monkeypatch, affine, rows, slope,
+	tmp_path, monkeypatch, affine, rows, columns, y_start, y_stop, slope,
 ):
 	"""A requested row interval is an output ROI, not a new detector edge."""
 	_prefer_theta(monkeypatch, PaganinFilterStage)
 	tomopy = pytest.importorskip("tomopy")
-	columns, theta_count = 31, 7
-	y_start, y_stop = (20, 28) if rows == 48 else (32, 64)
+	theta_count = 7
 	y = np.linspace(-1, 1, rows, dtype=np.float32)[:, None, None]
 	volume = (0.4 + 0.5 * np.exp(-((y - 0.35) / 0.2) ** 2)) * shepp_logan(columns)
 	angles = np.linspace(0, np.pi, theta_count, dtype=np.float32)
@@ -348,12 +350,19 @@ def test_phase_row_roi_uses_detector_context_in_whole_and_theta_runs(
 		_run(pipeline, scan_path, tmp_path / name, config)
 		results.append(np.concatenate(captured, axis=0))
 	assert np.ptp(results[0][y_start:y_stop]) > 0.01
-	# The strong slope's 31+31 padding still reaches both physical edges.
-	# The weak slope's 11+11 padding leaves ten interior comparison rows.
-	interior = slice(None) if rows == 48 else slice(11, 21)
+	if slope == 1e-9:
+		# The 96 x 96 ROI has 32 pixels of padding on each side. Keep
+		# every pixel for the two runs that use the same detector context.
+		np.testing.assert_allclose(results[1], results[2], rtol=1e-6, atol=1e-6)
+		interior = np.s_[33:-33, :, 33:-33]
+	else:
+		# The weak slope's 11+11 padding leaves ten comparison rows.
+		interior = np.s_[11:21, :, :]
+	expected = results[0][y_start:y_stop][interior]
+	assert expected.size > 0
 	for result in results[1:]:
 		np.testing.assert_allclose(
-			result[interior], results[0][y_start:y_stop][interior], rtol=1e-6, atol=1e-6,
+			result[interior], expected, rtol=1e-6, atol=1e-6,
 		)
 
 
