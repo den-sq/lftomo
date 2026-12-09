@@ -283,6 +283,35 @@ def test_full_fidelity_workflow_promotes_only_winners_and_resumes_boundary(tmp_p
 	]
 
 
+
+def _offline_identity(_identity, _output_root):
+	raise FileNotFoundError("scan.h5")
+
+
+@pytest.mark.system
+def test_offline_resume_reuses_both_levels_without_validating_inputs(tmp_path):
+	config = experiment()
+	call_root = tmp_path / "calls"
+	executor = WindowedAlphaExecutor(call_root)
+	first = FidelityExperimentRunner(config, inputs(), tmp_path, executor).run()
+	assert [len(level.attempts) for level in first.levels] == [4, 2]
+
+	writer = ProgressEventWriter(tmp_path, config.experiment_id)
+	resumed = FidelityExperimentRunner(
+		config, inputs(), tmp_path, executor,
+		identity_validator=_offline_identity, event_writer=writer,
+	).run()
+
+	assert len(list(call_root.glob("*.json"))) == 6
+	assert [
+		[attempt.attempt_id for attempt in level.attempts] for level in resumed.levels
+	] == [[attempt.attempt_id for attempt in level.attempts] for level in first.levels]
+	assert [
+		(event.total_candidates, event.reused_candidates)
+		for event in read_progress_events(tmp_path / "progress.jsonl")
+		if event.kind == "fidelity.completed"
+	] == [(4, 4), (2, 2)]
+
 def test_level_specific_memory_and_output_guards_apply_during_preflight(tmp_path):
 	config = experiment()
 	runner = IndependentExperimentRunner(

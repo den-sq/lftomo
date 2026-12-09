@@ -643,7 +643,10 @@ class FidelityExperimentRunner:
 			)
 			trial_ids = None
 			if selected_keys is not None:
-				_, prepared = runner.prepare()
+				# Identities only; the level run validates the trials it executes.
+				_, prepared = runner.prepare(
+					requires_identity_validation=lambda _identity: False,
+				)
 				trial_ids = {
 					trial.identity.trial_id.value for trial in prepared
 					if trial.identity.candidate.value in selected_keys
