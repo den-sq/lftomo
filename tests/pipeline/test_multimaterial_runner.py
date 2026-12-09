@@ -60,16 +60,16 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 	assert len(window_results) == 2
 
 	reference_path = Path(__file__).parents[1] / "fixtures" / "phase_multimaterial_reference.npz"
+	prefix = "compact_rows4_noncollinear_n2_windowed"
 	with np.load(reference_path) as reference:
 		for key, length in (("correction_norms", 2), ("label_change", 1)):
-			expected = reference[f"compact_rows4_noncollinear_n2_{key}"]
-			for record in window_results:
+			for record, expected in zip(window_results, reference[f"{prefix}_{key}"], strict=True):
 				history = record["artifacts"][key]
 				assert len(history) == length
 				np.testing.assert_allclose(history, expected, rtol=1e-6, atol=1e-12)
 			assert result.artifacts[key] == window_results[-1]["artifacts"][key]
 			assert window_results[0]["artifacts"][key] is not window_results[1]["artifacts"][key]
-		assert np.any(reference["compact_rows4_noncollinear_n2_correction_norms"] > 0)
+		assert np.any(reference[f"{prefix}_correction_norms"] > 0)
 
 	# Exercise the same summary adapter used by the runner's --json-output.
 	document = json.loads(json.dumps(_json_result(result), allow_nan=False))
