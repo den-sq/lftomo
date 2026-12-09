@@ -324,6 +324,24 @@
       ],
       "projections_sha256": "926d4d93b82059379a70f191875a1040f6a9ec41e675abc4e9ed1585e5f53022",
       "description": "Exact original validate_multimat_single.py input, with rows=None so every one of the64 source rows is reconstructed and corrected in its original transverse context."
+    },
+    "compact_rows4_noncollinear_n2_windowed": {
+      "source_run": "compact_rows4_noncollinear_n2",
+      "description": "Two 2-row windows in increasing scan order. For each window, take its two rows plus three rows on each side from the four-row source, repeating the nearest physical row outside the detector. Extend X by three copies of each edge column. Run single_distance_multimaterial on every row of each extended input with the source run parameters.",
+      "shape_per_window": [
+        24,
+        8,
+        102
+      ],
+      "angle_contract": "Convert endpoint-exclusive k*pi/24 radians to float32, then to degrees with numpy.rad2deg, as supplied by the runner.",
+      "output_fields": [
+        "correction_norms",
+        "label_change"
+      ],
+      "projections_sha256_per_window": [
+        "511840088e2b09925877c9e77068f553fa9c7ef826c1b9d278bab22c158603bc",
+        "548f99b8f5d2c510fa8a53767e1c7ff1dd91114d5b4c08908392826f900d537b"
+      ]
     }
   }
 }

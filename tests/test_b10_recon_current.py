@@ -87,10 +87,10 @@ def test_current_b10_driver_runs_a_global_row_selection(tmp_path):
 
 
 @pytest.mark.system
-def test_streaming_bac_matches_current_driver_at_full_selected_extent(
+def test_streaming_bac_matches_legacy_driver_on_edge_extended_detector(
 		tmp_path, monkeypatch, caplog,
 ):
-	"""Theta windows preserve the legacy driver's full selected FFT extent."""
+	"""Each Theta window matches legacy BAC on the edge-extended detector."""
 
 	size = 8
 	theta = 6
@@ -110,7 +110,13 @@ def test_streaming_bac_matches_current_driver_at_full_selected_extent(
 		handle["exchange"].create_dataset(
 			"data_dark", data=np.zeros((2, size, size), dtype=np.float32),
 		)
-	_write_flats(flats, size)
+	# BAC with alpha 1.6 extends this detector by three pixels on each side.
+	# Supply that input explicitly to the legacy driver, which filters what it reads.
+	pad = 3
+	padded_source = tmp_path / "padded.h5"
+	padded = np.pad(projections, ((0, 0), (pad, pad), (pad, pad)), mode="edge")
+	_write_source(padded_source, padded)
+	_write_flats(flats, padded.shape[-1])
 
 	class IndependentBAC:
 		def __init__(self, shape, alpha, gamma, **_kwargs):
@@ -137,8 +143,8 @@ def test_streaming_bac_matches_current_driver_at_full_selected_extent(
 		return np.repeat(data.mean(axis=0)[:, None, :], data.shape[2], axis=1)
 
 	run(B10ReconConfig(
-		source=source, flats=flats, output=legacy_output, center=size / 2,
-		window_size=size, alpha=1.6, gamma=1.2, apply_bac=True,
+		source=padded_source, flats=flats, output=legacy_output, center=padded.shape[-1] / 2,
+		window_size=padded.shape[1], alpha=1.6, gamma=1.2, apply_bac=True,
 	), reconstructor=reconstruct)
 
 	scan_path = tmp_path / "scan.yaml"
@@ -187,6 +193,6 @@ def test_streaming_bac_matches_current_driver_at_full_selected_extent(
 	for row in range(size):
 		np.testing.assert_allclose(
 			tf.memmap(streaming_output / f"{row:05d}.tif", mode="r"),
-			tf.memmap(legacy_output / f"{row:05d}.tif", mode="r"),
+			tf.memmap(legacy_output / f"{row + pad:05d}.tif", mode="r")[pad:-pad, pad:-pad],
 			rtol=2e-6, atol=2e-7,
 		)
