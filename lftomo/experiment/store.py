@@ -760,6 +760,16 @@ class PersistedExperimentRunner:
 						lifecycle_state="skipped",
 					)
 				return _CoordinatedAttempt(attempt, "skipped")
+			if trial.identity_deferred:
+				# Preflight predicted no execution; validate before the inputs are used.
+				try:
+					self.runner.identity_validator(
+						trial.identity.model_copy(deep=True), trial.output_root,
+					)
+				except Exception as error:
+					raise ValueError(
+						f"candidate preflight failed: {type(error).__name__}: {error}"
+					) from error
 			prior_status = (
 				None if decision.prior_attempt is None else decision.prior_attempt.status
 			)
@@ -857,8 +867,23 @@ class PersistedExperimentRunner:
 			fidelity_id=self.runner.fidelity_id, **fields, **context,
 		)
 
+	def _requires_identity_validation(self, identity: TrialIdentity) -> bool:
+		"""Return whether this run may execute the trial and so needs its inputs."""
+
+		if self.trial_ids is not None and identity.trial_id.value not in self.trial_ids:
+			return False
+		try:
+			decision = self.store.decide(
+				identity, self.policy, timeout_seconds=self.runner._timeout_seconds(),
+			)
+		except ValueError:
+			return True
+		return decision.action == "execute"
+
 	def run(self) -> ExperimentRunSummary:
-		preflight, trials = self.runner.prepare()
+		preflight, trials = self.runner.prepare(
+			requires_identity_validation=self._requires_identity_validation,
+		)
 		if self.before_execute is not None:
 			self.before_execute(preflight)
 		if self.event_writer is not None:

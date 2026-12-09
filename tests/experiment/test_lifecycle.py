@@ -23,6 +23,7 @@ from lftomo.experiment import (
 )
 from lftomo.experiment.cli import main
 from lftomo.experiment.events import current_execution_context
+from lftomo.experiment.store import PersistedExperimentRunner
 from lftomo.experiment.runner import (
 	ExperimentInputs,
 	IndependentExperimentRunner,
@@ -488,6 +489,63 @@ def test_replay_bundle_rebuilds_controller_without_original_config_files(tmp_pat
 	resumed = replayed.resume()
 	assert all(item.status == "succeeded" for item in resumed.attempts)
 
+
+
+class OfflineExecutor(MustNotExecute):
+	def __init__(self):
+		self.validated = 0
+
+	def validate_identity(self, _identity, _output_root):
+		self.validated += 1
+		raise FileNotFoundError("scan.h5")
+
+
+def test_offline_replay_resume_reuses_successes_without_opening_inputs(tmp_path):
+	api = lifecycle(tmp_path, ReplayableExecutor())
+	first = api.run()
+	offline = OfflineExecutor()
+
+	replayed = ExperimentLifecycle.from_replay(
+		api.root, executor_factory=lambda *_args: offline,
+	)
+	resumed = replayed.resume()
+
+	assert offline.validated == 0
+	assert [item.attempt_id for item in resumed.attempts] == [
+		item.attempt_id for item in first.attempts
+	]
+	assert replayed.status().counts == {"succeeded": 2}
+
+
+def test_offline_resume_still_validates_trials_it_executes(tmp_path):
+	api = lifecycle(tmp_path, ReplayableExecutor(failure="bad"), values=(0.01,))
+	api.run()
+	offline = OfflineExecutor()
+	replayed = ExperimentLifecycle.from_replay(
+		api.root, executor_factory=lambda *_args: offline,
+	)
+
+	skipped = replayed.resume()
+	assert offline.validated == 0
+	assert [item.status for item in skipped.attempts] == ["skipped"]
+
+	with pytest.raises(ValueError, match="candidate preflight failed: FileNotFoundError"):
+		replayed.resume(ResumePolicy(retry_failed=True))
+	assert offline.validated == 1
+
+
+def test_deferred_identity_validation_runs_before_unexpected_execution(monkeypatch, tmp_path):
+	offline = OfflineExecutor()
+	runner = IndependentExperimentRunner(
+		config((0.01,)), inputs(), tmp_path / "results", offline,
+		identity_validator=offline.validate_identity,
+	)
+	persisted = PersistedExperimentRunner(runner)
+	monkeypatch.setattr(persisted, "_requires_identity_validation", lambda _identity: False)
+
+	with pytest.raises(ValueError, match="candidate preflight failed: FileNotFoundError"):
+		persisted.run()
+	assert offline.validated == 1
 
 @pytest.mark.system
 def test_click_run_consumes_same_lifecycle_controller(monkeypatch, tmp_path):

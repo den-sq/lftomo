@@ -355,6 +355,7 @@ class PreparedTrial:
 	timeout_seconds: float | None = None
 	sequence: int = 0
 	previous_attempt_id: str | None = None
+	identity_deferred: bool = False
 
 @dataclass(frozen=True)
 class _SupervisedTrialExecution:
@@ -560,8 +561,17 @@ class IndependentExperimentRunner:
 			"coordinator_divides_pipeline_workers": False,
 		}
 
-	def prepare(self) -> tuple[ExperimentPreflight, tuple[PreparedTrial, ...]]:
-		"""Select, validate, identify, and guard trials without reading dataset payloads."""
+	def prepare(
+			self,
+			*,
+			requires_identity_validation: Callable[[TrialIdentity], bool] | None = None,
+	) -> tuple[ExperimentPreflight, tuple[PreparedTrial, ...]]:
+		"""Select, validate, identify, and guard trials without reading dataset payloads.
+
+		``requires_identity_validation`` lets the caller that owns the run decision
+		defer the identity validator, which may open source data, for trials it will
+		not execute; those trials are marked ``identity_deferred``.
+		"""
 
 		from lftomo.pipeline.stages import create_stage
 		runtime = self.runtime_report or check_runtime_compatibility(
@@ -592,7 +602,12 @@ class IndependentExperimentRunner:
 				continue
 			identity = self._identity(item)
 			trial_root = self.root / "trials" / identity.trial_id.value
-			if self.identity_validator is not None:
+			deferred = (
+				self.identity_validator is not None
+				and requires_identity_validation is not None
+				and not requires_identity_validation(identity)
+			)
+			if self.identity_validator is not None and not deferred:
 				try:
 					self.identity_validator(identity.model_copy(deep=True), trial_root)
 				except Exception as error:
@@ -608,6 +623,7 @@ class IndependentExperimentRunner:
 				attempt_id=f"attempt-{identity.trial_id.value[:12]}-0000",
 				sampler_total=requested,
 				timeout_seconds=self._timeout_seconds(),
+				identity_deferred=deferred,
 			))
 		estimated = self.policy.estimated_output_bytes_per_trial
 		total_output = None if estimated is None else estimated * len(prepared)
