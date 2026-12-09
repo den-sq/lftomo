@@ -49,3 +49,11 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
               run: gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --generate-notes
+
+    package-index:
+        name: Update the package index
+        needs: release
+        permissions:
+            contents: write
+            pages: write
+        uses: ./.github/workflows/package-index.yml

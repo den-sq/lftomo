@@ -1,0 +1,60 @@
+name: Package index
+
+on:
+    workflow_call:
+    workflow_dispatch:
+
+permissions:
+    contents: write
+    pages: write
+
+concurrency:
+    group: package-index
+    cancel-in-progress: false
+
+jobs:
+    index:
+        name: Publish the release package index
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Check out the index tool
+              uses: actions/checkout@v7
+              with:
+                  path: source
+
+            - name: Check out the Pages branch
+              uses: actions/checkout@v7
+              with:
+                  ref: documentation/pages
+                  path: pages
+
+            - name: Install Python
+              uses: actions/setup-python@v7
+              with:
+                  python-version: '3.11'
+
+            - name: Regenerate docs/simple from the published releases
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[]' > releases.jsonl
+                  python source/tools/build_package_index.py releases.jsonl pages/docs/simple
+
+            - name: Commit and push the index
+              working-directory: pages
+              run: |
+                  git add -A docs/simple
+                  if git diff --cached --quiet; then
+                      echo "Package index unchanged"
+                      exit 0
+                  fi
+                  git -c user.name="github-actions[bot]" \
+                      -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                      commit -m "Update package index"
+                  git push origin HEAD:documentation/pages
+
+            - name: Request a Pages build
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds"

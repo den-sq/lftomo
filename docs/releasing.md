@@ -65,21 +65,32 @@ cached results need no migration.
 3. `release.yml` checks out the tag with full history, builds the sdist and
    wheel, verifies the built (hatch-vcs) version equals the tag, and publishes a
    GitHub Release with the artifacts attached and generated notes.
+4. `release.yml` then runs `package-index.yml`, which rewrites the package
+   index from every published release and pushes it to the Pages branch.
+
+## Package index
+
+lftomo is not on PyPI. `package-index.yml` publishes a
+[PEP 503](https://peps.python.org/pep-0503/) simple index of the GitHub Release
+wheels and sdists to GitHub Pages: `tools/build_package_index.py` writes
+`docs/simple/` on the `documentation/pages` branch, which Pages serves from
+`/docs`. The index links the release download URLs with their `sha256`
+digests; it holds no copies of the artifacts. It runs after every tagged
+release and can be re-run from the Actions tab (`workflow_dispatch`), for
+example after the Pages branch is reset.
+
+Index URL: `https://den-sq.github.io/lftomo/simple/`
 
 ## How consumers pin
 
-Downstream repositories (`hatmehyt`, `lfcapture`) pin an exact release ref:
+Downstream repositories require a version range and install with the index:
 
+```console
+pip install --extra-index-url https://den-sq.github.io/lftomo/simple/ "lftomo>=0.3,<0.4"
 ```
-lftomo @ git+ssh://git@github.com/den-sq/lftomo.git@vX.Y.Z
-```
 
-Each consumer's runtime capability check remains authoritative for editable or
-source installs whose package metadata may not describe their actual API
-surface.
-
-## Moving to a package index later
-
-The release already produces standard sdist/wheel artifacts. To enable
-`pip install 'lftomo>=X.Y'` resolution, add a publish step (PyPI or a private
-index) to `release.yml`; the version source does not change.
+`pyproject.toml` cannot name an index, so each install (developer
+environments, CI, conda environment files) supplies the URL. `--extra-index-url`
+also consults PyPI and takes the highest matching version from either; a
+consumer that must never resolve lftomo from PyPI selects this index for lftomo
+only (for example uv's `[tool.uv.sources]` with an `explicit` index).
