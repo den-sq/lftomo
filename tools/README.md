@@ -38,3 +38,15 @@ The container shown for a candidate is *a* superset, not necessarily the only
 one; `[MUTUAL — identical coverage]` marks pairs that cover exactly the same
 lines (either true duplicates or same-path/different-assertion — the highest-value
 cases to confirm).
+
+## `build_package_index.py` — release package index
+
+Writes the PEP 503 simple index that `package-index.yml` publishes to GitHub
+Pages, from the GitHub release list (one release object per line):
+
+```sh
+gh api --paginate repos/den-sq/lftomo/releases --jq '.[]' > releases.jsonl
+python tools/build_package_index.py releases.jsonl out/simple
+```
+
+See `docs/releasing.md` for the index URL and how consumers install from it.
