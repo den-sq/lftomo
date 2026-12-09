@@ -48,25 +48,33 @@ jobs:
                   git add -A docs/simple
                   if git diff --cached --quiet; then
                       echo "Package index unchanged"
-                      exit 0
+                  else
+                      git -c user.name="github-actions[bot]" \
+                          -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                          commit -m "Update package index"
+                      git push origin HEAD:documentation/pages
                   fi
-                  git -c user.name="github-actions[bot]" \
-                      -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-                      commit -m "Update package index"
-                  git push origin HEAD:documentation/pages
                   echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-            - name: Build Pages and wait for the pushed index
-              if: steps.push.outputs.sha != ''
+            - name: Build Pages and wait for the index commit
               env:
                   GH_TOKEN: ${{ github.token }}
                   SHA: ${{ steps.push.outputs.sha }}
               run: |
+                  latest() {
+                      gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
+                          --jq '"\(.created_at) \(.status) \(.commit)"'
+                  }
+                  read -r before status commit < <(latest)
+                  if [ "$commit" = "$SHA" ] && [ "$status" = built ]; then
+                      echo "Pages already built ${SHA}"
+                      exit 0
+                  fi
                   gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" > /dev/null
                   for attempt in $(seq 60); do
-                      read -r status commit < <(gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
-                          --jq '"\(.status) \(.commit)"')
-                      if [ "$commit" = "$SHA" ]; then
+                      sleep 10
+                      read -r created status commit < <(latest)
+                      if [ "$commit" = "$SHA" ] && [[ "$created" > "$before" ]]; then
                           case "$status" in
                               built)
                                   echo "Pages built ${SHA}"
@@ -78,7 +86,6 @@ jobs:
                                   ;;
                           esac
                       fi
-                      sleep 10
                   done
                   echo "Pages build of ${SHA} did not finish within 10 minutes"
                   exit 1
