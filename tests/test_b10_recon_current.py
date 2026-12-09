@@ -87,7 +87,7 @@ def test_current_b10_driver_runs_a_global_row_selection(tmp_path):
 
 
 @pytest.mark.system
-def test_streaming_bac_matches_current_driver_at_full_selected_extent(
+def test_streaming_bac_matches_legacy_driver_on_edge_extended_detector(
 		tmp_path, monkeypatch, caplog,
 ):
 	"""Each Theta window matches legacy BAC on the edge-extended detector."""
