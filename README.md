@@ -78,13 +78,20 @@ projections to slices; [Configuration](docs/configuration.md) explains the Scan
 and pipeline files; [Using lftomo from Python](docs/library.md) covers
 `run_reconstruction()`.
 
-Pass a pipeline YAML (or a bundled canonical template name) and a Scan YAML to
-the runner. Relative projection paths in the Scan are resolved from the Scan
-file, and `--output` overrides the pipeline's output directory.
+Pass a pipeline YAML and a Scan YAML to the runner. Relative projection paths
+in the Scan are resolved from the Scan file, relative calibration paths in the
+pipeline from the pipeline file, and `--output` overrides the pipeline's output
+directory.
+
+The bundled templates in `lftomo/pipelines/` are reference specifications: each
+reproduces its originating script on that script's dataset, and carries that
+dataset's calibration paths, centers, projection counts and output directory.
+To reconstruct your own data, copy a template next to it and edit the copy
+([Quickstart](docs/quickstart.md#2-pick-a-pipeline-template)):
 
 ```shell
-lftomo-run recon-minimal scan.yaml --output recon/
-lftomo-run phase-contrast-canonical scan.yaml --output recon/ --json-output
+cp "$(python -c "from lftomo.runner import resolve_pipeline_path; print(resolve_pipeline_path('b10-recon'))")" recon.yaml
+lftomo-run recon.yaml scan.yaml --output recon/ --json-output
 ```
 
 Finite parameter, algorithm, and named structural candidates expand
