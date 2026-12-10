@@ -446,3 +446,87 @@ def test_intermediates_clean_up_by_default_and_retained_runs_start_fresh(tmp_pat
 	rerun = _run(pipeline, directional_scan, tmp_path / "rerun", retained_config)
 	assert first_directories < set(intermediate_root.iterdir())
 	_assert_same_reconstruction(rerun, clean, range(16))
+
+
+def _kept_rows_against_rereading(tmp_path, scan, pipeline, config, monkeypatch):
+	"""Run a Y sweep that keeps its read's rows, then the same sweep re-reading every window.
+
+	Returns both runs' slices and the projections they handed to reconstruction.
+	"""
+
+	import lftomo.pipeline.stages.read as read_module
+
+	tomopy = pytest.importorskip("tomopy")
+	captured = []
+	original_recon = tomopy.recon
+
+	def capture(data, angles, **kwargs):
+		captured.append((data if kwargs["sinogram_order"] else data.transpose(1, 0, 2)).copy())
+		return original_recon(data, angles, **kwargs)
+
+	monkeypatch.setattr(tomopy, "recon", capture)
+	runs = []
+	for label in ("kept", "reread"):
+		with monkeypatch.context() as patch:
+			if label == "reread":
+				patch.setattr(read_module, "_retains_rows", lambda *args, **kwargs: False)
+			captured.clear()
+			result = _run(pipeline, scan, tmp_path / label, config)
+			runs.append((result, np.concatenate(captured, axis=0)))
+	return runs
+
+
+def _assert_kept_rows_match_rereading(runs):
+	(kept, kept_input), (reread, reread_input) = runs
+	assert kept[0] == reread[0] == [f"slice_{row:03d}.tif" for row in range(16)]
+	assert np.ptp(reread_input) > 0
+	np.testing.assert_array_equal(kept_input, reread_input)
+	np.testing.assert_array_equal(kept[1], reread[1])
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("rows", [3, 4])
+def test_y_sweep_keeping_read_rows_matches_rereading_each_window(tmp_path, directional_scan, monkeypatch, order, rows):
+	# Paganin's padding is wider than the window, so each read keeps more rows than it moves past;
+	# 16 rows in windows of 3 end with a shorter window, which reads all its rows again.
+	pipeline = _pipeline(tmp_path, read_params={"order": order})
+	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
+		tmp_path, directional_scan, pipeline, WindowConfig(rows=rows), monkeypatch,
+	))
+
+
+@pytest.mark.system
+def test_kept_rows_carry_their_raw_noise(tmp_path, directional_scan, monkeypatch):
+	pipeline = _pipeline(tmp_path, read_params={"noise": {"seed": 7}})
+	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
+		tmp_path, directional_scan, pipeline, WindowConfig(rows=4), monkeypatch,
+	))
+
+
+@pytest.mark.system
+def test_tiff_y_sweep_keeping_read_rows_matches_rereading_each_window(tmp_path, directional_scan, monkeypatch):
+	import yaml
+
+	scan = yaml.safe_load(directional_scan.read_text())
+	stack = tmp_path / "projections"
+	stack.mkdir()
+	with h5py.File(scan["projections"]["path"], "r") as handle:
+		for index, projection in enumerate(handle["exchange/data"][...]):
+			tf.imwrite(stack / f"proj_{index:05d}.tif", projection)
+		white, dark = handle["exchange/data_white"][...], handle["exchange/data_dark"][...]
+	fields = []
+	for name, values in (("pre_gain", white[0]), ("post_gain", white[1]), ("pre_dark", dark[0]), ("post_dark", dark[1])):
+		fields.append(str(tmp_path / f"{name}.tif"))
+		tf.imwrite(fields[-1], values.astype(np.float32))
+	scan["projections"] = {"format": "tiff_stack", "path": str(stack), "pattern": "proj_*.tif"}
+	scan["metadata"] = {"flat_fields": fields}
+	tiff_scan = tmp_path / "tiff_scan.yaml"
+	_write_yaml(tiff_scan, scan)
+	pipeline = _pipeline(tmp_path)
+	document = yaml.safe_load(pipeline.read_text())
+	document["pipeline"][0] = {"kind": "read", "algorithm": "tiff_stack", "params": {"order": "projection"}}
+	_write_yaml(pipeline, document)
+	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
+		tmp_path, tiff_scan, pipeline, WindowConfig(rows=3), monkeypatch,
+	))

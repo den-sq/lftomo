@@ -30,8 +30,9 @@ from lftomo.pipeline.core import (
 	_StageInput, allocate_output,
 )
 from lftomo.pipeline.domains import DataDomain
+from lftomo.storage import ManagedBuffer
 from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, X
-from lftomo.util.window import TomoWindow
+from lftomo.util.window import TomoDataSet, TomoWindow
 
 
 def _output_contract(order: str, *, required_metadata: tuple[str, ...]) -> StageContract:
@@ -255,6 +256,136 @@ def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[Dat
 	columns[columns_kept.stop:] = columns[columns_kept.stop - 1]
 
 
+# Window retention (#180). When a sweep keeps rows, the runner hands each read this private
+# artifact: the raw buffer of the sweep's last read, or None before the first. The read takes
+# the rows both windows hold from it, reads only the rest, and leaves its own buffer in its
+# place, pinned so that no allocation reuses it before the next read.
+_KEPT_ROWS = "_kept_rows"
+_RETENTION_PIN = "window_retention"
+
+
+@dataclass(frozen=True)
+class _KeptRows:
+	"""A raw read buffer kept for the next read, and the read window whose rows it holds."""
+
+	buffer: ManagedBuffer
+	window: TomoWindow
+
+
+def _retains_rows(stages, dataset: TomoDataSet, *, prepass: bool) -> bool:
+	"""Whether a windowed sweep that starts at the source keeps each read's rows for the next read.
+
+	The Stage after the read must be a normalization: it copies the raw rows into its own
+	output (``_normalization_output``), so no Stage writes the kept rows. Consecutive Y
+	windows share their padding rows, and a center prepass reads its window twice. A
+	whole-volume run keeps nothing: one more raw volume would outweigh one read.
+	"""
+
+	if len(stages) < 2 or not stages[0].name.startswith("read.") or not stages[1].name.startswith("normalize."):
+		return False
+	if len(dataset.frange) < 2:
+		return False
+	pad = dataset.pad_before + dataset.pad_after
+	return prepass or (dataset.step.names == ("Y",) and pad.Y > 0)
+
+
+def _shared_rows(held: TomoWindow, read: TomoWindow) -> tuple[TomoWindow, TomoWindow, TomoWindow | None] | None:
+	"""The rows of ``read`` that a buffer laid out for ``held`` already holds.
+
+	Both are read windows of one sweep (``_read_window``). Returns the shared rows as placed
+	in the held buffer and in the read's buffer, and the window of the rows still to read
+	(None when every row is shared). Returns None when the buffers differ in layout,
+	projections or columns, or when the shared rows do not start the read.
+	"""
+
+	if held.with_pad().shape != read.with_pad().shape:
+		return None
+	if any(held.axis_slice(axis) != read.axis_slice(axis) for axis in ("Theta", "X")):
+		return None
+	rows, held_rows = read.axis_slice("Y"), held.axis_slice("Y")
+	stop = min(rows.stop, held_rows.stop)
+	if held_rows.start > rows.start or stop <= rows.start:
+		return None
+
+	def rows_of(window, before, after):
+		return window.rescope(
+			pad=replace(window.pad_before, Y=window.pad_before.Y + before),
+			pad_after=replace(window.pad_after, Y=window.pad_after.Y + after),
+		)
+
+	fresh = None if stop == rows.stop else rows_of(read, stop - rows.start, 0)
+	return (
+		rows_of(held, rows.start - held_rows.start, held_rows.stop - stop),
+		rows_of(read, 0, rows.stop - stop),
+		fresh,
+	)
+
+
+def _move_rows(target: np.ndarray, source: np.ndarray, layout: type[DataShape],
+		target_rows: slice, source_rows: slice) -> None:
+	"""Copy rows between raw buffers, which may be the same buffer, without a temporary copy.
+
+	Rows move in blocks no longer than the distance they move, in the order that copies each
+	row before it is overwritten, so no block overlaps the rows it is copied from.
+	"""
+
+	distance = target_rows.start - source_rows.start
+	count = source_rows.stop - source_rows.start
+	same = np.may_share_memory(target, source)
+	if same and distance == 0:
+		return
+	step = abs(distance) if same else count
+	starts = range(0, count, step)
+	for start in (reversed(starts) if distance > 0 else starts):
+		stop = min(start + step, count)
+		target[layout.point_index(Y=slice(target_rows.start + start, target_rows.start + stop))] = (
+			source[layout.point_index(Y=slice(source_rows.start + start, source_rows.start + stop))]
+		)
+
+
+def _held_rows(state: PipelineState, read_window: TomoWindow, shape: DataShape, dtype,
+		layout: type[DataShape]) -> tuple[ManagedBuffer | None, TomoWindow | None]:
+	"""Start a read from the rows the sweep's last read kept.
+
+	Returns the raw buffer with the shared rows in their places and the window of the rows
+	still to read (None when none are), or no buffer and the whole read window when nothing
+	is kept or the kept rows do not fit this read.
+	"""
+
+	kept = state.artifacts.get(_KEPT_ROWS)
+	if kept is None:
+		return None, read_window
+	storage = state.storage
+	storage.unpin(kept.buffer, owner=_RETENTION_PIN)
+	shared = _shared_rows(kept.window, read_window)
+	if shared is None or np.dtype(kept.buffer.dtype) != np.dtype(dtype):
+		storage.retire(kept.buffer, role="raw_staging")
+		return None, read_window
+	held, placed, fresh = shared
+	# Take the kept segment itself; with aliasing disabled this is a new buffer and the
+	# rows are copied across.
+	memory = storage.allocate(
+		shape, dtype, role="raw_staging", alias_from=kept.buffer, proof=_RETENTION_PIN,
+	)
+	_move_rows(
+		memory.array(), kept.buffer.array(), layout,
+		placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
+	)
+	if memory.name != kept.buffer.name:
+		storage.retire(kept.buffer, role="raw_staging")
+	return memory, fresh
+
+
+def _keep_rows(state: PipelineState, result: PipelineState, memory: ManagedBuffer,
+		read_window: TomoWindow) -> PipelineState:
+	"""Leave this read's buffer for the sweep's next read, when the sweep keeps rows."""
+
+	if _KEPT_ROWS in state.artifacts:
+		state.storage.pin(memory, owner=_RETENTION_PIN)
+		result.artifacts = {**result.artifacts, _KEPT_ROWS: _KeptRows(memory, read_window)}
+	return result
+
+
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 	"""Derive read precision from canonical source/work dtypes."""
 
@@ -288,6 +419,15 @@ class _ReadStage(Stage):
 		if state.storage is None:
 			raise RuntimeError("read stages require an active PipelineRunContext")
 		return allocate_output(state, self.output_request(self._input(state)))
+
+	def _held_or_allocated(self, state, read_window, layout):
+		"""This read's buffer: the sweep's kept rows when they fit, otherwise the declared allocation."""
+
+		request = self.output_request(self._input(state))
+		memory, rows = _held_rows(state, read_window, request.buffer_spec.shape, request.buffer_spec.dtype, layout)
+		if memory is None:
+			memory, _ = self._allocate_read(state)
+		return memory, rows
 
 
 class HDF5DxchangeReadStage(_ReadStage):
@@ -344,11 +484,12 @@ class HDF5DxchangeReadStage(_ReadStage):
 			for name in ("dark", "sigma", "samples")
 		)
 
-	def _add_noise(self, state: PipelineState, handle) -> None:
+	def _add_noise(self, state: PipelineState, handle, window: TomoWindow) -> None:
+		"""Add noise to the rows of ``window``, the rows this read fetched."""
+
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
 		noise = self.params.noise
-		window = _read_window(state)
 		requests = _prepare_bounded_work(state, (self,))
 		try:
 			columns = window.internal.axis_slice("X")
@@ -409,32 +550,32 @@ class HDF5DxchangeReadStage(_ReadStage):
 				)
 			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
 				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory, target = self._allocate_read(state)
-			selection = read_window.index
-			if layout is ProjOrder and data.chunks is None and data.compression is None:
-				data.read_direct(target, source_sel=selection, dest_sel=read_window.internal.index)
-				read_strategy = "direct"
+			memory, rows = self._held_or_allocated(state, read_window, layout)
+			target = memory.array()
+			direct = layout is ProjOrder and data.chunks is None and data.compression is None
+			read_strategy = "direct" if direct else "bounded_scratch"
+			if rows is not None and direct:
+				data.read_direct(target, source_sel=rows.index, dest_sel=rows.internal.index)
 				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
-			else:
-				read_strategy = "bounded_scratch"
+			elif rows is not None:
 				selected_count = read_window.internal.shape.Theta
 				chunk = min(32, selected_count)
-				theta_slice = read_window.axis_slice("Theta")
-				y_slice = read_window.axis_slice("Y")
+				theta_slice = rows.axis_slice("Theta")
+				y_slice = rows.axis_slice("Y")
 				for offset in range(0, selected_count, chunk):
 					count = min(chunk, selected_count - offset)
 					start = theta_slice.start + offset * theta_slice.step
 					stop = start + count * theta_slice.step
 					scratch = np.empty(
-						(count, read_window.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
+						(count, rows.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
 					)
 					data.read_direct(
 						scratch,
 						source_sel=np.s_[start:stop:theta_slice.step, y_slice, :],
 					)
 					target[layout.point_index(
-						Theta=slice(offset, offset + count), Y=read_window.internal.axis_slice("Y"),
-						X=read_window.internal.axis_slice("X"),
+						Theta=slice(offset, offset + count), Y=rows.internal.axis_slice("Y"),
+						X=rows.internal.axis_slice("X"),
 					)] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
 
 			if self.params.calibration_policy == "required":
@@ -443,10 +584,11 @@ class HDF5DxchangeReadStage(_ReadStage):
 					raise ValueError("dxchange calibration dataset(s) missing: " + ", ".join(missing))
 			result = _bind_source_state(state, memory)
 			result.artifacts["hdf5_read_strategy"] = read_strategy
-			if self.params.noise is not None:
-				self._add_noise(result, handle)
+			# Kept rows already carry their noise; it depends only on each row and projection.
+			if self.params.noise is not None and rows is not None:
+				self._add_noise(result, handle, rows)
 		_fill_generated_edges(target, read_window.internal, layout)
-		return result
+		return _keep_rows(state, result, memory, read_window)
 
 
 class TIFFStackReadStage(_ReadStage):
@@ -502,11 +644,12 @@ class TIFFStackReadStage(_ReadStage):
 		files = self._source_files(state.scan.projections)
 		read_window = _read_window(state)
 		layout = self.contract.produces
-		memory, _ = self._allocate_read(state)
+		memory, rows = self._held_or_allocated(state, read_window, layout)
 		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
-		if layout is ProjOrder:
-			distribute_tiff_read(files, memory, read_window, **kwargs)
-		else:
-			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
+		if rows is not None:
+			if layout is ProjOrder:
+				distribute_tiff_read(files, memory, rows, **kwargs)
+			else:
+				distribute_tiff_sinogram_read(files, memory, rows, **kwargs)
 		_fill_generated_edges(memory.array(), read_window.internal, layout)
-		return _bind_source_state(state, memory)
+		return _keep_rows(state, _bind_source_state(state, memory), memory, read_window)
