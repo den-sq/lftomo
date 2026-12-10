@@ -557,6 +557,8 @@ def _run_streaming_pipeline(
 ) -> dict[str, Any]:
 	"""Execute one whole-volume or multi-window run through the same driver."""
 
+	from lftomo.pipeline.stages.read import _KEPT_ROWS, _RETENTION_PIN, _retains_rows
+
 	aggregated = dict(initial_artifacts)
 	aggregated["streaming_dataset"] = CONVERTER.unstructure(dataset)
 	window_records = []
@@ -569,6 +571,27 @@ def _run_streaming_pipeline(
 	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
+	# The raw rows of the sweep's last read, which the next read takes the rows it shares from (#180).
+	retains = (
+		incoming is None and run_context.storage is not None
+		and _retains_rows(stages, dataset, prepass=_center_prepass_stop(stages) is not None)
+	)
+	kept_rows = None
+
+	def with_kept_rows(artifacts):
+		return {**artifacts, _KEPT_ROWS: kept_rows} if retains else artifacts
+
+	def take_kept_rows(state):
+		nonlocal kept_rows
+		if retains and _KEPT_ROWS in state.artifacts:
+			kept_rows = state.artifacts.pop(_KEPT_ROWS)
+
+	def release_kept_rows():
+		nonlocal kept_rows
+		if kept_rows is not None:
+			run_context.storage.unpin(kept_rows.buffer, owner=_RETENTION_PIN)
+			run_context.storage.retire(kept_rows.buffer, role="raw_staging")
+			kept_rows = None
 
 	def carry(state):
 		carried.update(_persistent_artifacts(state, declared))
@@ -660,7 +683,7 @@ def _run_streaming_pipeline(
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
 			prepass_stages = window_stages[:prepass_stop]
-			prepass_state = initial_state(window_initial)
+			prepass_state = initial_state(with_kept_rows(window_initial))
 			prepass = _planned_pipeline(
 				prepass_stages, run_scan, backend, window_initial, stage_observer,
 				concrete, execution_observer=execution_observer,
@@ -668,6 +691,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(prepass_state),
 			)
 			prepass_state = prepass.run(prepass_state)
+			take_kept_rows(prepass_state)
 			center_artifacts = _center_artifacts(prepass_state)
 			carry(prepass_state)
 			_retire_window_state(prepass_state, carried)
@@ -701,7 +725,7 @@ def _run_streaming_pipeline(
 				raise ValueError("windowed writers require a reconstruction-producing Stage")
 			return writer.run(state)
 
-		state = initial_state(window_initial)
+		state = initial_state(with_kept_rows(window_initial))
 		reconstruction_start = next((
 			stage_index for stage_index, stage in enumerate(compute_stages)
 			if stage.name.startswith("recon.")
@@ -715,6 +739,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = compute.run(state)
+			take_kept_rows(state)
 			carry(state)
 		else:
 			prefix = _planned_pipeline(
@@ -725,6 +750,7 @@ def _run_streaming_pipeline(
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = prefix.run(state)
+			take_kept_rows(state)
 			carry(state)
 			settle_pending()
 			reconstruction = _planned_pipeline(
@@ -765,6 +791,7 @@ def _run_streaming_pipeline(
 		raise
 	finally:
 		retire_carried()
+		release_kept_rows()
 	aggregated["window_results"] = window_records
 	if output_files:
 		aggregated["output_files"] = output_files
@@ -917,6 +944,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			window_config: WindowConfig | None = None,
 			source_window: TomoWindow | None = None, whole_selection: bool = False):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
+	from lftomo.pipeline.stages.read import _retains_rows
+
 	resolved_scan = resolve_scan(scan_path)
 	scan = resolved_scan.scan
 	backend = backend or NumpyBackend()
@@ -998,6 +1027,11 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		dataset = segments[0].dataset
 		largest = max(dataset, key=lambda item: item.with_pad().frange.length.nbytes(dataset.dtype))
 		workers = concrete.process_workers or min(4, os.cpu_count() or 1)
+		# A sweep that keeps its read's rows holds that raw buffer through every window (#180).
+		first_stages = stages[segments[0].start:segments[0].stop]
+		retained_pins = ("raw_staging",) if _retains_rows(
+			first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None,
+		) else ()
 		complete_plan = validate_pipeline(
 			stages,
 			run_scan,
@@ -1006,6 +1040,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			mode="complete",
 			enable_aliasing=concrete.buffer_aliasing,
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
+			external_pins=retained_pins,
 			dataset=dataset,
 			source_window=largest,
 			workers=workers,
@@ -1032,6 +1067,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				initial_domain=None if previous is None else previous.output_domain,
 				enable_aliasing=concrete.buffer_aliasing,
 				enable_engine_aliasing=concrete.tomopy_input_aliasing,
+				external_pins=retained_pins if previous is None else (),
 				dataset=dataset, source_window=largest, workers=workers,
 			)
 			previous = plan.steps[-1]
