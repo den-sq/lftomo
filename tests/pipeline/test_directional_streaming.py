@@ -530,3 +530,23 @@ def test_tiff_y_sweep_keeping_read_rows_matches_rereading_each_window(tmp_path, 
 	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
 		tmp_path, tiff_scan, pipeline, WindowConfig(rows=3), monkeypatch,
 	))
+
+
+@pytest.mark.system
+def test_y_windows_sharing_no_rows_keep_only_the_prepass_rows(tmp_path, directional_scan, monkeypatch):
+	# No Stage pads rows, so consecutive 3-row windows share none and each window reads all its rows.
+	# The automatic center's prepass still keeps the sweep's rows: the main read takes every row the
+	# prepass read, and the next window's read finds none of the kept rows and reads in full.
+	import yaml
+
+	tomopy = pytest.importorskip("tomopy")
+	monkeypatch.setattr(tomopy, "find_center_pc", lambda *args, **kwargs: 7.0)
+	pipeline = _pipeline(tmp_path, "negative_log")
+	document = yaml.safe_load(pipeline.read_text())
+	recon = next(index for index, stage in enumerate(document["pipeline"]) if stage["kind"] == "recon")
+	document["pipeline"][recon]["params"].pop("center")
+	document["pipeline"].insert(recon, {"kind": "center", "algorithm": "pc"})
+	_write_yaml(pipeline, document)
+	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
+		tmp_path, directional_scan, pipeline, WindowConfig(rows=3), monkeypatch,
+	))
