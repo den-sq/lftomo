@@ -989,6 +989,7 @@ def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
 	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
+	keeps_rows: tuple[bool, ...] = (),
 ) -> int:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
@@ -996,19 +997,21 @@ def _check_shared_memory(
 	the replay of all sweeps, plus what overlapping windows of the final sweep
 	keep live. A custom executor's whole selection has no center prepass and
 	no overlap. Intermediate files on the same tmpfs also remain until the run
-	ends, as do the ``retained_bytes`` of earlier candidates. Return the
-	intermediate bytes retained on it after this run.
+	ends, as do the ``retained_bytes`` of earlier candidates. A sweep marked in
+	``keeps_rows`` holds its read's raw buffer until the next read (#180). Return
+	the intermediate bytes retained on it after this run.
 	"""
 
 	sweeps = []
-	for segment, plan in zip(segments, buffer_plans, strict=True):
+	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
 		pipeline = stages[segment.start:segment.stop]
 		stop = None if whole_selection else _center_prepass_stop(pipeline)
 		count = len(segment.dataset.frange)
 		declarations = None
 		if (count > 1 or stop is not None) and _artifact_keys(plan.steps):
 			declarations = _window_artifacts(plan, pipeline, segment.dataset, scan, initial_artifacts)
-		sweeps.append(_window_runs(plan, count, stop, declarations))
+		keeps = index < len(keeps_rows) and keeps_rows[index]
+		sweeps.append(_window_runs(plan, count, stop, declarations, keeps=keeps))
 	planned = _replay_sweeps(buffer_plans, sweeps)
 	_writer_start, phase_start = _window_phases(stages[segments[-1].start:segments[-1].stop])
 	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
@@ -1145,9 +1148,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		workers = concrete.process_workers or min(4, os.cpu_count() or 1)
 		# A sweep that keeps its read's rows holds that raw buffer through every window (#180).
 		first_stages = stages[segments[0].start:segments[0].stop]
-		retained_pins = ("raw_staging",) if _retains_rows(
-			first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None,
-		) else ()
+		keeps_rows = _retains_rows(first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None)
 		complete_plan = validate_pipeline(
 			stages,
 			run_scan,
@@ -1156,7 +1157,6 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			mode="complete",
 			enable_aliasing=concrete.buffer_aliasing,
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
-			external_pins=retained_pins,
 			dataset=dataset,
 			source_window=largest,
 			workers=workers,
@@ -1183,7 +1183,6 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				initial_domain=None if previous is None else previous.output_domain,
 				enable_aliasing=concrete.buffer_aliasing,
 				enable_engine_aliasing=concrete.tomopy_input_aliasing,
-				external_pins=retained_pins if previous is None else (),
 				dataset=dataset, source_window=largest, workers=workers,
 			)
 			previous = plan.steps[-1]
@@ -1214,6 +1213,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
 			scan=run_scan, initial_artifacts=initial_artifacts,
+			keeps_rows=(keeps_rows,) + (False,) * (len(resolved_segments) - 1),
 		)
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,

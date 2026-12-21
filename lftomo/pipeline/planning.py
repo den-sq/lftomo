@@ -115,6 +115,9 @@ class BufferScheduleEvent:
 	external_pins: tuple[str, ...] = ()
 	_retire_as: str | None = None
 	_artifact_key: str | None = None
+	# A sweep that keeps the read's rows (#180) holds this allocation's segment
+	# between windows under this key, and the next read takes it back.
+	_kept: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,13 +183,23 @@ def _replay_sweeps(plans, sweeps, storage=None):
 	return replay.total
 
 
-def _window_runs(plan, count, stop, declarations=None):
+def _window_runs(plan, count, stop, declarations=None, keeps=False):
 	"""Group consecutive windows with the same build events for overlap replay.
 
 	A center prepass hands its artifacts to the main pipeline, which in turn
 	hands them to the next window. Only a changed signature needs a new buffer.
+	In a sweep that keeps the read's rows (#180), each read's raw buffer stays
+	live until the next read takes it.
 	"""
 	schedule = plan.allocation_schedule
+	if keeps:
+		schedule = tuple(
+			replace(event, _kept="raw_staging") if (
+				event.stage_index == 0 and event.role == "raw_staging"
+				and event.action in (BufferAction.ALLOCATE, BufferAction.ALIAS)
+			) else event
+			for event in schedule
+		)
 	prefix = tuple(e for e in schedule if stop is not None and e.stage_index < stop)
 	if declarations is None:
 		return ((count, prefix, schedule),)
@@ -284,20 +297,25 @@ class _ScheduleReplay:
 		if selected not in candidates:
 			candidates.append(selected)
 
-	def _allocate(self, live, role, size, reuse_from, alias_from, proof, pins, artifact_key=None):
-		selected, alias = select_buffer_alias(
-			size, self.retired, reuse_from,
-			capacity=self.physical.__getitem__, pinned=lambda key: key in pins,
-			alias_from=live.get(alias_from), proof=proof,
-		)
-		if selected is None:
-			created = self.created[role] = self.created.get(role, 0) + 1
-			selected = role if created == 1 else f"{role}:{created}"
-			self.physical[selected] = max(size, self.capacities.get(role, 0))
+	def _allocate(self, live, role, size, reuse_from, alias_from, proof, pins, artifact_key=None, kept=None):
+		held = None if kept is None else self.windows.get(f"kept:{kept}", {}).pop(role, None)
+		if held is not None:
+			# The previous read's segment stayed live in its slot; this read takes it.
+			selected, alias = held, kept
 		else:
-			for candidates in self.retired.values():
-				if selected in candidates:
-					candidates.remove(selected)
+			selected, alias = select_buffer_alias(
+				size, self.retired, reuse_from,
+				capacity=self.physical.__getitem__, pinned=lambda key: key in pins,
+				alias_from=live.get(alias_from), proof=proof,
+			)
+			if selected is None:
+				created = self.created[role] = self.created.get(role, 0) + 1
+				selected = role if created == 1 else f"{role}:{created}"
+				self.physical[selected] = max(size, self.capacities.get(role, 0))
+			else:
+				for candidates in self.retired.values():
+					if selected in candidates:
+						candidates.remove(selected)
 		if artifact_key is not None:
 			# run_artifact replaces by key, even when several keys share a
 			# reuse role. A replacement is built before its predecessor retires.
@@ -307,6 +325,9 @@ class _ScheduleReplay:
 		else:
 			self.retire(live, role)
 		live[role] = selected
+		if kept is not None:
+			# Held in its own slot, the segment outlives the window and no other role reuses it.
+			self.windows.setdefault(f"kept:{kept}", {})[role] = selected
 		return selected, alias
 
 	def apply(self, slot: str, events: tuple[BufferScheduleEvent, ...]) -> None:
@@ -319,7 +340,7 @@ class _ScheduleReplay:
 				continue
 			self._allocate(
 				window, event.role, event.bytes, event.reuse_from, event.alias_from,
-				event.proof, event.external_pins, event._artifact_key,
+				event.proof, event.external_pins, event._artifact_key, event._kept,
 			)
 
 	def close(self, slot: str) -> None:
@@ -336,7 +357,7 @@ class _ScheduleReplay:
 				for events in (prepass, schedule) if prepass else (schedule,):
 					self.apply("window", events)
 					self.close("window")
-		# Only the segment's persistent artifacts remain after the final window.
+		# Only the segment's persistent artifacts and kept rows remain after the final window.
 		for slot in tuple(self.windows):
 			self.close(slot)
 

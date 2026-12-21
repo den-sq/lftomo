@@ -536,6 +536,8 @@ class _SequencedThread:
 
 
 _NEGATIVE_LOG = {"kind": "phase", "algorithm": "negative_log"}
+# Slope Paganin pads rows, so a sweep of 4-row windows keeps the read's rows between windows (#180).
+_SLOPE_PAGANIN = {"kind": "phase", "algorithm": "paganin", "params": {"slope": 1e-10, "fft_pad": True}}
 _PAGANIN_SWEEP = {"kind": "phase", "algorithm": "paganin", "sweep": {
 	"kind": "list", "params": {"slope": [1e-10, 2e-10]},
 }}
@@ -811,9 +813,10 @@ def test_shared_memory_covers_layout_geometry_and_drht_patch_assembly(
 
 
 @pytest.mark.system
+@pytest.mark.parametrize("phase", [_NEGATIVE_LOG, _SLOPE_PAGANIN], ids=["negative_log", "kept_rows"])
 @pytest.mark.parametrize("order", [None, ("start", "join", "join", "join")])
 def test_shared_memory_preflight_covers_the_buffers_of_overlapping_windows(
-	tmp_path, monkeypatch, directional_scan, order,  # noqa: F811
+	tmp_path, monkeypatch, directional_scan, order, phase,  # noqa: F811
 ):
 	import lftomo.runner as runner_module
 	from lftomo.pipeline import WindowConfig
@@ -827,7 +830,7 @@ def test_shared_memory_preflight_covers_the_buffers_of_overlapping_windows(
 			Thread=lambda **options: _SequencedThread(pending, **options), Event=threading.Event,
 		))
 	peaks, room = _shm_preflight(monkeypatch)
-	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", _NEGATIVE_LOG)
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", phase)
 	result, = run_reconstruction(
 		pipeline, directional_scan, tmp_path / "out", window_config=WindowConfig(rows=4),
 	)
