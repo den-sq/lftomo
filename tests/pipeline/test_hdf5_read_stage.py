@@ -59,6 +59,39 @@ def _run(state, *stages):
 		)
 
 
+@pytest.mark.parametrize("other_pin", [False, True])
+def test_retained_read_preserves_rows_ahead_of_retired_storage(tmp_path, other_pin):
+	from lftomo.pipeline.stages.read import _KEPT_ROWS
+
+	count, size = 4, 6
+	data = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	path = tmp_path / "scan.h5"
+	_write(path, data)
+	config = StageConfig(kind="read", algorithm="hdf5_dxchange")
+	stage = create_stage(config)
+	state = _state(path, count, size, config)
+	state.artifacts[_KEPT_ROWS] = None
+	with PipelineRunContext() as context:
+		state.storage = storage = context.storage
+		first = stage.run(state)
+		kept = first.working_array
+		# A center prepass repeats the read. Another retired segment fits,
+		# but only the retained one has the rows the next read needs.
+		spare = storage.allocate(kept.shape, kept.dtype, role=kept.role)
+		spare.array().fill(0)
+		storage.retire(spare)
+		storage.retire(kept)
+		if other_pin:
+			storage.pin(kept, owner="other")
+		state.artifacts = first.artifacts
+		second = stage.run(state).working_array
+		if other_pin:
+			assert second.name != kept.name
+		else:
+			assert second.name == kept.name
+		np.testing.assert_array_equal(second, data)
+
+
 def test_registered_hdf5_stage_reads_bounded_sinogram_without_publishing_calibration(tmp_path):
 	count, size = 4, 6
 	data = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)

@@ -63,7 +63,7 @@ from lftomo.pipeline.planning import (
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
 from lftomo.pipeline.validation import _declarations
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
+from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -580,8 +580,6 @@ def _run_streaming_pipeline(
 ) -> dict[str, Any]:
 	"""Execute one whole-volume or multi-window run through the same driver."""
 
-	from lftomo.pipeline.stages.read import _KEPT_ROWS, _RETENTION_PIN, _retains_rows
-
 	aggregated = dict(initial_artifacts)
 	aggregated["streaming_dataset"] = CONVERTER.unstructure(dataset)
 	window_records = []
@@ -595,25 +593,23 @@ def _run_streaming_pipeline(
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
 	# The raw rows of the sweep's last read, which the next read takes the rows it shares from (#180).
-	retains = (
-		incoming is None and run_context.storage is not None
-		and _retains_rows(stages, dataset, prepass=_center_prepass_stop(stages) is not None)
-	)
+	source = buffer_plan.steps[0].output_request
+	retained_key = source.alias_retained if source is not None else None
 	kept_rows = None
 
 	def with_kept_rows(artifacts):
-		return {**artifacts, _KEPT_ROWS: kept_rows} if retains else artifacts
+		return {**artifacts, retained_key: kept_rows} if retained_key is not None else artifacts
 
 	def take_kept_rows(state):
 		nonlocal kept_rows
-		if retains and _KEPT_ROWS in state.artifacts:
-			kept_rows = state.artifacts.pop(_KEPT_ROWS)
+		if retained_key is not None:
+			kept_rows = state.artifacts.pop(retained_key)
 
 	def release_kept_rows():
 		nonlocal kept_rows
 		if kept_rows is not None:
 			run_context.storage.unpin(kept_rows.buffer, owner=_RETENTION_PIN)
-			run_context.storage.retire(kept_rows.buffer, role="raw_staging")
+			run_context.storage.retire(kept_rows.buffer, role=source.role)
 			kept_rows = None
 
 	def carry(state):
@@ -709,7 +705,7 @@ def _run_streaming_pipeline(
 			prepass_stages = window_stages[:prepass_stop]
 			prepass_state = initial_state(with_kept_rows(window_initial))
 			prepass = _planned_pipeline(
-				prepass_stages, run_scan, backend, window_initial, stage_observer,
+				prepass_stages, run_scan, backend, prepass_state.artifacts, stage_observer,
 				concrete, execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(prepass_state),
@@ -750,7 +746,7 @@ def _run_streaming_pipeline(
 		if reconstruction_start is None:
 			settle_pending()
 			compute = _planned_pipeline(
-				compute_stages, run_scan, backend, window_initial, stage_observer,
+				compute_stages, run_scan, backend, state.artifacts, stage_observer,
 				concrete, execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(state),
@@ -761,7 +757,7 @@ def _run_streaming_pipeline(
 		else:
 			prefix = _planned_pipeline(
 				compute_stages[:reconstruction_start], run_scan, backend,
-				window_initial, stage_observer, concrete,
+				state.artifacts, stage_observer, concrete,
 				execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(state),
@@ -989,7 +985,6 @@ def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
 	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
-	keeps_rows: tuple[bool, ...] = (),
 ) -> int:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
@@ -997,21 +992,19 @@ def _check_shared_memory(
 	the replay of all sweeps, plus what overlapping windows of the final sweep
 	keep live. A custom executor's whole selection has no center prepass and
 	no overlap. Intermediate files on the same tmpfs also remain until the run
-	ends, as do the ``retained_bytes`` of earlier candidates. A sweep marked in
-	``keeps_rows`` holds its read's raw buffer until the next read (#180). Return
-	the intermediate bytes retained on it after this run.
+	ends, as do the ``retained_bytes`` of earlier candidates. Return the
+	intermediate bytes retained on it after this run.
 	"""
 
 	sweeps = []
-	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
+	for segment, plan in zip(segments, buffer_plans, strict=True):
 		pipeline = stages[segment.start:segment.stop]
 		stop = None if whole_selection else _center_prepass_stop(pipeline)
 		count = len(segment.dataset.frange)
 		declarations = None
 		if (count > 1 or stop is not None) and _artifact_keys(plan.steps):
 			declarations = _window_artifacts(plan, pipeline, segment.dataset, scan, initial_artifacts)
-		keeps = index < len(keeps_rows) and keeps_rows[index]
-		sweeps.append(_window_runs(plan, count, stop, declarations, keeps=keeps))
+		sweeps.append(_window_runs(plan, count, stop, declarations))
 	planned = _replay_sweeps(buffer_plans, sweeps)
 	_writer_start, phase_start = _window_phases(stages[segments[-1].start:segments[-1].stop])
 	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
@@ -1061,7 +1054,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			window_config: WindowConfig | None = None,
 			source_window: TomoWindow | None = None, whole_selection: bool = False):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
-	from lftomo.pipeline.stages.read import _retains_rows
+	from lftomo.pipeline.stages.read import _KEPT_ROWS, _retains_rows
 
 	resolved_scan = resolve_scan(scan_path)
 	scan = resolved_scan.scan
@@ -1146,14 +1139,17 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		dataset = segments[0].dataset
 		largest = max(dataset, key=lambda item: item.with_pad().frange.length.nbytes(dataset.dtype))
 		workers = concrete.process_workers or min(4, os.cpu_count() or 1)
-		# A sweep that keeps its read's rows holds that raw buffer through every window (#180).
+		# Only the source sweep can carry raw rows. An empty slot declares
+		# retention before the first read has a buffer to hand off.
 		first_stages = stages[segments[0].start:segments[0].stop]
-		keeps_rows = _retains_rows(first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None)
+		source_artifacts = initial_artifacts
+		if _retains_rows(first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None):
+			source_artifacts = {**initial_artifacts, _KEPT_ROWS: None}
 		complete_plan = validate_pipeline(
 			stages,
 			run_scan,
 			backend,
-			available_artifacts=initial_artifacts,
+			available_artifacts=source_artifacts,
 			mode="complete",
 			enable_aliasing=concrete.buffer_aliasing,
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
@@ -1178,7 +1174,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			)
 			plan = validate_pipeline(
 				stages[segment.start:segment.stop], run_scan, backend,
-				available_artifacts=initial_artifacts, mode="fragment",
+				available_artifacts=source_artifacts if previous is None else initial_artifacts, mode="fragment",
 				initial_buffer=input_buffer,
 				initial_domain=None if previous is None else previous.output_domain,
 				enable_aliasing=concrete.buffer_aliasing,
@@ -1213,7 +1209,6 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
 			scan=run_scan, initial_artifacts=initial_artifacts,
-			keeps_rows=(keeps_rows,) + (False,) * (len(resolved_segments) - 1),
 		)
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,

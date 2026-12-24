@@ -30,7 +30,7 @@ from lftomo.pipeline.core import (
 	_StageInput, allocate_output,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.storage import ManagedBuffer
+from lftomo.storage import ManagedBuffer, _RETENTION_PIN
 from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoDataSet, TomoWindow
 
@@ -261,7 +261,6 @@ def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[Dat
 # the rows both windows hold from it, reads only the rest, and leaves its own buffer in its
 # place, pinned so that no allocation reuses it before the next read.
 _KEPT_ROWS = "_kept_rows"
-_RETENTION_PIN = "window_retention"
 
 
 @dataclass(frozen=True)
@@ -343,46 +342,12 @@ def _move_rows(target: np.ndarray, source: np.ndarray, layout: type[DataShape],
 		)
 
 
-def _held_rows(state: PipelineState, read_window: TomoWindow, shape: DataShape, dtype,
-		layout: type[DataShape]) -> tuple[ManagedBuffer | None, TomoWindow | None]:
-	"""Start a read from the rows the sweep's last read kept.
-
-	Returns the raw buffer with the shared rows in their places and the window of the rows
-	still to read (None when none are), or no buffer and the whole read window when nothing
-	is kept or the kept rows do not fit this read.
-	"""
-
-	kept = state.artifacts.get(_KEPT_ROWS)
-	if kept is None:
-		return None, read_window
-	storage = state.storage
-	storage.unpin(kept.buffer, owner=_RETENTION_PIN)
-	shared = _shared_rows(kept.window, read_window)
-	if shared is None or np.dtype(kept.buffer.dtype) != np.dtype(dtype):
-		storage.retire(kept.buffer, role="raw_staging")
-		return None, read_window
-	held, placed, fresh = shared
-	# Take the kept segment itself; with aliasing disabled this is a new buffer and the
-	# rows are copied across.
-	memory = storage.allocate(
-		shape, dtype, role="raw_staging", alias_from=kept.buffer, proof=_RETENTION_PIN,
-	)
-	_move_rows(
-		memory.array(), kept.buffer.array(), layout,
-		placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
-	)
-	if memory.name != kept.buffer.name:
-		storage.retire(kept.buffer, role="raw_staging")
-	return memory, fresh
-
-
-def _keep_rows(state: PipelineState, result: PipelineState, memory: ManagedBuffer,
-		read_window: TomoWindow) -> PipelineState:
+def _keep_rows(result: PipelineState, request: OutputRequest, read_window: TomoWindow) -> PipelineState:
 	"""Leave this read's buffer for the sweep's next read, when the sweep keeps rows."""
 
-	if _KEPT_ROWS in state.artifacts:
-		state.storage.pin(memory, owner=_RETENTION_PIN)
-		result.artifacts = {**result.artifacts, _KEPT_ROWS: _KeptRows(memory, read_window)}
+	if request.alias_retained is not None:
+		result.storage.pin(result.working_array, owner=_RETENTION_PIN)
+		result.artifacts[request.alias_retained] = _KeptRows(result.working_array, read_window)
 	return result
 
 
@@ -413,21 +378,34 @@ class _ReadStage(Stage):
 				window.with_pad().frange.length.to(self.contract.produces), read_output_dtype(self, window),
 			),
 			role="raw_staging", reuse_from=("raw_staging", "reconstruction"),
+			alias_retained=_KEPT_ROWS if _KEPT_ROWS in input_spec.artifacts else None,
 		)
 
-	def _allocate_read(self, state):
+	def _allocate_read(self, state, read_window):
+		"""Claim the declared output and move any shared rows before reading the rest."""
+
 		if state.storage is None:
 			raise RuntimeError("read stages require an active PipelineRunContext")
-		return allocate_output(state, self.output_request(self._input(state)))
-
-	def _held_or_allocated(self, state, read_window, layout):
-		"""This read's buffer: the sweep's kept rows when they fit, otherwise the declared allocation."""
-
 		request = self.output_request(self._input(state))
-		memory, rows = _held_rows(state, read_window, request.buffer_spec.shape, request.buffer_spec.dtype, layout)
-		if memory is None:
-			memory, _ = self._allocate_read(state)
-		return memory, rows
+		memory, _ = allocate_output(state, request)
+		kept = request._retained(state)
+		if kept is None:
+			return memory, read_window, request
+
+		# A different extent or no overlap requires a full read, even when
+		# the retained segment has enough capacity for the new window.
+		shared = _shared_rows(kept.window, read_window)
+		fresh = read_window
+		if shared is not None and kept.buffer.dtype == memory.dtype:
+			held, placed, fresh = shared
+			_move_rows(
+				memory.array(), kept.buffer.array(), self.contract.produces,
+				placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
+			)
+		state.storage.unpin(kept.buffer, owner=_RETENTION_PIN)
+		if memory.name != kept.buffer.name:
+			state.storage.retire(kept.buffer, role=request.role)
+		return memory, fresh, request
 
 
 class HDF5DxchangeReadStage(_ReadStage):
@@ -550,7 +528,7 @@ class HDF5DxchangeReadStage(_ReadStage):
 				)
 			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
 				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory, rows = self._held_or_allocated(state, read_window, layout)
+			memory, rows, request = self._allocate_read(state, read_window)
 			target = memory.array()
 			direct = layout is ProjOrder and data.chunks is None and data.compression is None
 			read_strategy = "direct" if direct else "bounded_scratch"
@@ -588,7 +566,7 @@ class HDF5DxchangeReadStage(_ReadStage):
 			if self.params.noise is not None and rows is not None:
 				self._add_noise(result, handle, rows)
 		_fill_generated_edges(target, read_window.internal, layout)
-		return _keep_rows(state, result, memory, read_window)
+		return _keep_rows(result, request, read_window)
 
 
 class TIFFStackReadStage(_ReadStage):
@@ -644,7 +622,7 @@ class TIFFStackReadStage(_ReadStage):
 		files = self._source_files(state.scan.projections)
 		read_window = _read_window(state)
 		layout = self.contract.produces
-		memory, rows = self._held_or_allocated(state, read_window, layout)
+		memory, rows, request = self._allocate_read(state, read_window)
 		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
 		if rows is not None:
 			if layout is ProjOrder:
@@ -652,4 +630,4 @@ class TIFFStackReadStage(_ReadStage):
 			else:
 				distribute_tiff_sinogram_read(files, memory, rows, **kwargs)
 		_fill_generated_edges(memory.array(), read_window.internal, layout)
-		return _keep_rows(state, _bind_source_state(state, memory), memory, read_window)
+		return _keep_rows(_bind_source_state(state, memory), request, read_window)

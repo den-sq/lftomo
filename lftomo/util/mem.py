@@ -15,6 +15,7 @@ from typing import TextIO
 import numpy as np
 
 from lftomo.storage import (
+	_RETENTION_PIN,
 	basic_view_shape,
 	FileBackedNPArray,
 	ManagedBuffer,
@@ -248,10 +249,19 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 				alias_from.name
 				if candidate is not None and engine_ok else None
 			)
+
+			def pinned(key):
+				pins = self._physical[key]["pins"]
+				# Only the retaining owner can reclaim its pinned segment.
+				# Unpinning before allocate would expose it to the other thread.
+				if key == current and proof == _RETENTION_PIN:
+					return bool(pins - {_RETENTION_PIN})
+				return bool(pins)
+
 			name, alias_kind = select_buffer_alias(
 				required, self._retired, reuse_from,
 				capacity=lambda key: self._physical[key]["capacity"],
-				pinned=lambda key: bool(self._physical[key]["pins"]),
+				pinned=pinned,
 				alias_from=current, proof=proof,
 			)
 		if name is None:

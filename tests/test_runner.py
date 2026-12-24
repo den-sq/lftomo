@@ -705,19 +705,21 @@ def test_separate_vo_dispatches_account_only_managed_work(
 
 
 @pytest.mark.system
-@pytest.mark.parametrize("axis, size, params, builds", [
-	("Y", 4, {}, 1),
-	("Y", 6, {"slope": 1e-10}, 2),
-	("Theta", 4, {"slope": 1e-10}, 1),
+@pytest.mark.parametrize("axis, size, params, builds, aliasing", [
+	("Y", 4, {}, 1, True),
+	("Y", 6, {"slope": 1e-10}, 2, True),
+	("Theta", 4, {"slope": 1e-10}, 1, True),
+	# The filter persists, but each read needs new storage for its retained rows.
+	("Y", 4, {"slope": 1e-10}, 1, False),
 ])
 def test_windowed_peak_counts_filter_replacements_only_when_needed(
-	tmp_path, monkeypatch, directional_scan, axis, size, params, builds,  # noqa: F811
+	tmp_path, monkeypatch, directional_scan, axis, size, params, builds, aliasing,  # noqa: F811
 ):
 	from lftomo.pipeline import WindowConfig
 
 	peaks, _ = _shm_preflight(monkeypatch)
 	path = tmp_path / "pipeline.yaml"
-	write_yaml(path, {"process_workers": 1, "pipeline": [
+	write_yaml(path, {"process_workers": 1, "buffer_aliasing": aliasing, "pipeline": [
 		{"kind": "read", "algorithm": "hdf5_dxchange"},
 		{"kind": "normalize", "algorithm": "weighted"},
 		{"kind": "phase", "algorithm": "paganin_filter", "params": params},

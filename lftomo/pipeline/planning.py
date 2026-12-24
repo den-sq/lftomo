@@ -13,7 +13,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.dispatch import dispatch_for_stage
 from lftomo.pipeline.domains import DataDomain
-from lftomo.storage import select_buffer_alias
+from lftomo.storage import _RETENTION_PIN, select_buffer_alias
 
 
 class MaterializationKind(Enum):
@@ -183,7 +183,7 @@ def _replay_sweeps(plans, sweeps, storage=None):
 	return replay.total
 
 
-def _window_runs(plan, count, stop, declarations=None, keeps=False):
+def _window_runs(plan, count, stop, declarations=None):
 	"""Group consecutive windows with the same build events for overlap replay.
 
 	A center prepass hands its artifacts to the main pipeline, which in turn
@@ -192,14 +192,6 @@ def _window_runs(plan, count, stop, declarations=None, keeps=False):
 	live until the next read takes it.
 	"""
 	schedule = plan.allocation_schedule
-	if keeps:
-		schedule = tuple(
-			replace(event, _kept="raw_staging") if (
-				event.stage_index == 0 and event.role == "raw_staging"
-				and event.action in (BufferAction.ALLOCATE, BufferAction.ALIAS)
-			) else event
-			for event in schedule
-		)
 	prefix = tuple(e for e in schedule if stop is not None and e.stage_index < stop)
 	if declarations is None:
 		return ((count, prefix, schedule),)
@@ -299,23 +291,20 @@ class _ScheduleReplay:
 
 	def _allocate(self, live, role, size, reuse_from, alias_from, proof, pins, artifact_key=None, kept=None):
 		held = None if kept is None else self.windows.get(f"kept:{kept}", {}).pop(role, None)
-		if held is not None:
-			# The previous read's segment stayed live in its slot; this read takes it.
-			selected, alias = held, kept
+		selected, alias = select_buffer_alias(
+			size, self.retired, reuse_from,
+			capacity=self.physical.__getitem__, pinned=lambda key: key in pins,
+			alias_from=held if held is not None else live.get(alias_from),
+			proof=_RETENTION_PIN if held is not None else proof,
+		)
+		if selected is None:
+			created = self.created[role] = self.created.get(role, 0) + 1
+			selected = role if created == 1 else f"{role}:{created}"
+			self.physical[selected] = max(size, self.capacities.get(role, 0))
 		else:
-			selected, alias = select_buffer_alias(
-				size, self.retired, reuse_from,
-				capacity=self.physical.__getitem__, pinned=lambda key: key in pins,
-				alias_from=live.get(alias_from), proof=proof,
-			)
-			if selected is None:
-				created = self.created[role] = self.created.get(role, 0) + 1
-				selected = role if created == 1 else f"{role}:{created}"
-				self.physical[selected] = max(size, self.capacities.get(role, 0))
-			else:
-				for candidates in self.retired.values():
-					if selected in candidates:
-						candidates.remove(selected)
+			for candidates in self.retired.values():
+				if selected in candidates:
+					candidates.remove(selected)
 		if artifact_key is not None:
 			# run_artifact replaces by key, even when several keys share a
 			# reuse role. A replacement is built before its predecessor retires.
@@ -488,25 +477,29 @@ def build_allocation_schedule(
 	current_role = None
 
 	def live_roles():
-		return tuple(sorted(role for slot in replay.windows.values() for role in slot))
+		# The window and its retention slot can hold the same segment.
+		bindings = {item for slot in replay.windows.values() for item in slot.items()}
+		return tuple(sorted(role for role, _ in bindings))
 
-	def allocate(index, role, spec, reuse_from, *, alias_input=None, proof=None, artifact_key=None):
+	def allocate(index, role, spec, reuse_from, *, alias_input=None, alias_retained=None,
+			proof=None, artifact_key=None):
 		size = spec.shape.nbytes(spec.dtype)
 		if not enable_aliasing:
 			reuse_from = ()
+			alias_retained = None
 		alias_from = current_role if enable_aliasing and enable_engine_aliasing and alias_input else None
 		# Retain all candidates while constructing the schedule. The streaming
 		# replay can then discard roles no later event will reuse.
 		replay.reusable.add(role)
 		selected, alias = replay._allocate(
-			live, role, size, reuse_from, alias_from, alias_input, external_pins, artifact_key,
+			live, role, size, reuse_from, alias_from, alias_input, external_pins, artifact_key, alias_retained,
 		)
 		if alias is not None:
 			proof = "internal_liveness" if alias.startswith("retired:") else alias
 		events.append(BufferScheduleEvent(
 			index, BufferAction.ALLOCATE if alias is None else BufferAction.ALIAS,
 			role, size, selected, proof, live_roles(), reuse_from, alias_from,
-			external_pins, _artifact_key=artifact_key,
+			external_pins, _artifact_key=artifact_key, _kept=alias_retained,
 		))
 
 	def retire(index, role, retire_as=None):
@@ -522,7 +515,7 @@ def build_allocation_schedule(
 		nonlocal current_role
 		allocate(
 			index, request.role, request._physical_spec,
-			request.reuse_from, alias_input=request.alias_input,
+			request.reuse_from, alias_input=request.alias_input, alias_retained=request.alias_retained,
 		)
 		if current_role is not None and current_role != request.role:
 			retire(index, current_role, request.retire_input_as)
