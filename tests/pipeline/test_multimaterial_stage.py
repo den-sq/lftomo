@@ -65,7 +65,6 @@ def test_stage_contract_has_required_diagnostics_and_composed_halo():
 	case = compact_multimaterial_case()
 	stage = _stage(case, n_iter=2)
 	assert stage.contract.produces_artifacts == ("phase_filter", "correction_norms", "label_change")
-	assert stage.contract.managed_artifacts == ("phase_filter",)
 	assert stage.contract.produces_domain is DataDomain.ATTENUATION
 	assert stage.contract.required_pad.phase_fft_passes == 3
 	assert STAGE_DISPATCH[stage.name].kind is DispatchKind.PROCESS
@@ -201,8 +200,8 @@ def test_managed_process_dispatch_owns_scratch_and_retires_on_success(monkeypatc
 		)
 		planned = {event.role: event.bytes for event in plan.allocation_schedule if event.role in expected_roles}
 		assert planned == {
-			request.role: request.buffer_spec.shape.nbytes(request.buffer_spec.dtype)
-			for request in requests
+			event["role"]: event["bytes"] for event in events
+			if event["action"] == "allocate" and event["role"] in expected_roles
 		}
 		planned_filter = next(event for event in plan.allocation_schedule if event.role == "phase_filter")
 		assert planned_filter.bytes == result.artifacts["phase_filter"].shape.nbytes(np.float64)

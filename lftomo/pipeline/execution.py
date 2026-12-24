@@ -17,7 +17,7 @@ import numpy as np
 
 from lftomo.pipeline.core import (
 	BoundedWorkRequest,
-	BufferSpec,
+	_allocate_buffer,
 	PipelineState,
 	ProjectionStage,
 	Stage,
@@ -26,7 +26,7 @@ from lftomo.pipeline.core import (
 	collect_bounded_work,
 )
 from lftomo.pipeline.dispatch import DispatchKind
-from lftomo.storage import ManagedBuffer, buffer_view
+from lftomo.storage import ManagedBuffer, TypedBuffer, buffer_view
 from lftomo.util.process import watch_parent_exit
 from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder, Theta, Y
 from lftomo.util.window import TomoWindow
@@ -52,9 +52,6 @@ _WORKER_CPU_THREAD_LIMIT: int | None = None
 _WORKER_SLOT = 0
 # Artifact naming each prepared per-worker work key and its dispatched axis.
 _PER_WORKER_WORK = "_per_worker_work"
-# Every per-worker request shares one role, so each worker's scratch is the
-# same physical segment from Stage to Stage.
-_PER_WORKER_ROLE = "per_worker_scratch"
 # This worker's open mapping of each per-worker segment, by segment name.
 _WORKER_MAPPINGS: dict[str, ManagedBuffer] = {}
 
@@ -180,11 +177,8 @@ def _work_states(
 def _scope_phase_envelope(state: PipelineState) -> None:
 	"""Derive the assigned projection's view of the prepared envelope."""
 
-	envelope = state.artifacts.get("phase_envelope")
-	if isinstance(envelope, ManagedBuffer):
-		state.artifacts["phase_envelope"] = envelope[state.work_index(envelope.shape)]
-	elif isinstance(envelope, np.ndarray):
-		state.artifacts["phase_envelope"] = envelope[state.work_index()]
+	envelope = state.artifacts["phase_envelope"]
+	state.artifacts["phase_envelope"] = envelope[state.work_index(envelope.shape)]
 
 
 def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
@@ -218,7 +212,8 @@ def run_projection_stage(stage: Stage, state: PipelineState) -> PipelineState:
 
 	requests = _prepare_bounded_work(state, (stage,), "Theta")
 	try:
-		return _run_projection_views(stage, state)
+		stage.prepare_projections(state)
+		return stage.finish_projections(_run_projection_views(stage, state))
 	finally:
 		_release_bounded_work(state, requests)
 
@@ -236,7 +231,7 @@ def _run_projection_views(stage: Stage, state: PipelineState) -> PipelineState:
 	for held, projection_state in _work_states(state, "Theta", stage=stage):
 		image = held[reads.internal.axis_slice("Y"), reads.internal.axis_slice("X")]
 		envelope = projection_state.artifacts.get("phase_envelope")
-		if isinstance(envelope, (ManagedBuffer, np.ndarray)):
+		if isinstance(envelope, TypedBuffer):
 			projection_state.artifacts["phase_envelope"] = envelope[projection_state.layout.point_index(
 				Y=reads.internal.axis_slice("Y"), X=reads.internal.axis_slice("X"),
 			)]
@@ -300,15 +295,7 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 	angles = np.rad2deg(state.dataset.angles[state.source_window.axis_slice("Theta")])
 	if len(angles) != state.working_array.shape.Theta:
 		raise ValueError("phase.multimaterial projection count disagrees with source angles")
-	# Resolve once in the authoritative parameter model, before worker copies.
-	stage.params.line_fit
-	from lftomo.pipeline.stages.phase import _resolved_slope_filter
-
-	_resolved_slope_filter(
-		state, (reads.internal.shape.Y, reads.internal.shape.X),
-		slope=stage.params.line_fit["slope"], pad=stage.params.pad,
-	)
-	denominator = state.artifacts["phase_filter"]
+	denominator = stage._prepare_filter(state)
 	executor = state.executor or getattr(state.storage, "pipeline_executor", None)
 	parallel = (
 		executor is not None and state.storage is not None
@@ -384,10 +371,14 @@ def run_projection_kernel(
 	_limit_worker_cpu_threads(stage)
 	# ProjectionStage preparation and completion belong to the coordinator;
 	# workers only apply their assigned numerical kernels to the held buffer.
-	result = (
-		_run_projection_views(stage, state)
-		if isinstance(stage, ProjectionStage) else stage.run(state)
-	)
+	from lftomo.pipeline.stages.normalize import _NormalizeStage
+
+	if isinstance(stage, ProjectionStage):
+		result = _run_projection_views(stage, state)
+	elif isinstance(stage, _NormalizeStage):
+		result = stage._normalize(state)
+	else:
+		result = stage.run(state)
 	return {
 		key: value for key, value in result.artifacts.items()
 		if key not in before and not isinstance(value, ManagedBuffer)
@@ -425,31 +416,20 @@ def _prepare_bounded_work(
 ) -> tuple[BoundedWorkRequest, ...]:
 	"""Allocate and initialize Stage-declared work once for the complete segment.
 
-	Requests required for serial fallback use allocate_output's existing
+	Requests required for serial fallback use the same
 	allocation boundary even without managed dispatch. A mixed-axis composite has
 	no single dispatched axis to validate against every requested layout.
 	"""
 
-	selected = stages[0]._window(state, read=axis != "Y")
-	input_spec = BufferSpec(
-		replace(selected.shape, **selected.frange.length.as_dict()).to(state.layout),
-		state.working_array.dtype,
-	)
+	input_spec = stages[0]._input(state)._work(read=axis != "Y")
 	requests = collect_bounded_work(stages, input_spec)
 	managed = isinstance(state.working_array, ManagedBuffer) and state.storage is not None
 	if not managed:
 		requests = tuple(request for request in requests if request.required_for_fallback)
 	if any(request.artifact_key in state.artifacts for request in requests):
 		raise ValueError("bounded work artifacts are private to one segment")
-	if any(request.per_worker for request in requests) and (
-		axis is None or any(
-			getattr(request.buffer_spec.shape, axis) != 1
-			for request in requests if request.per_worker
-		)
-	):
-		raise ValueError("per-worker bounded work must be one unit on a dispatched axis")
 	if axis is not None and any(
-		getattr(request.buffer_spec.shape, axis) != getattr(input_spec.shape, axis)
+		axis in request.buffer_spec.shape.names and getattr(request.buffer_spec.shape, axis) != getattr(input_spec.shape, axis)
 		for request in requests if not request.per_worker
 	):
 		raise ValueError(f"bounded work must preserve the dispatched {axis} extent")
@@ -457,11 +437,9 @@ def _prepare_bounded_work(
 	allocated: list[BoundedWorkRequest] = []
 	try:
 		for request in requests:
-			spec = request.buffer_spec
-			shape = replace(spec.shape, **{axis: slots}) if request.per_worker else spec.shape
-			role = _PER_WORKER_ROLE if request.per_worker else request.role
-			buffer, values = allocate_output(
-				state, shape, spec.dtype, role=role, reuse_from=(role,),
+			physical = request._for_dispatch(axis, slots)
+			buffer, values = _allocate_buffer(
+				state, physical.buffer_spec, role=physical.role, reuse_from=physical._reuse_from,
 			)
 			state.artifacts[request.artifact_key] = buffer
 			if request.per_worker:
@@ -523,7 +501,7 @@ def _release_bounded_work(
 	for request in requests:
 		buffer = state.artifacts.pop(request.artifact_key)
 		if state.storage is not None and isinstance(buffer, ManagedBuffer):
-			state.storage.retire(buffer, role=_PER_WORKER_ROLE if request.per_worker else request.role)
+			state.storage.retire(buffer)
 	per_worker = {
 		key: axis for key, axis in state.artifacts.pop(_PER_WORKER_WORK, {}).items()
 		if key in state.artifacts
@@ -601,11 +579,11 @@ def run_helical_fill_kernel(
 def _payload(state: PipelineState) -> _WorkerState:
 	scan = state.scan
 	recon = state.recon
-	if isinstance(state.artifacts.get("flat_fields"), ManagedBuffer):
+	if "flat_fields" in scan.metadata:
 		metadata = dict(scan.metadata)
 		metadata.pop("flat_fields", None)
 		scan = scan.model_copy(update={"metadata": metadata})
-	if "phase_envelope" in state.artifacts:
+	if any(config.kind == "phase" and "envelope_m" in config.params for config in recon.pipeline):
 		# Replay config is not a second carrier of the already prepared work plane.
 		recon = recon.model_copy(update={"pipeline": [
 			config.model_copy(update={"params": {
@@ -727,170 +705,52 @@ class PipelineExecutor:
 		if spec.kind is not DispatchKind.PROCESS or not spec.per_projection:
 			return stage.run(state)
 
-		original = state
-		working_state = state
-		if stage.name.startswith("normalize."):
-			from lftomo.pipeline.stages.normalize import (
-				_managed_flat_fields,
-				_normalization_output,
-				prepare_normalization_dispatch,
-			)
+		from lftomo.pipeline.stages.normalize import _NormalizeStage
 
-			output, _values = _normalization_output(state)
-			if "flat_fields" in state.scan.metadata:
-				_managed_flat_fields(state)
-			working_state = state.with_array(
-				output,
-			)
-			air_mask_key = getattr(stage.params, "air_mask_artifact", "air_mask")
-			air_mask = working_state.artifacts.get(air_mask_key)
-			if (
-				isinstance(air_mask, np.ndarray)
-				and air_mask.ndim == 3
-				and working_state.storage is not None
-			):
-				managed_mask = working_state.storage.allocate(
-					working_state.working_array.shape, air_mask.dtype, role="air_mask",
-				)
-				managed_mask.array()[...] = air_mask
-				working_state.artifacts[air_mask_key] = managed_mask
-			prepare_normalization_dispatch(stage, working_state)
-		else:
-			output = state.working_array
-		if working_state.layout not in (ProjOrder, SinoOrder):
+		if state.layout not in (ProjOrder, SinoOrder):
 			return stage.run(state)
-		if isinstance(stage, ProjectionStage):
-			stage.prepare_projections(working_state)
-		worker_stage = stage
-		if "phase_envelope" in working_state.artifacts and hasattr(stage.params, "envelope_m"):
-			worker_stage = copy(stage)
-			worker_stage.params = stage.params.model_copy(update={"envelope_m": None})
-		requests = ()
+		if isinstance(stage, _NormalizeStage):
+			return stage._run(state, self)
+		requests = _prepare_bounded_work(state, (stage,), "Theta")
 		try:
-			requests = _prepare_bounded_work(working_state, (stage,), "Theta")
-			results = self.submit_all(run_projection_kernel, (
-				(
-					working_state.working_array, worker_stage, _payload(working_state), work_range,
-				)
-				for work_range in _work_ranges(working_state, "Theta")
-			))
+			if isinstance(stage, ProjectionStage):
+				stage.prepare_projections(state)
+			for artifacts in self._dispatch_projections(state, stage):
+				state.artifacts.update(artifacts)
+			return stage.finish_projections(state) if isinstance(stage, ProjectionStage) else state
 		finally:
-			_release_bounded_work(working_state, requests)
-			if stage.name.startswith("normalize."):
-				from lftomo.pipeline.stages.normalize import finish_normalization_dispatch
+			_release_bounded_work(state, requests)
 
-				finish_normalization_dispatch(stage, working_state)
-		if stage.name.startswith("normalize."):
-			from lftomo.pipeline.stages.normalize import merge_normalization_dispatch
-
-			merge_normalization_dispatch(stage, working_state, results)
-			result = commit_output(
-				original, output, retire_as="raw_staging",
-			)
-			result.artifacts.update(working_state.artifacts)
-			return result
-		for artifacts in results:
-			working_state.artifacts.update(artifacts)
-		if isinstance(stage, ProjectionStage):
-			return stage.finish_projections(working_state)
-		return working_state
+	def _dispatch_projections(self, state, stage):
+		if "phase_envelope" in state.artifacts and hasattr(stage.params, "envelope_m"):
+			stage = copy(stage)
+			stage.params = stage.params.model_copy(update={"envelope_m": None})
+		return self.submit_all(run_projection_kernel, (
+			(state.working_array, stage, _payload(state), work_range)
+			for work_range in _work_ranges(state, "Theta")
+		))
 
 	def run_out_of_place_stage(self, state: PipelineState, stage: Stage) -> PipelineState:
 		"""Fill a shape/layout-changing output through shared-buffer handles."""
 
 		if not isinstance(state.working_array, ManagedBuffer):
 			return stage.run(state)
-		from lftomo.pipeline.stages import AffineSkewMovementStage, HelicalIndexRemapStage
-
-		data = np.asarray(state.working_array)
-		if stage.name == "layout.convert":
-			if state.layout not in (ProjOrder, SinoOrder):
-				raise TypeError("layout.convert requires ProjOrder or SinoOrder input")
-			if state.layout is stage.contract.produces:
-				raise ValueError("layout.convert target is already the current layout")
-			shape = state.working_array.shape.to(stage.contract.produces)
-			output, _target = allocate_output(
-				state, shape, data.dtype, role=f"layout:{stage.contract.produces.__name__}",
-			)
-			positions = Theta.drange(0, shape.Theta, 1).get_iter(IntIter)
-			self.submit_all(run_layout_fill_kernel, (
-				(
-					state.working_array[state.layout.point_index(Theta=index)],
-					output[type(shape).point_index(Theta=index)],
-				)
-				for index in positions
-			))
-			return commit_output(
-				state, output, retire_as=None,
-			)
-
-		if isinstance(stage, AffineSkewMovementStage):
-			if stage.target_layout is None:
-				layout = state.layout
-				if layout not in (ProjOrder, SinoOrder):
-					return stage.run(state)
-				self.submit_all(run_projection_kernel, (
-					(
-						state.working_array, stage, _payload(state), work_range,
-					)
-					for work_range in _work_ranges(state, "Theta")
-				))
-				return state
-			input_layout = state.layout
-			if input_layout not in (ProjOrder, SinoOrder):
-				raise ValueError("fused affine transition requires a known tomography layout")
-			if input_layout is stage.target_layout:
-				raise ValueError("fused affine transition must change layout")
-			shape = stage.output_shape(state.working_array.shape)
-			output, _target = allocate_output(
-				state, shape, data.dtype, role="fused_geometry",
-			)
-			self.submit_all(run_affine_fill_kernel, (
-				(
-					state.working_array, output, stage, _payload(state), work_range,
-				)
+		input_spec = stage._input(state)
+		request = stage.output_request(input_spec)
+		if request is None:
+			if not stage.contract.mutates_input or state.layout not in (ProjOrder, SinoOrder):
+				return stage.run(state)
+			self.submit_all(run_projection_kernel, (
+				(state.working_array, stage, _payload(state), work_range)
 				for work_range in _work_ranges(state, "Theta")
 			))
-			result = commit_output(
-				state, output, retire_as=None,
-			)
-			result.source_window = stage.output_window(state.source_window)
-			result.artifacts["fused_layout_transition"] = {
-				"from": input_layout.__name__, "to": stage.target_layout.__name__,
-				"pad_x": stage.params.pad_x, "skew_degrees": stage.params.skew_degrees,
-			}
-			return result
-
-		if isinstance(stage, HelicalIndexRemapStage):
-			if not stage.params.enabled:
-				return state
-			source_shape = state.working_array.shape
-			shape, shifts, start, stop = stage.output_geometry(
-				source_shape, stage._pitch(state), state.source_window,
-			)
-			output, target = allocate_output(
-				state, shape, data.dtype, role="helical_remap",
-			)
-			if not stage.params.crop_valid:
-				target.fill(stage.params.fill_value)
-			columns = stage._window(state).internal.axis_slice("X")
-			positions = Theta.drange(0, source_shape.Theta, 1).get_iter(IntIter)
-			self.submit_all(run_helical_fill_kernel, (
-				(
-					state.working_array[type(source_shape).point_index(Theta=index, X=columns)],
-					output[type(shape).point_index(Theta=index, X=columns)],
-					int(shifts[index]),
-					start, stop, stage.params.crop_valid,
-				)
-				for index in positions
-			))
-			result = commit_output(
-				state, output, retire_as=None,
-			)
-			result.artifacts["helical_row_shifts"] = shifts
-			return result
-
-		return stage.run(state)
+			return state
+		output, _ = allocate_output(state, request)
+		artifacts = stage._fill_output(state, output, self, input_spec)
+		result = commit_output(state, output, request)
+		result.source_window = stage.output_window(state.source_window)
+		result.artifacts.update(artifacts)
+		return result
 
 	def run_stage(self, state: PipelineState, stage: Stage) -> PipelineState:
 		"""Apply registry dispatch and an explicit nested-core budget."""

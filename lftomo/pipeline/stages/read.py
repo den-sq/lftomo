@@ -26,30 +26,22 @@ from lftomo.config import (
 	UniformAngleSource,
 )
 from lftomo.pipeline.core import (
-	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
+	BoundedWorkRequest, BufferSpec, OutputRequest, PipelineState, Stage, StageContract, StageParams,
+	_StageInput, allocate_output,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.util.shapes import DataShape, FlatFieldOrder, GenericOrder, ProjOrder, SinoOrder, X
+from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 
 
-def _output_contract(order: str, *, required_metadata: tuple[str, ...],
-		produces_artifacts: tuple[str, ...] = ()) -> StageContract:
+def _output_contract(order: str, *, required_metadata: tuple[str, ...]) -> StageContract:
 	return StageContract(
 		produces=ProjOrder if order == "projection" else SinoOrder,
 		cacheable_prefix=True,
 		produces_domain=DataDomain.RAW,
 		window_axes=("Theta", "Y"),
 		required_metadata=required_metadata,
-		produces_artifacts=produces_artifacts,
-		managed_artifacts=produces_artifacts,
 	)
-
-
-def _storage(state: PipelineState):
-	if state.storage is None:
-		raise RuntimeError("read stages require an active PipelineRunContext")
-	return state.storage
 
 
 def _source_angles(
@@ -275,19 +267,30 @@ def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 def _bind_source_state(
 	state: PipelineState,
 	working,
-	read_window: TomoWindow,
-	stage: Stage,
 ) -> PipelineState:
-	shape = read_window.with_pad().frange.length.to(type(working.shape))
-	if working.shape != shape or np.dtype(working.dtype) != read_output_dtype(stage, read_window):
-		raise ValueError("read allocation disagrees with the planned source window")
 	result = state.with_array(working, domain=DataDomain.RAW)
 	if result.dataset is not state.dataset or result.source_window is not state.source_window:
 		raise AssertionError("read replaced canonical plan geometry")
 	return result
 
 
-class HDF5DxchangeReadStage(Stage):
+class _ReadStage(Stage):
+	def output_request(self, input_spec):
+		window = input_spec.source_window
+		return OutputRequest(
+			buffer_spec=BufferSpec(
+				window.with_pad().frange.length.to(self.contract.produces), read_output_dtype(self, window),
+			),
+			role="raw_staging", reuse_from=("raw_staging", "reconstruction"),
+		)
+
+	def _allocate_read(self, state):
+		if state.storage is None:
+			raise RuntimeError("read stages require an active PipelineRunContext")
+		return allocate_output(state, self.output_request(self._input(state)))
+
+
+class HDF5DxchangeReadStage(_ReadStage):
 	"""Read projections and optional calibration fields from dxchange HDF5."""
 
 	name = "read.hdf5_dxchange"
@@ -319,21 +322,29 @@ class HDF5DxchangeReadStage(Stage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		artifacts = ("white_fields", "dark_fields") if params.calibration_policy == "required" else ()
-		return replace(
-			cls.contract,
-			produces=ProjOrder if params.order == "projection" else SinoOrder,
-			produces_artifacts=artifacts, managed_artifacts=artifacts,
-		)
+		return replace(cls.contract, produces=ProjOrder if params.order == "projection" else SinoOrder)
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+	def bounded_work_requests(self, input_spec: _StageInput) -> tuple[BoundedWorkRequest, ...]:
 		if self.params.noise is None:
 			return ()
-		return tuple(BoundedWorkRequest(
-			f"_noise_{name}", BufferSpec(X(input_spec.shape.X), np.float64), f"noise_{name}",
-		) for name in ("dark", "sigma", "samples"))
+		import h5py
 
-	def _add_noise(self, state: PipelineState) -> None:
+		source = input_spec.scan.projections
+		with h5py.File(source.path, "r") as handle:
+			if source.dark_path not in handle:
+				raise ValueError(f"raw noise requires dark dataset {source.dark_path!r}")
+			dark = handle[source.dark_path]
+			physical = input_spec.dataset.physical_shape
+			if dark.ndim != 3 or dark.shape[0] == 0 or dark.shape[1:] != (physical.Y, physical.X):
+				raise ValueError("raw noise requires non-empty dark frames matching the detector")
+			shape = input_spec.source_window.internal.with_pad().shape
+			fields = BufferSpec(GenericOrder(dark.shape[0], shape.Y, shape.X), dark.dtype)
+		return (BoundedWorkRequest("dark_fields", fields, "dark_fields"),) + tuple(
+			BoundedWorkRequest(f"_noise_{name}", BufferSpec(X(shape.X), np.float64), f"noise_{name}")
+			for name in ("dark", "sigma", "samples")
+		)
+
+	def _add_noise(self, state: PipelineState, handle) -> None:
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
 		noise = self.params.noise
@@ -345,10 +356,13 @@ class HDF5DxchangeReadStage(Stage):
 			sigma = state.artifacts["_noise_sigma"].array()[columns]
 			samples = state.artifacts["_noise_samples"].array()[columns]
 			fields = state.artifacts["dark_fields"].array()
+			handle[state.scan.projections.dark_path].read_direct(
+				fields, source_sel=np.s_[:, window.axis_slice("Y"), :],
+				dest_sel=np.s_[:, window.internal.axis_slice("Y"), columns],
+			)
 			working = np.asarray(state.working_array)
 			for row, source_row in zip(window.internal.int_iter("Y"), window.int_iter("Y")):
-				# NumPy median owns an unavoidable dark-frame-by-X temporary;
-				# preserve the calibration input artifact for downstream consumers.
+				# NumPy median owns an unavoidable dark-frame-by-X temporary.
 				np.median(fields[:, row, columns], axis=0, out=dark)
 				for projection, source_projection in zip(
 					window.internal.int_iter("Theta"), window.int_iter("Theta"),
@@ -380,7 +394,6 @@ class HDF5DxchangeReadStage(Stage):
 		read_window = _read_window(state)
 		dataset = state.dataset
 		layout = self.contract.produces
-		shape = read_window.with_pad().frange.length.to(layout)
 
 		with h5py.File(source.path, "r") as handle:
 			if source.data_path not in handle:
@@ -396,11 +409,7 @@ class HDF5DxchangeReadStage(Stage):
 				)
 			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
 				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory = _storage(state).allocate(
-				shape, read_output_dtype(self, read_window), role="raw_staging",
-				reuse_from=("raw_staging", "reconstruction"),
-			)
-			target = memory.array()
+			memory, target = self._allocate_read(state)
 			selection = read_window.index
 			if layout is ProjOrder and data.chunks is None and data.compression is None:
 				data.read_direct(target, source_sel=selection, dest_sel=read_window.internal.index)
@@ -408,7 +417,7 @@ class HDF5DxchangeReadStage(Stage):
 				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
 			else:
 				read_strategy = "bounded_scratch"
-				selected_count = shape.Theta
+				selected_count = read_window.internal.shape.Theta
 				chunk = min(32, selected_count)
 				theta_slice = read_window.axis_slice("Theta")
 				y_slice = read_window.axis_slice("Y")
@@ -428,60 +437,19 @@ class HDF5DxchangeReadStage(Stage):
 						X=read_window.internal.axis_slice("X"),
 					)] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
 
-			artifacts = dict(state.artifacts)
-			artifacts["hdf5_read_strategy"] = read_strategy
-			calibration_inputs = []
-			if self.params.calibration_policy != "ignore":
-				missing = [
-					path for path in (source.white_path, source.dark_path) if path not in handle
-				]
-				if missing and self.params.calibration_policy == "required":
-					raise ValueError(
-						"dxchange calibration dataset(s) missing: " + ", ".join(missing)
-					)
-				if not missing:
-					calibration_inputs.extend((
-						("white_fields", source.white_path), ("dark_fields", source.dark_path),
-					))
-			noise_dark_only = self.params.noise is not None and not calibration_inputs
-			if noise_dark_only:
-				if source.dark_path not in handle:
-					raise ValueError(f"raw noise requires dark dataset {source.dark_path!r}")
-				calibration_inputs.append(("dark_fields", source.dark_path))
-			for artifact_name, path in calibration_inputs:
-				calibration = handle[path]
-				if self.params.noise is not None and artifact_name == "dark_fields" and (
-					calibration.ndim != 3 or calibration.shape[0] == 0
-					or calibration.shape[1:] != (dataset.physical_shape.Y, dataset.physical_shape.X)
-				):
-					raise ValueError("raw noise requires non-empty dark frames matching the detector")
-				artifact_shape = GenericOrder(calibration.shape[0], shape.Y, shape.X)
-				artifact = _storage(state).allocate(
-					artifact_shape, calibration.dtype, role=artifact_name,
-					reuse_from=(artifact_name,) if noise_dark_only else (),
-				)
-				calibration.read_direct(
-					artifact.array(), source_sel=np.s_[:, read_window.axis_slice("Y"), :],
-					dest_sel=np.s_[
-						:, read_window.internal.axis_slice("Y"), read_window.internal.axis_slice("X"),
-					],
-				)
-				artifacts[artifact_name] = artifact
-		result = _bind_source_state(state, memory, read_window, self)
-		result.artifacts = artifacts
-		try:
+			if self.params.calibration_policy == "required":
+				missing = [path for path in (source.white_path, source.dark_path) if path not in handle]
+				if missing:
+					raise ValueError("dxchange calibration dataset(s) missing: " + ", ".join(missing))
+			result = _bind_source_state(state, memory)
+			result.artifacts["hdf5_read_strategy"] = read_strategy
 			if self.params.noise is not None:
-				self._add_noise(result)
-			_fill_generated_edges(target, read_window.internal, layout)
-			for artifact_name, _path in calibration_inputs:
-				_fill_generated_edges(result.artifacts[artifact_name].array(), read_window.internal, FlatFieldOrder)
-		finally:
-			if noise_dark_only:
-				_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
+				self._add_noise(result, handle)
+		_fill_generated_edges(target, read_window.internal, layout)
 		return result
 
 
-class TIFFStackReadStage(Stage):
+class TIFFStackReadStage(_ReadStage):
 	"""Read a naturally sorted TIFF stack through lftomo's direct-byte reader."""
 
 	name = "read.tiff_stack"
@@ -533,17 +501,12 @@ class TIFFStackReadStage(Stage):
 
 		files = self._source_files(state.scan.projections)
 		read_window = _read_window(state)
-		dataset = state.dataset
 		layout = self.contract.produces
-		shape = read_window.with_pad().frange.length.to(layout)
-		memory = _storage(state).allocate(
-			shape, dataset.dtype, role="raw_staging",
-			reuse_from=("raw_staging", "reconstruction"),
-		)
+		memory, _ = self._allocate_read(state)
 		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
 		if layout is ProjOrder:
 			distribute_tiff_read(files, memory, read_window, **kwargs)
 		else:
 			distribute_tiff_sinogram_read(files, memory, read_window, **kwargs)
 		_fill_generated_edges(memory.array(), read_window.internal, layout)
-		return _bind_source_state(state, memory, read_window, self)
+		return _bind_source_state(state, memory)

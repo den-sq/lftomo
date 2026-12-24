@@ -21,7 +21,7 @@ from lftomo.calibration import (
 	optimal_transport_interp,
 )
 from lftomo.pipeline.core import (
-	PipelineState,
+	BoundedWorkRequest, BufferSpec, OutputRequest, PipelineState,
 	Stage,
 	StageParams,
 	StageContract,
@@ -35,27 +35,6 @@ from lftomo.util.window import TomoWindow
 from .read import _fill_generated_edges, _read_window
 
 
-def _normalization_output(state: PipelineState) -> tuple[object, np.ndarray]:
-	"""Return a work-dtype output while the raw input remains live."""
-
-	source = np.asarray(state.working_array)
-	work_dtype = np.dtype(state.source_window.internal.dtype)
-	if state.storage is None and source.dtype == work_dtype:
-		return state.working_array, source
-	output, data = allocate_output(
-		state, state.working_array.shape, work_dtype, role="normalized",
-		reuse_from=("normalized", "reconstruction"),
-	)
-	data[...] = source
-	return output, data
-
-
-def _finish_normalization(state: PipelineState, output: object) -> PipelineState:
-	return commit_output(
-		state, output, retire_as="raw_staging",
-	)
-
-
 def _calibration_indices(state: PipelineState, window: TomoWindow, axis: str) -> np.ndarray:
 	"""Map window samples to the nearest existing detector calibration samples."""
 
@@ -64,12 +43,9 @@ def _calibration_indices(state: PipelineState, window: TomoWindow, axis: str) ->
 	)
 
 
-def _managed_flat_fields(state: PipelineState) -> np.ndarray:
-	"""Publish legacy detector maps as one run-managed shared artifact."""
+def _prepare_flat_fields(state: PipelineState) -> None:
+	"""Fill the declared window scratch from the resolved detector maps."""
 
-	existing = state.artifacts.get("flat_fields")
-	if existing is not None:
-		return buffer_view(existing)
 	fields = np.asarray(state.scan.metadata["flat_fields"])
 	field_buffer = LocalArray(fields, FlatFieldOrder(*fields.shape))
 	# Legacy flat_fields carries values but no source geometry. Until its
@@ -92,22 +68,74 @@ def _managed_flat_fields(state: PipelineState) -> np.ndarray:
 		)
 	if field_buffer.shape.X != state.dataset.physical_shape.X:
 		raise ValueError("flat_fields must have shape (4, Y, X) matching the working array")
-	shape = replace(field_buffer.shape, **state.source_window.with_pad().shape.extract(Proj).as_dict())
-	artifact = np.empty(shape.as_tuple(), dtype=field_buffer.dtype) if state.storage is None else state.storage.allocate(
-		shape, field_buffer.dtype,
-		role="flat_fields", reuse_from=("flat_fields",),
-	)
 	source = _read_window(state)
-	data = buffer_view(artifact)
+	data = buffer_view(state.artifacts["flat_fields"])
 	data[:, source.internal.axis_slice("Y"), source.internal.axis_slice("X")] = field_buffer.array()[
 		:, source.rescope(pos=replace(source.pos, Y=source.pos.Y - first)).axis_slice("Y"), source.axis_slice("X"),
 	]
 	_fill_generated_edges(data, source.internal, FlatFieldOrder)
-	state.artifacts["flat_fields"] = artifact
-	return data
 
 
-class WeightedNormalizeStage(Stage):
+class _NormalizeStage(Stage):
+	"""Own one raw-to-working handoff for both serial and process execution."""
+
+	def output_request(self, input_spec):
+		return OutputRequest(
+			buffer_spec=BufferSpec(input_spec.shape, input_spec.source_window.internal.dtype),
+			role="normalized", reuse_from=("normalized", "reconstruction"), retire_input_as="raw_staging",
+		)
+
+	def run(self, state):
+		return self._run(state, None)
+
+	def _run(self, state, executor):
+		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
+
+		request = self.output_request(self._input(state))
+		working = state
+		if state.storage is not None or state.working_array.dtype != request.buffer_spec.dtype:
+			output, data = allocate_output(state, request)
+			data[...] = np.asarray(state.working_array)
+			working = state.with_array(output)
+		requests = _prepare_bounded_work(working, (self,), "Theta")
+		mask_key = None
+		try:
+			if any(item.artifact_key == "flat_fields" for item in requests):
+				_prepare_flat_fields(working)
+			if any(item.artifact_key == "_air_mask" for item in requests):
+				mask_key = self.params.air_mask_artifact
+				working.artifacts[mask_key] = working.artifacts.pop("_air_mask")
+				working.artifacts[mask_key].array()[...] = state.artifacts[mask_key]
+			prepare_normalization_dispatch(self, working)
+			if executor is None:
+				self._normalize(working)
+			else:
+				results = executor._dispatch_projections(working, self)
+				merge_normalization_dispatch(self, working, results)
+		finally:
+			finish_normalization_dispatch(self, working)
+			if mask_key is not None:
+				working.artifacts["_air_mask"] = working.artifacts[mask_key]
+				working.artifacts[mask_key] = state.artifacts[mask_key]
+			_release_bounded_work(working, requests)
+		result = commit_output(state, working.working_array, request)
+		result.artifacts = working.artifacts
+		return result
+
+
+class _FlatFieldNormalizeStage(_NormalizeStage):
+	def bounded_work_requests(self, input_spec):
+		if "flat_fields" not in input_spec.scan.metadata:
+			return ()
+		fields = np.asarray(input_spec.scan.metadata["flat_fields"])
+		shape = input_spec.source_window.internal.with_pad().shape
+		return (BoundedWorkRequest(
+			"flat_fields", BufferSpec(FlatFieldOrder(fields.shape[0], shape.Y, shape.X), fields.dtype),
+			"flat_fields", required_for_fallback=True,
+		),)
+
+
+class WeightedNormalizeStage(_FlatFieldNormalizeStage):
 	"""Blend pre/post flat fields into a float32 managed output.
 
 	The working array is in ``ProjOrder`` or ``SinoOrder``. The four flat fields are
@@ -126,8 +154,6 @@ class WeightedNormalizeStage(Stage):
 		cacheable_prefix=True,
 		window_axes=("Y",),
 		required_metadata=("metadata.flat_fields",),
-		produces_artifacts=("flat_fields",),
-		managed_artifacts=("flat_fields",),
 	)
 
 	class Params(StageParams):
@@ -145,13 +171,13 @@ class WeightedNormalizeStage(Stage):
 			return value
 
 
-	def run(self, state: PipelineState) -> PipelineState:
+	def _normalize(self, state: PipelineState) -> PipelineState:
 		from lftomo.prep.flat import _weighted_normalize_projection
 
 		if state.backend.name != "numpy":
 			raise TypeError("WeightedNormalizeStage currently requires the NumPy backend")
 
-		output, working = _normalization_output(state)
+		working = np.asarray(state.working_array)
 		layout = state.layout
 		writes = self._window(state)
 		if working.ndim != 3:
@@ -179,11 +205,11 @@ class WeightedNormalizeStage(Stage):
 				scope,
 				self.params.pre_sub,
 			)
-		return _finish_normalization(state, output)
+		return state
 
 
 def _flat_fields(state: PipelineState, data: np.ndarray, layout: type) -> np.ndarray:
-	flats = _managed_flat_fields(state)
+	flats = buffer_view(state.artifacts["flat_fields"])
 	y_size = state.source_window.with_pad().shape.Y
 	if flats.shape != (4, y_size, data.shape[layout.axis_of("X")]):
 		raise ValueError("flat_fields must have shape (4, Y, X) matching the working array")
@@ -224,8 +250,8 @@ def _tracking_fields(
 			)[:, source.axis_slice("X")].astype(np.float32)
 			for name in ("pre_gain", "post_gain", "pre_dark", "post_dark")
 		)
-	if "flat_fields" in state.artifacts or "flat_fields" in state.scan.metadata:
-		fields = _managed_flat_fields(state)[:, source.internal.axis_slice("Y"), source.internal.axis_slice("X")]
+	if "flat_fields" in state.artifacts:
+		fields = buffer_view(state.artifacts["flat_fields"])[:, source.internal.axis_slice("Y"), source.internal.axis_slice("X")]
 	else:
 		raise ValueError("normalize.beam_tracking requires a calibration bundle or legacy flat_fields")
 	if fields.shape != (4, y_size, source.shape.X):
@@ -233,7 +259,7 @@ def _tracking_fields(
 	return tuple(fields)
 
 
-class BeamTrackingNormalizeStage(Stage):
+class BeamTrackingNormalizeStage(_FlatFieldNormalizeStage):
 	"""Evaluate a calibrated two-flat beam model one projection at a time."""
 
 	name = "normalize.beam_tracking"
@@ -269,10 +295,15 @@ class BeamTrackingNormalizeStage(Stage):
 				**(value or {}),
 			}
 
-	def run(self, state: PipelineState) -> PipelineState:
+	def bounded_work_requests(self, input_spec):
+		if isinstance(input_spec.artifacts.get("calibration_bundle"), CalibrationBundleRef):
+			return ()
+		return super().bounded_work_requests(input_spec)
+
+	def _normalize(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("BeamTrackingNormalizeStage currently requires the NumPy backend")
-		output, data = _normalization_output(state)
+		data = np.asarray(state.working_array)
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.beam_tracking expects a three-dimensional array")
@@ -290,21 +321,6 @@ class BeamTrackingNormalizeStage(Stage):
 		projection_count = state.dataset.physical_shape.Theta
 		held = state.source_window.with_pad().int_iter("Theta")
 		fit = getattr(self, "_dispatch_schedule_fit", None)
-		if fit is None and self.params.fit_schedule:
-			assigned = np.fromiter(state.work_indices("Theta"), dtype=np.intp)
-			indices = assigned[np.unique(
-				np.linspace(0, len(assigned) - 1, self.params.schedule_sample_count).astype(int),
-			)]
-			fractions = np.asarray([held[int(index)] for index in indices]) / max(projection_count - 1, 1)
-			fit = calibrate_schedule(
-				np.stack([
-					data[layout.point_index(
-						Theta=int(index), Y=source.internal.axis_slice("Y"), X=source.internal.axis_slice("X"),
-					)]
-					for index in indices
-				]),
-				fractions, pre_gain, post_gain,
-			)
 		schedule = self.params.schedule if fit is None else fit.schedule
 		gain_at = optimal_transport_interp(
 			pre_gain, post_gain, transport_sigma=self.params.transport_sigma, schedule=schedule,
@@ -331,10 +347,10 @@ class BeamTrackingNormalizeStage(Stage):
 				"air_fraction": fit.air_fraction, "beam_times": fit.beam_times,
 			},
 		}
-		return _finish_normalization(state, output)
+		return state
 
 
-class BeamKeyframesNormalizeStage(Stage):
+class BeamKeyframesNormalizeStage(_NormalizeStage):
 	"""Normalize from the two physical-time keyframes bracketing each projection."""
 
 	name = "normalize.beam_keyframes"
@@ -352,8 +368,8 @@ class BeamKeyframesNormalizeStage(Stage):
 		transport_sigma: float = 12
 		maximum_gap: float | None = None
 
-	def run(self, state: PipelineState) -> PipelineState:
-		output, data = _normalization_output(state)
+	def _normalize(self, state: PipelineState) -> PipelineState:
+		data = np.asarray(state.working_array)
 		layout = state.layout
 		writes = self._window(state)
 		rows = _calibration_indices(state, writes, "Y")
@@ -407,10 +423,10 @@ class BeamKeyframesNormalizeStage(Stage):
 			"component": self.params.component, "maximum_gap_seen": maximum_seen_gap,
 			"observability": "events wholly inside a keyframe gap cannot be recovered",
 		}
-		return _finish_normalization(state, output)
+		return state
 
 
-class BeamBasisFitNormalizeStage(Stage):
+class BeamBasisFitNormalizeStage(_NormalizeStage):
 	"""Fit a low-dimensional external beam library from air in each projection."""
 
 	name = "normalize.beam_basis_fit"
@@ -441,6 +457,15 @@ class BeamBasisFitNormalizeStage(Stage):
 		maximum_coefficient_extrapolation: float = Field(default=1.0, gt=0)
 		fail_on_qc: bool = True
 
+	def bounded_work_requests(self, input_spec):
+		mask = input_spec.artifacts.get(self.params.air_mask_artifact)
+		if not isinstance(mask, np.ndarray) or mask.ndim != 3:
+			return ()
+		return (BoundedWorkRequest(
+			"_air_mask", BufferSpec(input_spec.source_window.internal.with_pad().shape.to(input_spec.layout),
+				mask.dtype), "air_mask",
+		),)
+
 	def _mask(self, state: PipelineState, layout: type, index: int, shape: tuple[int, int]):
 		value = state.artifacts.get(self.params.air_mask_artifact)
 		if value is None:
@@ -456,10 +481,10 @@ class BeamBasisFitNormalizeStage(Stage):
 			raise ValueError(f"{self.params.air_mask_artifact} does not match the active detector window")
 		return mask
 
-	def run(self, state: PipelineState) -> PipelineState:
+	def _normalize(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("BeamBasisFitNormalizeStage currently requires the NumPy backend")
-		output, data = _normalization_output(state)
+		data = np.asarray(state.working_array)
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.beam_basis_fit expects a three-dimensional array")
@@ -556,10 +581,10 @@ class BeamBasisFitNormalizeStage(Stage):
 		}
 		state.artifacts["_beam_basis_coefficients"] = coefficient_array
 		state.artifacts["_beam_basis_violations"] = violations
-		return _finish_normalization(state, output)
+		return state
 
 
-class ThetaSwitchNormalizeStage(Stage):
+class ThetaSwitchNormalizeStage(_FlatFieldNormalizeStage):
 	"""Use pre/post calibration fields with midpoint switching or linear blending."""
 
 	name = "normalize.theta_switch"
@@ -573,8 +598,6 @@ class ThetaSwitchNormalizeStage(Stage):
 		cacheable_prefix=True,
 		window_axes=("Y", "Theta"),
 		required_metadata=("metadata.flat_fields",),
-		produces_artifacts=("flat_fields",),
-		managed_artifacts=("flat_fields",),
 	)
 
 	class Params(StageParams):
@@ -587,10 +610,10 @@ class ThetaSwitchNormalizeStage(Stage):
 		floor_nonpositive: bool = False
 		floor_value: float = 1.0
 
-	def run(self, state: PipelineState) -> PipelineState:
+	def _normalize(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("ThetaSwitchNormalizeStage currently requires the NumPy backend")
-		output, data = _normalization_output(state)
+		data = np.asarray(state.working_array)
 		layout = state.layout
 		if data.ndim != 3:
 			raise ValueError("normalize.theta_switch expects a three-dimensional tomography array")
@@ -617,7 +640,7 @@ class ThetaSwitchNormalizeStage(Stage):
 				image, gain, dark, self.params.pre_subtracted,
 				self.params.floor_nonpositive, self.params.floor_value,
 			)
-		return _finish_normalization(state, output)
+		return state
 
 
 class TaperBlendedNormalizeStage(ThetaSwitchNormalizeStage):
@@ -675,6 +698,8 @@ def finish_normalization_dispatch(stage: Stage, state: PipelineState) -> None:
 
 	if isinstance(stage, BeamBandShiftNormalizeStage):
 		stage.finish(state)
+	if hasattr(stage, "_dispatch_schedule_fit"):
+		del stage._dispatch_schedule_fit
 
 
 def merge_normalization_dispatch(
@@ -712,8 +737,6 @@ def merge_normalization_dispatch(
 	if isinstance(stage, BeamTrackingNormalizeStage) and results:
 		merged = dict(results[0]["beam_tracking_qc"])
 		state.artifacts["beam_tracking_qc"] = merged
-		if hasattr(stage, "_dispatch_schedule_fit"):
-			del stage._dispatch_schedule_fit
 		return
 	for artifacts in results:
 		state.artifacts.update(artifacts)

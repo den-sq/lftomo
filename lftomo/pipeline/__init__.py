@@ -3,7 +3,9 @@
 from lftomo.pipeline.core import (
 	Backend,
 	BufferSpec,
+	ArtifactRequest,
 	BoundedWorkRequest,
+	OutputRequest,
 	collect_bounded_work,
 	DaskArrayStub,
 	DaskStubBackend,
@@ -86,7 +88,9 @@ from lftomo.util.shapes import Y
 __all__ = [
 	"Backend",
 	"BufferSpec",
+	"ArtifactRequest",
 	"BoundedWorkRequest",
+	"OutputRequest",
 	"collect_bounded_work",
 	"DaskArrayStub",
 	"DaskStubBackend",

@@ -55,8 +55,9 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
+from lftomo.pipeline.core import _StageInput, allocate_output
 from lftomo.pipeline.planning import (
-	PipelinePlan, _overlapped_streaming_peak, reserve_streaming_buffers, stage_output_spec,
+	PipelinePlan, _artifact_keys, _intermediate_request, _overlapped_streaming_peak, reserve_streaming_buffers,
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
@@ -586,7 +587,7 @@ def _run_streaming_pipeline(
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
 	pending = None
-	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
+	declared = _artifact_keys(buffer_plan.steps)
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
 
@@ -597,7 +598,7 @@ def _run_streaming_pipeline(
 		for key in declared:
 			value = carried.get(key)
 			if run_context.storage is not None and isinstance(value, ManagedBuffer):
-				run_context.storage.retire(value, role=key)
+				run_context.storage.retire(value, role=getattr(value, "role", None))
 		carried.clear()
 
 	def finish_window(state, window, center_artifacts):
@@ -648,10 +649,9 @@ def _run_streaming_pipeline(
 				layout = type(incoming.shape)
 				exist = _read_window(state)
 				index = incoming_window.packed_index(exist, layout)
-				working = run_context.storage.allocate(
-					window.internal.with_pad().shape.to(layout), incoming.dtype, role="raw_staging",
-					reuse_from=("raw_staging", "normalized", "reconstruction"),
-				)
+				working, _ = allocate_output(state, _intermediate_request(BufferSpec(
+					window.internal.with_pad().shape.to(layout), incoming.dtype,
+				)))
 				# Each intermediate region is read once.
 				advise_runs(incoming.path, distribute_npy_read(
 					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
@@ -1137,10 +1137,13 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				full_output = None if input_buffer is None else BufferSpec(
 					full_window.with_pad().frange.length.to(input_buffer.layout), input_buffer.dtype,
 				)
+				role = _intermediate_request(full_output).role if full_output is not None else None
 				for stage in stages[segment.start:segment.stop]:
-					full_output = stage_output_spec(
-						stage, full_output, run_scan, dataset=dataset, source_window=full_window,
-					)
+					request = stage.output_request(_StageInput(
+						full_output, role, run_scan, dataset, full_window, initial_artifacts, stage,
+					))
+					if request is not None:
+						full_output, role = request.buffer_spec, request.role
 					full_window = stage.output_window(full_window)
 				published = dataset.full_window().with_pad().frange.length.to(full_output.layout)
 				if full_output.shape != published:
