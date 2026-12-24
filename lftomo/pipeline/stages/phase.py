@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Callable
 
 import numpy as np
 from pydantic import Field, model_validator
@@ -86,34 +86,22 @@ class BacPadRequirement(PadRequirement):
 
 def _managed_phase_filter(
 	state: PipelineState, request: ArtifactRequest, values: Callable[[], np.ndarray],
-	signature: tuple, matches: Callable[[Any, Any], bool] | None = None,
 ) -> np.ndarray:
 	"""Publish the read canvas's Fourier filter as a shared run artifact."""
 
 	def build(out):
 		out[...] = values()
 
-	return run_artifact(state, request, signature, build, matches=matches)
+	return run_artifact(state, request, build)
 
 
-def _resolved_phase_filter(
-	state: PipelineState, request: ArtifactRequest, alpha: float,
-) -> np.ndarray:
-	shape = request.buffer_spec.shape.as_tuple()
-	signature = (
-		"paganin", shape, float(alpha), float(state.scan.energy_keV),
-		float(state.scan.pixel_size_um), float(state.scan.ssd_cm),
-	)
+def _resolved_phase_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
+	_, shape, alpha, energy_kev, pixel_size_um, ssd_cm = request.signature
 	return _managed_phase_filter(
 		state, request,
 		lambda: _paganin_transfer(
-			shape,
-			alpha=alpha,
-			energy_kev=state.scan.energy_keV,
-			pixel_size_um=state.scan.pixel_size_um,
-			ssd_cm=state.scan.ssd_cm,
+			shape, alpha=alpha, energy_kev=energy_kev, pixel_size_um=pixel_size_um, ssd_cm=ssd_cm,
 		),
-		signature,
 	)
 
 
@@ -126,10 +114,9 @@ def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 		return
 	request, = requests
 	if getattr(stage.params, "slope", None) is None:
-		_resolved_phase_filter(state, request, stage.params.alpha)
+		_resolved_phase_filter(state, request)
 	else:
-		window, _ = input_spec._geometry
-		_resolved_slope_filter(state, request, window, slope=stage.params.slope)
+		_resolved_slope_filter(state, request)
 		if "phase_envelope" in state.artifacts:
 			_prepare_material_envelope(stage, state)
 
@@ -145,22 +132,29 @@ def slope_filter_shape(shape, pad: bool) -> ImgSlice:
 	return _slope_geometry(shape, pad)[1]
 
 
-def _resolved_slope_filter(
-	state: PipelineState, request: ArtifactRequest, window, *, slope: float,
-) -> np.ndarray:
-	pixel_m, distance_m = state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2
-	signature = ("slope", window, pixel_m, distance_m, slope)
+def _slope_matches(previous, signature):
+	return (
+		previous[0] == "slope" and previous[2:] == signature[2:]
+		and previous[1].shape == signature[1].shape
+		and previous[1].pad_before == signature[1].pad_before
+		and previous[1].pad_after == signature[1].pad_after
+	)
 
-	def matches(previous, signature):
-		return (
-			previous[0] == "slope" and previous[2:] == signature[2:]
-			and previous[1].shape == signature[1].shape
-			and previous[1].pad_before == signature[1].pad_before
-			and previous[1].pad_after == signature[1].pad_after
-		)
 
+def _slope_filter_request(input_spec, slope):
+	window, shape = input_spec._geometry
+	scan = input_spec.scan
+	return ArtifactRequest(
+		"phase_filter", BufferSpec(shape, np.float64), "phase_filter",
+		("slope", window, scan.pixel_size_um * 1e-6, scan.ssd_cm * 1e-2, slope),
+		matches=_slope_matches,
+	)
+
+
+def _resolved_slope_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
+	_, window, pixel_m, distance_m, slope = request.signature
 	return _managed_phase_filter(
-		state, request, lambda: slope_denominator(window, pixel_m, distance_m, slope), signature, matches,
+		state, request, lambda: slope_denominator(window, pixel_m, distance_m, slope),
 	)
 
 
@@ -253,17 +247,19 @@ def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
 _QC_ROWS = 128
 
 
-def _resolved_bac_kernel(state, request, shape: tuple[int, int], alpha: float) -> np.ndarray:
+def _resolved_bac_kernel(state, request) -> np.ndarray:
 	"""Publish BAC's half-spectrum kernel once per shape and ``alpha``.
 
 	The kernel is real and even, so the real-input transform's half spectrum
 	carries the complete filter.
 	"""
 
+	_, shape, alpha = request.signature
+
 	def build(out):
 		out[...] = _bac_filter_kernel(shape, alpha)[:, :shape[1] // 2 + 1]
 
-	return run_artifact(state, request, ("bac", shape, float(alpha)), build)
+	return run_artifact(state, request, build)
 
 
 def _bac_corrected_transmission(
@@ -301,8 +297,12 @@ def _bac_corrected_transmission(
 	return corrected
 
 
-def _phase_filter_request(shape):
-	return ArtifactRequest("phase_filter", BufferSpec(shape, np.float64), "phase_filter")
+def _phase_filter_request(shape, scan, alpha):
+	return ArtifactRequest(
+		"phase_filter", BufferSpec(shape, np.float64), "phase_filter",
+		("paganin", shape.as_tuple(), float(alpha), float(scan.energy_keV),
+			float(scan.pixel_size_um), float(scan.ssd_cm)),
+	)
 
 
 class PaganinFilterStage(ProjectionStage):
@@ -373,8 +373,10 @@ class PaganinFilterStage(ProjectionStage):
 	def artifact_requests(self, input_spec):
 		if not self.params.enabled:
 			return ()
+		if self.params.slope is not None:
+			return (_slope_filter_request(input_spec, self.params.slope),)
 		_, shape = input_spec._geometry
-		return (_phase_filter_request(shape),)
+		return (_phase_filter_request(shape, input_spec.scan, self.params.alpha),)
 
 	def bounded_work_requests(self, input_spec):
 		if not (self.params.enabled and self.params.material_alpha and isinstance(self.params.envelope_m, list)):
@@ -530,7 +532,7 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 
 	def artifact_requests(self, input_spec):
 		shape = self._window(input_spec, read=True).internal.shape
-		return (_phase_filter_request(ImgSlice(shape.Y, shape.X)),)
+		return (_phase_filter_request(ImgSlice(shape.Y, shape.X), input_spec.scan, self.params.alpha),)
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		prepare_phase_filter(self, state)
@@ -642,12 +644,8 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		reads = self._window(state, read=True)
 		request, = self.artifact_requests(self._input(state))
-		_resolved_bac_kernel(
-			state, request, (reads.internal.shape.Y, reads.internal.shape.X),
-			self.params.alpha,
-		)
+		_resolved_bac_kernel(state, request)
 
 	def artifact_requests(self, input_spec):
 		if not self.params.enabled:
@@ -655,6 +653,7 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		shape = self._window(input_spec, read=True).internal.shape
 		return (ArtifactRequest(
 			"bac_kernel", BufferSpec(ImgSlice(shape.Y, shape.X // 2 + 1), np.float64), "bac_kernel",
+			("bac", (shape.Y, shape.X), float(self.params.alpha)),
 		),)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
@@ -702,8 +701,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 		if not self.params.enabled:
 			return
 		request, = self.artifact_requests(self._input(state))
-		shape = request.buffer_spec.shape.as_tuple()
-		alpha = float(self.params.alpha)
+		_, shape, alpha = request.signature
 
 		def build(out):
 			# HoToPy's BronnikovAidedCorrection constructor expression, evaluated
@@ -713,7 +711,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			laplace_kernel = -(qx**2 + qy**2)
 			out[...] = -laplace_kernel / (-laplace_kernel + alpha)
 
-		run_artifact(state, request, ("bac_hotopy", shape, alpha), build)
+		run_artifact(state, request, build)
 
 	def artifact_requests(self, input_spec):
 		if not self.params.enabled:
@@ -721,6 +719,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 		shape = self._window(input_spec, read=True).internal.shape
 		return (ArtifactRequest(
 			"bac_hotopy_kernel", BufferSpec(ImgSlice(shape.Y, shape.X), np.float64), "bac_hotopy_kernel",
+			("bac_hotopy", (shape.Y, shape.X), float(self.params.alpha)),
 		),)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:

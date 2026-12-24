@@ -287,6 +287,16 @@ class _NamedRequest:
 class ArtifactRequest(_NamedRequest):
 	"""A read-only buffer retained across windows under its build signature."""
 
+	signature: Any
+	matches: Callable[[Any, Any], bool] | None = None
+
+	def _matches(self, previous: Any) -> bool:
+		if previous is None:
+			return False
+		if self.matches is not None:
+			return self.matches(previous, self.signature)
+		return previous == self.signature
+
 
 @dataclass(frozen=True, kw_only=True)
 class OutputRequest:
@@ -530,26 +540,19 @@ def allocate_output(state: PipelineState, request: OutputRequest) -> tuple[Typed
 def run_artifact(
 	state: PipelineState,
 	request: ArtifactRequest,
-	signature: Any,
 	build: Callable[[np.ndarray], None],
-	*,
-	matches: Callable[[Any, Any], bool] | None = None,
 ) -> np.ndarray:
 	"""Create a declared persistent read-only artifact, or return the current one.
 
 	A Stage declares this buffer in ``artifact_requests``. The array
-	depends only on ``signature``, so ``build`` fills it only when the signature
+	depends only on ``request.signature``, so ``build`` fills it only when the signature
 	changes and the previous array is then retired. Every worker reads it; none
 	writes it. The streaming runner carries declared artifacts that have a
 	signature into the next window and retires them when the segment ends.
 	"""
 
 	key = request.artifact_key
-	previous_signature = state.artifacts.get(f"{key}_signature")
-	if key in state.artifacts and previous_signature is not None and (
-		matches(previous_signature, signature) if matches is not None
-		else previous_signature == signature
-	):
+	if key in state.artifacts and request._matches(state.artifacts.get(f"{key}_signature")):
 		return buffer_view(state.artifacts[key])
 	previous = state.artifacts.get(key)
 	buffer, values = _allocate_buffer(
@@ -557,7 +560,7 @@ def run_artifact(
 	)
 	build(values)
 	state.artifacts[key] = values if state.storage is None else buffer
-	state.artifacts[f"{key}_signature"] = signature
+	state.artifacts[f"{key}_signature"] = request.signature
 	if state.storage is not None and isinstance(previous, ManagedBuffer):
 		state.storage.retire(previous, role=getattr(previous, "role", None))
 	return values
@@ -654,7 +657,7 @@ class Stage(ABC):
 		return None
 
 	def artifact_requests(self, input_spec: _StageInput) -> tuple[ArtifactRequest, ...]:
-		"""Declare persistent buffers. Their signatures belong to run_artifact."""
+		"""Declare persistent buffers and the signatures that govern their reuse."""
 
 		return ()
 

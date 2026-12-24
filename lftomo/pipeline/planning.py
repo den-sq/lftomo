@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import copy
 from dataclasses import dataclass, replace
 from enum import Enum, auto
+from itertools import groupby
 from typing import Any
 
 from lftomo.pipeline.core import (
@@ -161,20 +162,54 @@ def reserve_streaming_buffers(
 		prepass_stops = (None,) * len(plans)
 	if len(prepass_stops) != len(plans):
 		raise ValueError("prepass_stops must contain one optional stop per plan")
+	sweeps = (
+		_window_runs(plan, count, stop)
+		for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True)
+	)
+	return _replay_sweeps(plans, sweeps, storage)
+
+
+def _replay_sweeps(plans, sweeps, storage=None):
 	replay = _ScheduleReplay(plans)
 	reserve = getattr(storage, "reserve", None)
 	if reserve is not None:
 		for role, capacity in replay.capacities.items():
 			reserve(role, capacity)
-	for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True):
-		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
+	for runs in sweeps:
+		replay.sweep(runs)
 	return replay.total
 
 
-def _prepass(plan: PipelinePlan, stop: int | None) -> tuple[BufferScheduleEvent, ...]:
+def _window_runs(plan, count, stop, declarations=None):
+	"""Group consecutive windows with the same build events for overlap replay.
+
+	A center prepass hands its artifacts to the main pipeline, which in turn
+	hands them to the next window. Only a changed signature needs a new buffer.
+	"""
+	schedule = plan.allocation_schedule
+	prefix = tuple(e for e in schedule if stop is not None and e.stage_index < stop)
+	if declarations is None:
+		return ((count, prefix, schedule),)
+
+	signatures = {}
+
+	def builds(events, requests):
+		for event in events:
+			if event._artifact_key is not None:
+				key = event._artifact_key
+				request = requests[event.stage_index, key]
+				if request._matches(signatures.get(key)):
+					continue
+				signatures[key] = request.signature
+			yield event
+
+	def windows():
+		for requests in declarations:
+			yield tuple(builds(prefix, requests)), tuple(builds(schedule, requests))
+
 	return tuple(
-		event for event in plan.allocation_schedule
-		if stop is not None and event.stage_index < stop
+		(sum(1 for _ in group), prepass, main)
+		for (prepass, main), group in groupby(windows())
 	)
 
 
@@ -265,8 +300,7 @@ class _ScheduleReplay:
 					candidates.remove(selected)
 		if artifact_key is not None:
 			# run_artifact replaces by key, even when several keys share a
-			# reuse role. Allow a build before retirement on every invocation
-			# since only execution knows whether the signature still matches.
+			# reuse role. A replacement is built before its predecessor retires.
 			live = self.windows.setdefault(f"artifact:{artifact_key}", {})
 			for previous in tuple(live):
 				self.retire(live, previous)
@@ -294,13 +328,14 @@ class _ScheduleReplay:
 			self.retire(live, role)
 		self.windows.pop(slot, None)
 
-	def sweep(self, schedule, prepass, count: int) -> None:
+	def sweep(self, runs) -> None:
 		"""Replay windows one at a time, retiring each before the next starts."""
 
-		for _ in range(count):
-			for events in (prepass, schedule) if prepass else (schedule,):
-				self.apply("window", events)
-				self.close("window")
+		for count, prepass, schedule in runs:
+			for _ in range(count):
+				for events in (prepass, schedule) if prepass else (schedule,):
+					self.apply("window", events)
+					self.close("window")
 		# Only the segment's persistent artifacts remain after the final window.
 		for slot in tuple(self.windows):
 			self.close(slot)
@@ -345,10 +380,7 @@ def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleRe
 	return column[-1]
 
 
-def _overlapped_streaming_peak(
-	plans: tuple[PipelinePlan, ...] | list[PipelinePlan], *, window_counts: tuple[int, ...],
-	prepass_stops: tuple[int | None, ...], phase: int,
-) -> int:
+def _overlapped_streaming_peak(plans, sweeps, *, phase: int) -> int:
 	"""Shared-memory peak of directional sweeps whose final sweep overlaps windows.
 
 	Replay the earlier sweeps as ``reserve_streaming_buffers`` does, and the
@@ -360,16 +392,26 @@ def _overlapped_streaming_peak(
 	"""
 
 	replay = _ScheduleReplay(plans)
-	for plan, count, stop in zip(plans[:-1], window_counts[:-1], prepass_stops[:-1], strict=True):
-		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
-	schedule = plans[-1].allocation_schedule
-	main = [
-		*(("held", event) for event in _prepass(plans[-1], prepass_stops[-1])), ("held", None),
-		*(("window", event) for event in schedule if event.stage_index < phase),
-	]
-	thread = [("running", event) for event in schedule if event.stage_index >= phase]
+	for runs in sweeps[:-1]:
+		replay.sweep(runs)
 	states = {replay.key(): replay}
-	count, index, seen = window_counts[-1], 0, {}
+	thread = None
+	for count, prepass, schedule in sweeps[-1]:
+		main = [
+			*(("held", event) for event in prepass), ("held", None),
+			*(("window", event) for event in schedule if event.stage_index < phase),
+		]
+		current = [("running", event) for event in schedule if event.stage_index >= phase]
+		states = _overlap_run(states, count, main, thread, current)
+		thread = current
+	# The last reconstruction.
+	states = _interleavings(states, [], thread)
+	return max(state.total for state in _advance(states, ("running", None)).values())
+
+
+def _overlap_run(states, count, main, thread, current):
+	"""Skip repeated states only while the same allocations are requested."""
+	index, seen = 0, {}
 	while index < count:
 		if index >= 2:
 			# From the third window on, each window maps the states alike. Once
@@ -387,18 +429,17 @@ def _overlapped_streaming_peak(
 					break
 		# Window N's gather and filters race window N-1's reconstruction thread;
 		# the runner retires N-1 once both have ended.
-		states = _interleavings(states, main, thread if index else [])
-		if index:
+		states = _interleavings(states, main, thread or [])
+		if thread is not None:
 			states = _advance(states, ("running", None))
+		thread = current
 		moved: dict[tuple, _ScheduleReplay] = {}
 		for state in states.values():
 			state.windows = {"running" if slot == "window" else slot: live for slot, live in state.windows.items()}
 			_keep(moved, state)
 		states = moved
 		index += 1
-	# The last reconstruction.
-	states = _interleavings(states, [], thread)
-	return max(state.total for state in _advance(states, ("running", None)).values())
+	return states
 
 
 def _intermediate_request(spec: BufferSpec) -> OutputRequest:

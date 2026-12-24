@@ -15,6 +15,7 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
+	BeamBandShiftNormalizeStage,
 	BeamBasisFitNormalizeStage,
 	BeamTrackingNormalizeStage,
 	DRHTStage,
@@ -200,6 +201,17 @@ def test_fragment_with_only_initial_buffer_validates_without_sizing_scratch(stag
 
 	assert plan.steps[0].output_domain is DataDomain.TRANSMISSION
 	assert plan.shared_memory_peak_bytes == initial.shape.nbytes(initial.dtype)
+
+
+def test_band_shift_can_plan_planes_with_only_the_bundle_name():
+	scan = _scan()
+	dataset = resolve_streaming_plan([], scan)
+	plan = validate_pipeline(
+		[TIFFStackReadStage(), BeamBandShiftNormalizeStage()], scan,
+		available_artifacts=("calibration_bundle",), dataset=dataset, source_window=dataset.full_window(),
+	)
+	assert plan.steps[-1].output_domain is DataDomain.TRANSMISSION
+	assert any(event.role == "beam_band_shift_spline" for event in plan.allocation_schedule)
 
 
 def test_planner_emits_liveness_alias_and_managed_artifact_allocations():

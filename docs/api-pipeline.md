@@ -188,10 +188,10 @@ receives the bound buffers and its assignment.
   Reconstruction uses the physical spec for lateral padding.
 - `artifact_requests` returns persistent `ArtifactRequest` values. The phase
   filter, both BAC kernels and the beam-band-shift planes use `run_artifact`.
-  It builds a replacement before retiring the old buffer when the signature
-  changes. The streaming check allows for that overlap even if a particular
-  run reuses its original filter. The runner and prefix cache take persistent
-  keys from these requests.
+  The request supplies the build signature and an optional comparison function.
+  Preflight and execution reuse a matching artifact by key. When the signature
+  changes, both account for building the replacement before retiring the old
+  buffer. The runner and prefix cache take persistent keys from these requests.
 - `bounded_work_requests` covers temporary buffers, including normalization
   maps and 3-D mask copies, the phase envelope, dark frames for read noise,
   and DRHT patch assembly. They retire at the end of the operation.

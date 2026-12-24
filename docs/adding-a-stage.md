@@ -125,10 +125,13 @@ several blocks at once.
 A read-only array that every worker reads and that depends only on the scan
 and the Stage's parameters, such as a Fourier kernel or a calibration plane,
 is a persistent artifact. Return an `ArtifactRequest(artifact_key, buffer_spec,
-role)` from `artifact_requests(input_spec)`. Pass that request to
-`run_artifact(state, request, signature, build)` during preparation. The
-builder fills the array only when its signature changes. The runner keeps
-the handle across windows and the prefix cache snapshots it if created.
+role, signature)` from `artifact_requests(input_spec)`. Include everything
+that changes the array in its signature. Preflight and execution both compare
+signatures by equality unless the request supplies `matches(previous, current)`.
+For example, the slope filter compares the FFT window's shape and padding.
+Pass the request to `run_artifact(state, request, build)` during preparation.
+The runner reuses a matching artifact across windows and the prefix cache
+snapshots it if created.
 Declare dependencies used for structural validation in `produces_artifacts`.
 
 For a handoff, return `OutputRequest(buffer_spec=..., role=...)` from

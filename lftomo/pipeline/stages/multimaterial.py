@@ -13,7 +13,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.stages.phase import (
-	PaganinPadRequirement, _phase_filter_request, _resolved_slope_filter, _slope_geometry, slope_filter_shape,
+	PaganinPadRequirement, _resolved_slope_filter, _slope_filter_request, _slope_geometry, slope_filter_shape,
 )
 from lftomo.prep.materials import fbp, fit_material_line, forward_project, predict_filter_error, segment_materials
 from lftomo.prep.phase import retrieve_single, wavelength_m
@@ -111,14 +111,12 @@ class MultimaterialStage(Stage):
 		return _slope_geometry(shape, self.params.pad)
 
 	def artifact_requests(self, input_spec):
-		_, shape = input_spec._geometry
-		return (_phase_filter_request(shape),)
+		return (_slope_filter_request(input_spec, self.params.line_fit["slope"]),)
 
 	def _prepare_filter(self, state):
 		input_spec = self._input(state)
 		request, = self.artifact_requests(input_spec)
-		window, _ = input_spec._geometry
-		_resolved_slope_filter(state, request, window, slope=self.params.line_fit["slope"])
+		_resolved_slope_filter(state, request)
 		return state.artifacts[request.artifact_key]
 
 	def phase_filter_shape(self, shape):

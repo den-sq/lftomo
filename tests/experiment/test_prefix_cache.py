@@ -159,13 +159,15 @@ class ManagedArtifactSourceStage(Stage):
 		self.values = np.asarray(values, dtype=np.float32)
 
 	def artifact_requests(self, input_spec):
-		return (ArtifactRequest("large_mask", BufferSpec(ProjOrder(*self.values.shape), bool), "large_mask"),)
+		return (ArtifactRequest(
+			"large_mask", BufferSpec(ProjOrder(*self.values.shape), bool), "large_mask", self.values.shape,
+		),)
 
 	def run(self, state):
 		values = self.values.copy()
 		state = state.with_array(LocalArray(values, ProjOrder(*values.shape)))
 		request, = self.artifact_requests(self._input(state))
-		run_artifact(state, request, self.values.shape, lambda out: np.greater(values, values.mean(), out=out))
+		run_artifact(state, request, lambda out: np.greater(values, values.mean(), out=out))
 		state.artifacts.update({
 			"center": 7.5,
 			"qc": {"valid": True},
@@ -604,12 +606,15 @@ class DeclaredArtifactStage(Stage):
 	)
 
 	def artifact_requests(self, input_spec):
-		return tuple(ArtifactRequest(key, input_spec.buffer_spec, key) for key in self.contract.produces_artifacts)
+		return tuple(
+			ArtifactRequest(key, input_spec.buffer_spec, key, ("test", input_spec.shape.as_tuple()))
+			for key in self.contract.produces_artifacts
+		)
 
 	def run(self, state):
 		data = np.asarray(state.working_array)
 		request, _ = self.artifact_requests(self._input(state))
-		kernel = run_artifact(state, request, ("test", data.shape), lambda out: out.fill(2))
+		kernel = run_artifact(state, request, lambda out: out.fill(2))
 		data *= kernel
 		return state
 

@@ -112,6 +112,24 @@ def _complete_skeleton(stages: tuple[Stage, ...] | list[Stage]) -> None:
 		)
 
 
+def _declarations(stages, scan, dataset, window, artifacts, buffer):
+	"""Resolve each handoff in order, including the window a Stage publishes."""
+	role = _intermediate_request(buffer).role if buffer is not None else None
+	for stage in stages:
+		context = request = None
+		persistent = ()
+		if dataset is not None and window is not None:
+			context = _StageInput(buffer, role, scan, dataset, window, artifacts, stage)
+			if buffer is not None or not stage.contract.accepted_layouts:
+				request = stage.output_request(context)
+				persistent = stage.artifact_requests(context)
+		yield context, buffer, request, persistent
+		if request is not None:
+			buffer, role = request.buffer_spec, request.role
+		if window is not None and buffer is not None and buffer.layout in (ProjOrder, SinoOrder):
+			window = stage.output_window(window)
+
+
 def validate_pipeline(
 	stages: tuple[Stage, ...] | list[Stage],
 	scan: Any,
@@ -158,10 +176,8 @@ def validate_pipeline(
 	attenuation_transitions = 0
 	steps: list[PlanStep] = []
 	warnings: list[str] = []
-	current_buffer = initial_buffer
-	current_window = source_window
-	current_role = _intermediate_request(initial_buffer).role if initial_buffer is not None else None
 	artifacts = available_artifacts if isinstance(available_artifacts, Mapping) else {}
+	declarations = _declarations(stages, scan, dataset, source_window, artifacts, initial_buffer)
 	inputs = []
 
 	for index, stage in enumerate(stages):
@@ -170,7 +186,6 @@ def validate_pipeline(
 		contract = stage.contract
 		input_layout = current_layout
 		input_domain = current_domain
-		input_buffer = current_buffer
 
 		accepted = contract.accepted_layouts
 		if (
@@ -286,15 +301,7 @@ def validate_pipeline(
 				hidden=True,
 			))
 
-		context = request = None
-		persistent = ()
-		if dataset is not None and current_window is not None:
-			context = _StageInput(input_buffer, current_role, scan, dataset, current_window, artifacts, stage)
-			if input_buffer is not None or not contract.accepted_layouts:
-				request = stage.output_request(context)
-				persistent = stage.artifact_requests(context)
-			if request is not None:
-				current_role = request.role
+		context, input_buffer, request, persistent = next(declarations)
 		inputs.append(context)
 		steps.append(PlanStep(
 			index=index, stage_name=stage.name,
@@ -308,9 +315,6 @@ def validate_pipeline(
 		produced_artifacts.update(contract.produces_artifacts)
 		current_layout = output_layout
 		current_domain = output_domain
-		current_buffer = steps[-1].output_buffer
-		if current_window is not None and output_layout in (ProjOrder, SinoOrder):
-			current_window = stage.output_window(current_window)
 
 	if mode is ValidationMode.COMPLETE:
 		if normalize_transitions != 1:

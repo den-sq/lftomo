@@ -160,8 +160,18 @@ allocates while the previous one holds its reconstruction input, its reconstruct
 its per-window artifacts, which the runner retires only after the next window's gather and
 filters. The two threads race, and the winner can change from window to window, so the
 check follows every order of the two threads' allocations and retirements in each window
-and takes the largest peak; orders that leave the same buffers are followed once. A segment
-that publishes an intermediate does not overlap. `TomoWindow.packed_index` translates global source
+and takes the largest peak. Orders that leave the same buffers are followed once.
+A segment that publishes an intermediate does not overlap.
+
+Preflight checks persistent artifacts in window order, including any center
+prepass. Equal filter signatures need one buffer across windows. A shorter last
+window can change the filter and require space for both versions during the
+handoff. The checked peak can still exceed `measured_shared_memory_bytes`
+because the check covers the largest allowed overlap and reserves each role
+at its largest planned size. A run that would fit with a favorable thread
+order can therefore fail the capacity check.
+
+`TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
 segments share the same run-owned process executor.

@@ -381,8 +381,8 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 @pytest.mark.parametrize("window_rows, vo_chain, available_mib, fits", [
 	(None, False, 64, False),
 	(1, False, 32, False),
-	# Including the BAC kernel takes this sweep just over 64 MiB.
-	(1, False, 64, False),
+	# The same BAC kernel serves all Theta windows.
+	(1, False, 64, True),
 	(1, False, 128, True),
 	(2, True, 64, False),
 ])
@@ -703,6 +703,31 @@ def test_separate_vo_dispatches_account_only_managed_work(
 
 
 @pytest.mark.system
+@pytest.mark.parametrize("axis, size, params, builds", [
+	("Y", 4, {}, 1),
+	("Y", 6, {"slope": 1e-10}, 2),
+	("Theta", 4, {"slope": 1e-10}, 1),
+])
+def test_windowed_peak_counts_filter_replacements_only_when_needed(
+	tmp_path, monkeypatch, directional_scan, axis, size, params, builds,  # noqa: F811
+):
+	from lftomo.pipeline import WindowConfig
+
+	peaks, _ = _shm_preflight(monkeypatch)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": params},
+	]})
+	config = WindowConfig(rows=size) if axis == "Y" else WindowConfig(theta=size, axis=axis)
+	result, = run_reconstruction(path, directional_scan, window_config=config)
+	events = result.artifacts["allocation_events"]
+	assert sum(event["role"] == "phase_filter" and event["action"] == "allocate" for event in events) == builds
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+
+
+@pytest.mark.system
 def test_shared_memory_covers_multimaterial_filter_and_work(tmp_path, monkeypatch):
 	from tests.fixtures.phase_multimaterial import compact_multimaterial_case
 
@@ -750,8 +775,7 @@ def test_shared_memory_covers_tiff_and_persistent_band_shift_planes(tmp_path, mo
 	result, = run_reconstruction(
 		path, tmp_path / "scan.yaml", calibration_bundle=bundle, window_config=WindowConfig(rows=17),
 	)
-	peak, = peaks
-	assert 0 < result.artifacts["measured_shared_memory_bytes"] <= peak
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
 	events = result.artifacts["allocation_events"]
 	for name in ("dark", "gain", "texture", "spline", "residual"):
 		assert [event["action"] for event in events if event["role"] == f"beam_band_shift_{name}"] == [
