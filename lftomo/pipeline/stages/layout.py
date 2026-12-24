@@ -65,6 +65,18 @@ class LayoutConvertStage(Stage):
 		# Preserve the public two-positional-argument form as an input adapter.
 		super().__init__(target=target, reason=reason)
 
+	def _fill_output(self, state, output, executor):
+		from lftomo.pipeline.execution import run_layout_fill_kernel
+
+		executor.submit_all(run_layout_fill_kernel, (
+			(
+				state.working_array[state.layout.point_index(Theta=index)],
+				output[type(output.shape).point_index(Theta=index)],
+			)
+			for index in state.source_window.internal.with_pad().int_iter("Theta")
+		))
+		return {}
+
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("layout.convert currently requires the NumPy backend")

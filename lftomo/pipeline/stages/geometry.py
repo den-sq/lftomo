@@ -325,6 +325,21 @@ class AffineSkewMovementStage(Stage):
 		expanded = source_shape + X(self.params.pad_x) + X(self.params.pad_x)
 		return expanded.to(self.target_layout)
 
+	def _transition(self, state):
+		return {"fused_layout_transition": {
+			"from": state.layout.__name__, "to": self.target_layout.__name__,
+			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,
+		}}
+
+	def _fill_output(self, state, output, executor):
+		from lftomo.pipeline.execution import _payload, _work_ranges, run_affine_fill_kernel
+
+		executor.submit_all(run_affine_fill_kernel, (
+			(state.working_array, output, self, _payload(state), work_range)
+			for work_range in _work_ranges(state, "Theta")
+		))
+		return self._transition(state)
+
 	def run(self, state: PipelineState) -> PipelineState:
 		if self.target_layout is None:
 			movement = MovementCorrectStage(
@@ -365,8 +380,5 @@ class AffineSkewMovementStage(Stage):
 			state, output_buffer, retire_as=None,
 		)
 		result.source_window = self.output_window(state.source_window)
-		result.artifacts["fused_layout_transition"] = {
-			"from": input_layout.__name__, "to": self.target_layout.__name__,
-			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,
-		}
+		result.artifacts.update(self._transition(state))
 		return result

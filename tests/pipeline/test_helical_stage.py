@@ -1,9 +1,8 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Helical, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import BufferSpec, Pipeline
+from lftomo.pipeline import BufferSpec, Pipeline, validate_pipeline
 from lftomo.storage import LocalArray
-from lftomo.pipeline.planning import stage_output_spec
 from lftomo.pipeline.stages import HelicalIndexRemapStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import SinoOrder
 from tests.sample_data import attach_source_geometry
@@ -27,26 +26,19 @@ def _state(array, config, pitch_um=1, **geometry):
 	)
 
 
-def test_planning_and_execution_call_the_same_output_geometry(monkeypatch):
+def test_helical_plan_and_output_match_valid_rows_for_fractional_pitch():
 	working = np.arange(5 * 3 * 2, dtype=np.float32).reshape(5, 3, 2)
 	config = StageConfig(kind="helical_correct", algorithm="index_remap")
 	state = _state(working, config)
 	stage = HelicalIndexRemapStage(pitch_px_per_projection=0.5)
-	calls = []
-	output_geometry = stage.output_geometry
-
-	def track(source_shape, pitch, source_window):
-		calls.append((source_shape, pitch, source_window))
-		return output_geometry(source_shape, pitch, source_window)
-
-	monkeypatch.setattr(stage, "output_geometry", track)
-	planned = stage_output_spec(
-		stage, BufferSpec.from_buffer(state.working_array), state.scan,
+	planned = validate_pipeline(
+		[stage], state.scan, initial_buffer=BufferSpec.from_buffer(state.working_array),
 		dataset=state.dataset, source_window=state.source_window,
-	)
+	).steps[0].output_buffer
 	result = stage.run(state)
 
-	assert len(calls) == 2
+	assert planned.shape == SinoOrder(Y=4, Theta=3, X=2)
+	np.testing.assert_array_equal(result.artifacts["helical_row_shifts"], [0, 0, 1])
 	assert BufferSpec.from_buffer(result.working_array) == planned
 
 

@@ -300,15 +300,7 @@ def run_multimaterial_stage(stage: Stage, state: PipelineState) -> PipelineState
 	angles = np.rad2deg(state.dataset.angles[state.source_window.axis_slice("Theta")])
 	if len(angles) != state.working_array.shape.Theta:
 		raise ValueError("phase.multimaterial projection count disagrees with source angles")
-	# Resolve once in the authoritative parameter model, before worker copies.
-	stage.params.line_fit
-	from lftomo.pipeline.stages.phase import _resolved_slope_filter
-
-	_resolved_slope_filter(
-		state, (reads.internal.shape.Y, reads.internal.shape.X),
-		slope=stage.params.line_fit["slope"], pad=stage.params.pad,
-	)
-	denominator = state.artifacts["phase_filter"]
+	denominator = stage._prepare_filter(state)
 	executor = state.executor or getattr(state.storage, "pipeline_executor", None)
 	parallel = (
 		executor is not None and state.storage is not None
@@ -384,10 +376,14 @@ def run_projection_kernel(
 	_limit_worker_cpu_threads(stage)
 	# ProjectionStage preparation and completion belong to the coordinator;
 	# workers only apply their assigned numerical kernels to the held buffer.
-	result = (
-		_run_projection_views(stage, state)
-		if isinstance(stage, ProjectionStage) else stage.run(state)
-	)
+	from lftomo.pipeline.stages.normalize import _NormalizeStage
+
+	if isinstance(stage, ProjectionStage):
+		result = _run_projection_views(stage, state)
+	elif isinstance(stage, _NormalizeStage):
+		result = stage._normalize(state)
+	else:
+		result = stage.run(state)
 	return {
 		key: value for key, value in result.artifacts.items()
 		if key not in before and not isinstance(value, ManagedBuffer)
@@ -727,73 +723,31 @@ class PipelineExecutor:
 		if spec.kind is not DispatchKind.PROCESS or not spec.per_projection:
 			return stage.run(state)
 
-		original = state
-		working_state = state
-		if stage.name.startswith("normalize."):
-			from lftomo.pipeline.stages.normalize import (
-				_managed_flat_fields,
-				_normalization_output,
-				prepare_normalization_dispatch,
-			)
+		from lftomo.pipeline.stages.normalize import _NormalizeStage
 
-			output, _values = _normalization_output(state)
-			if "flat_fields" in state.scan.metadata:
-				_managed_flat_fields(state)
-			working_state = state.with_array(
-				output,
-			)
-			air_mask_key = getattr(stage.params, "air_mask_artifact", "air_mask")
-			air_mask = working_state.artifacts.get(air_mask_key)
-			if (
-				isinstance(air_mask, np.ndarray)
-				and air_mask.ndim == 3
-				and working_state.storage is not None
-			):
-				managed_mask = working_state.storage.allocate(
-					working_state.working_array.shape, air_mask.dtype, role="air_mask",
-				)
-				managed_mask.array()[...] = air_mask
-				working_state.artifacts[air_mask_key] = managed_mask
-			prepare_normalization_dispatch(stage, working_state)
-		else:
-			output = state.working_array
-		if working_state.layout not in (ProjOrder, SinoOrder):
+		if state.layout not in (ProjOrder, SinoOrder):
 			return stage.run(state)
+		if isinstance(stage, _NormalizeStage):
+			return stage._run(state, self)
 		if isinstance(stage, ProjectionStage):
-			stage.prepare_projections(working_state)
-		worker_stage = stage
-		if "phase_envelope" in working_state.artifacts and hasattr(stage.params, "envelope_m"):
-			worker_stage = copy(stage)
-			worker_stage.params = stage.params.model_copy(update={"envelope_m": None})
-		requests = ()
+			stage.prepare_projections(state)
+		requests = _prepare_bounded_work(state, (stage,), "Theta")
 		try:
-			requests = _prepare_bounded_work(working_state, (stage,), "Theta")
-			results = self.submit_all(run_projection_kernel, (
-				(
-					working_state.working_array, worker_stage, _payload(working_state), work_range,
-				)
-				for work_range in _work_ranges(working_state, "Theta")
-			))
+			results = self._dispatch_projections(state, stage)
 		finally:
-			_release_bounded_work(working_state, requests)
-			if stage.name.startswith("normalize."):
-				from lftomo.pipeline.stages.normalize import finish_normalization_dispatch
-
-				finish_normalization_dispatch(stage, working_state)
-		if stage.name.startswith("normalize."):
-			from lftomo.pipeline.stages.normalize import merge_normalization_dispatch
-
-			merge_normalization_dispatch(stage, working_state, results)
-			result = commit_output(
-				original, output, retire_as="raw_staging",
-			)
-			result.artifacts.update(working_state.artifacts)
-			return result
+			_release_bounded_work(state, requests)
 		for artifacts in results:
-			working_state.artifacts.update(artifacts)
-		if isinstance(stage, ProjectionStage):
-			return stage.finish_projections(working_state)
-		return working_state
+			state.artifacts.update(artifacts)
+		return stage.finish_projections(state) if isinstance(stage, ProjectionStage) else state
+
+	def _dispatch_projections(self, state, stage):
+		if "phase_envelope" in state.artifacts and hasattr(stage.params, "envelope_m"):
+			stage = copy(stage)
+			stage.params = stage.params.model_copy(update={"envelope_m": None})
+		return self.submit_all(run_projection_kernel, (
+			(state.working_array, stage, _payload(state), work_range)
+			for work_range in _work_ranges(state, "Theta")
+		))
 
 	def run_out_of_place_stage(self, state: PipelineState, stage: Stage) -> PipelineState:
 		"""Fill a shape/layout-changing output through shared-buffer handles."""
@@ -812,14 +766,7 @@ class PipelineExecutor:
 			output, _target = allocate_output(
 				state, shape, data.dtype, role=f"layout:{stage.contract.produces.__name__}",
 			)
-			positions = Theta.drange(0, shape.Theta, 1).get_iter(IntIter)
-			self.submit_all(run_layout_fill_kernel, (
-				(
-					state.working_array[state.layout.point_index(Theta=index)],
-					output[type(shape).point_index(Theta=index)],
-				)
-				for index in positions
-			))
+			stage._fill_output(state, output, self)
 			return commit_output(
 				state, output, retire_as=None,
 			)
@@ -845,49 +792,22 @@ class PipelineExecutor:
 			output, _target = allocate_output(
 				state, shape, data.dtype, role="fused_geometry",
 			)
-			self.submit_all(run_affine_fill_kernel, (
-				(
-					state.working_array, output, stage, _payload(state), work_range,
-				)
-				for work_range in _work_ranges(state, "Theta")
-			))
+			artifacts = stage._fill_output(state, output, self)
 			result = commit_output(
 				state, output, retire_as=None,
 			)
 			result.source_window = stage.output_window(state.source_window)
-			result.artifacts["fused_layout_transition"] = {
-				"from": input_layout.__name__, "to": stage.target_layout.__name__,
-				"pad_x": stage.params.pad_x, "skew_degrees": stage.params.skew_degrees,
-			}
+			result.artifacts.update(artifacts)
 			return result
 
 		if isinstance(stage, HelicalIndexRemapStage):
 			if not stage.params.enabled:
 				return state
-			source_shape = state.working_array.shape
-			shape, shifts, start, stop = stage.output_geometry(
-				source_shape, stage._pitch(state), state.source_window,
-			)
-			output, target = allocate_output(
-				state, shape, data.dtype, role="helical_remap",
-			)
-			if not stage.params.crop_valid:
-				target.fill(stage.params.fill_value)
-			columns = stage._window(state).internal.axis_slice("X")
-			positions = Theta.drange(0, source_shape.Theta, 1).get_iter(IntIter)
-			self.submit_all(run_helical_fill_kernel, (
-				(
-					state.working_array[type(source_shape).point_index(Theta=index, X=columns)],
-					output[type(shape).point_index(Theta=index, X=columns)],
-					int(shifts[index]),
-					start, stop, stage.params.crop_valid,
-				)
-				for index in positions
-			))
-			result = commit_output(
-				state, output, retire_as=None,
-			)
-			result.artifacts["helical_row_shifts"] = shifts
+			geometry = stage.output_geometry(state.working_array.shape, stage._pitch(state), state.source_window)
+			output, _ = allocate_output(state, geometry[0], data.dtype, role="helical_remap")
+			artifacts = stage._fill_output(state, output, self, geometry)
+			result = commit_output(state, output, retire_as=None)
+			result.artifacts.update(artifacts)
 			return result
 
 		return stage.run(state)
