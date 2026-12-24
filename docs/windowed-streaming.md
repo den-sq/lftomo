@@ -32,12 +32,19 @@ to start along Theta; Stages that require complete projection angles still
 return to Y. Theta windows contain the complete selected detector height and
 width plus the phase filter's source context.
 
-Paganin with an alpha or slope and BAC each request three decay lengths
-at each end of Y and X, rounded up to whole pixels. Multimaterial supplies
-neither alpha nor slope and keeps the geometric Fresnel count. Each Stage
-rounds the padded length up with `next_fast_len` and puts any odd extra sample
-after the window. A row selection is an output region of interest, so its
-context includes neighboring detector rows. Emitted windows retain requested
+`phase.paganin_filter`, `phase.paganin` and `phase.paganin_phase_absorption`
+accept a positive, finite `pad_decay_lengths` in their Stage parameters.
+The default is 4. For example, `params: {alpha: 1, pad_decay_lengths: 3.5}`
+requests 3.5 decay lengths on each side of Y and X. For alpha or slope,
+the Stage rounds the requested distance up to whole pixels per side,
+then rounds the full padded length up with `next_fast_len`. Any odd extra
+sample goes after the window. There is no geometric minimum.
+
+BAC uses three decay lengths. Multimaterial supplies neither alpha nor
+slope and keeps the geometric Fresnel count. Both retain FFT rounding.
+
+A row selection is an output region of interest, so its context includes
+neighboring detector rows. Emitted windows retain requested
 Y/X padding. Reads copy the nearest detector row and column outside the scan,
 including corners. Finite padding can change phase results near window
 boundaries compared with a full-height transform. Internal numerical FFT

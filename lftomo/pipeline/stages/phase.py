@@ -37,16 +37,19 @@ from .read import _fill_generated_edges, _read_window
 
 @dataclass(frozen=True)
 class PaganinPadRequirement(PadRequirement):
-	"""Three decay lengths per side, or Fresnel padding without alpha or slope."""
+	"""Four decay lengths per side by default, or Fresnel padding without alpha or slope."""
 
 	alpha: float | None = None
 	slope: float | None = None
 	phase_fft_passes: int = 1
+	pad_decay_lengths: float = 4.0
 
 	def __post_init__(self):
 		super().__post_init__()
 		if self.phase_fft_passes < 1:
 			raise ValueError("phase FFT passes must be positive")
+		if not 0 < self.pad_decay_lengths < np.inf:
+			raise ValueError("pad_decay_lengths must be positive and finite")
 
 	def resolve(self, scan, input_shape, *, physical_shape=None):
 		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
@@ -54,7 +57,7 @@ class PaganinPadRequirement(PadRequirement):
 		fresnel = np.pi * wavelength * float(scan.ssd_cm) / (float(scan.pixel_size_um) * 1e-4) ** 2
 		alpha = self.alpha if self.slope is None else 4 * np.pi * self.slope / (wavelength * 1e-2)
 		needed = int(np.ceil(fresnel)) if alpha is None else 2 * int(
-			np.ceil(3 * np.sqrt(alpha * fresnel) / (2 * np.pi))
+			np.ceil(self.pad_decay_lengths * np.sqrt(alpha * fresnel) / (2 * np.pi))
 		)
 		length = input_shape + self.future_pad[0] + self.future_pad[1]
 		added = ProjOrder(0, *(
@@ -305,6 +308,11 @@ def _phase_filter_request(shape, scan, alpha):
 	)
 
 
+class _PaganinParams(StageParams):
+	alpha: float = Field(default=0.06, gt=0)
+	pad_decay_lengths: float = Field(default=PaganinPadRequirement.pad_decay_lengths, gt=0, allow_inf_nan=False)
+
+
 class PaganinFilterStage(ProjectionStage):
 	"""Apply only Paganin's transmission-preserving Fourier filter."""
 
@@ -322,8 +330,7 @@ class PaganinFilterStage(ProjectionStage):
 		required_pad=PaganinPadRequirement(),
 	)
 
-	class Params(StageParams):
-		alpha: float = Field(default=0.06, gt=0)
+	class Params(_PaganinParams):
 		enabled: bool = True
 		slope: float | None = Field(default=None, gt=0)
 		material_alpha: float = 0.0
@@ -341,14 +348,10 @@ class PaganinFilterStage(ProjectionStage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		if params.enabled:
-			required_pad = (
-				PaganinPadRequirement(slope=params.slope) if params.slope is not None
-				else PaganinPadRequirement(alpha=params.alpha)
-			)
-			return replace(
-				cls.contract,
-				required_pad=required_pad,
-			)
+			return replace(cls.contract, required_pad=PaganinPadRequirement(
+				alpha=params.alpha if params.slope is None else None, slope=params.slope,
+				pad_decay_lengths=params.pad_decay_lengths,
+			))
 		return replace(
 			cls.contract,
 			mutates_input=False,
@@ -522,13 +525,14 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 		PaganinFilterStage.contract, produces_domain=DataDomain.ATTENUATION,
 	)
 
-	class Params(StageParams):
-		alpha: float = Field(default=0.06, gt=0)
+	class Params(_PaganinParams):
 		epsilon: float | None = 1e-8
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		return replace(cls.contract, required_pad=PaganinPadRequirement(alpha=params.alpha))
+		return replace(cls.contract, required_pad=PaganinPadRequirement(
+			alpha=params.alpha, pad_decay_lengths=params.pad_decay_lengths,
+		))
 
 	def artifact_requests(self, input_spec):
 		shape = self._window(input_spec, read=True).internal.shape
