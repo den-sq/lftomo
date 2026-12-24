@@ -34,7 +34,6 @@ from lftomo.pipeline.stages import (
 	ZingerFilterStage,
 	create_stage,
 )
-from lftomo.prep.phase import _phase_pad, _wavelength
 from lftomo.runner import run_reconstruction
 from lftomo.util.converter import CONVERTER
 from lftomo.util.shapes import ProjOrder, Theta, X, Y
@@ -114,7 +113,8 @@ def test_stage_padding_chain_preserves_each_predecessors_output(rows):
 				window.pad_before.Y == dataset.pad_before.Y and window.pad_after.Y == dataset.pad_after.Y
 				and window.shape.Y == rows
 			):
-				assert reads.shape.Y == writes.shape.Y + 2 * _phase_pad(writes.shape.Y, 1e-4, 10, 20)
+				# At alpha 0.06, 4L rounds up to one row per side.
+				assert reads.shape.Y == next_fast_len(writes.shape.Y + 2)
 				interior += 1
 			previous = writes
 		assert writes.index == window.index
@@ -164,14 +164,38 @@ def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog):
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=8),
 	)
-	assert dataset.pad_before.Y == _phase_pad(8, 1e-4, 10, 20)
-	assert dataset.pad_after.Y == _phase_pad(8, 1e-4, 10, 20)
+	assert dataset.pad_before.Y == dataset.pad_after.Y == 1
 	assert "phase.paganin_filter" in caplog.text
 	assert "whole-volume equivalence" in caplog.text
 
 
+@pytest.mark.parametrize("algorithm, material", [
+	("paganin_filter", {"alpha": 1}),
+	("paganin", {"slope": 4.933174294500976e-12}),  # Equivalent to alpha 1 at 20 keV.
+	("paganin_phase_absorption", {"alpha": 1}),
+])
+@pytest.mark.parametrize("override, before, after", [
+	({}, ProjOrder(0, 5, 5), ProjOrder(0, 6, 5)),
+	({"pad_decay_lengths": 3}, ProjOrder(0, 4, 4), ProjOrder(0, 4, 4)),
+	({"pad_decay_lengths": 4.5}, ProjOrder(0, 6, 6), ProjOrder(0, 6, 6)),
+])
+def test_paganin_padding_at_aaa588_geometry(algorithm, material, override, before, after):
+	# L = 1.175 pixels. At 4L the padded height of 26 rounds to 27, and width 42 is fast.
+	scan = _scan(rows=64, columns=32)
+	scan.geometry.pixel_size_um, scan.geometry.ssd_cm = 0.5, 7
+	stage = create_stage(StageConfig(kind="phase", algorithm=algorithm, params=material | override))
+	dataset = resolve_streaming_plan([stage], scan, WindowConfig(rows=16))
+	assert (dataset.pad_before, dataset.pad_after) == (before, after)
+
+
+@pytest.mark.parametrize("count", [0, -1, np.inf, np.nan])
+def test_paganin_rejects_invalid_padding_counts(count):
+	with pytest.raises(ValueError, match="pad_decay_lengths"):
+		StageConfig(kind="phase", algorithm="paganin_filter", params={"pad_decay_lengths": count})
+
+
 @pytest.mark.parametrize("rows", [154, 155, 256, 471, 472, 2160])
-def test_phase_pad_covers_the_fresnel_width_for_every_window_height(rows):
+def test_phase_pad_rounds_default_decay_lengths_for_each_window_height(rows):
 	pixel_um, ssd_cm, energy = 0.637, 8.1795, 20
 	scan = Scan(
 		energy_keV=energy, pixel_size_um=pixel_um, ssd_cm=ssd_cm,
@@ -180,13 +204,13 @@ def test_phase_pad_covers_the_fresnel_width_for_every_window_height(rows):
 		acquisition=Acquisition(n_projections=4, rotation_end_deg=180),
 		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 	)
-	fresnel = np.ceil(np.pi * _wavelength(energy) * ssd_cm / (pixel_um * 1e-4) ** 2)
 
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=rows),
 	)
 
-	added = next_fast_len(rows + int(fresnel)) - rows
+	# At this geometry and alpha 0.06, 4L is 0.98 pixels per side.
+	added = next_fast_len(rows + 2) - rows
 	assert dataset.pad_before.Y == added // 2
 	assert dataset.pad_after.Y == added - added // 2
 

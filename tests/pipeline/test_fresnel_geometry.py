@@ -65,10 +65,10 @@ def owner_phase_scan():
 
 
 @pytest.mark.parametrize(("requirement", "expected"), [
-	(phase.PaganinPadRequirement(alpha=0.06), ((20, 20), (20, 20), (20, 20), (32, 33))),
-	(phase.PaganinPadRequirement(alpha=45), ((21, 22), (22, 22), (22, 23), (32, 33))),
-	(phase.PaganinPadRequirement(alpha=50), ((22, 23), (22, 22), (22, 23), (32, 33))),
-	(phase.PaganinPadRequirement(alpha=200), ((44, 44), (44, 45), (45, 45), (43, 43))),
+	(phase.PaganinPadRequirement(alpha=0.06), ((1, 2), (1, 1), (9, 9), (16, 16))),
+	(phase.PaganinPadRequirement(alpha=45), ((28, 28), (27, 27), (40, 40), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=50), ((29, 29), (29, 30), (40, 40), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=200), ((57, 58), (58, 58), (72, 72), (64, 64))),
 	(phase.BacPadRequirement(alpha=1.6), ((4, 4), (3, 3), (9, 9), (16, 16))),
 ])
 def test_phase_padding_matches_owner_scan_table(owner_phase_scan, requirement, expected):
@@ -82,8 +82,8 @@ def test_slope_in_metres_has_the_same_padding_as_its_equivalent_alpha(owner_phas
 	# At 20 keV this slope in metres is alpha 50, including the cm-to-m conversion.
 	requirement = phase.PaganinPadRequirement(slope=2.466587147250488e-10)
 	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 32, 2560))
-	assert before == ProjOrder(0, 22, 32)
-	assert after == ProjOrder(0, 23, 33)
+	assert before == ProjOrder(0, 29, 32)
+	assert after == ProjOrder(0, 29, 33)
 	assert (before, after) == phase.PaganinPadRequirement(alpha=50).resolve(
 		owner_phase_scan, ProjOrder(3, 32, 2560),
 	)
@@ -93,9 +93,9 @@ def test_phase_padding_uses_the_future_write_extent_on_both_axes(owner_phase_sca
 	requirement = phase.PaganinPadRequirement(
 		alpha=0.06, future_pad=(ProjOrder(0, 10, 5), ProjOrder(0, 10, 15)),
 	)
-	# Both axes write 52 samples; geometry adds 40 and rounds the transform to 96.
+	# Both axes write 52 samples. Four decay lengths add one per side, and 54 is fast.
 	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 32, 32))
-	assert before == after == ProjOrder(0, 22, 22)
+	assert before == after == ProjOrder(0, 1, 1)
 
 
 def test_multimaterial_passes_keep_the_odd_added_sample_after(owner_phase_scan):
@@ -111,7 +111,7 @@ def test_zinger_then_paganin_keeps_the_owner_example_row_padding(owner_phase_sca
 		[ZingerFilterStage(), PaganinFilterStage(alpha=0.06)],
 		owner_phase_scan, WindowConfig(rows=32),
 	)
-	assert dataset.pad_before.Y == dataset.pad_after.Y == 21
+	assert (dataset.pad_before.Y, dataset.pad_after.Y) == (2, 3)
 
 
 def test_native_geometry_change_invalidates_the_prepared_phase_filter():
