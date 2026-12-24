@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
+from itertools import groupby
 from typing import Any
 
-import numpy as np
-
-from lftomo.pipeline.core import BufferSpec, Stage, collect_bounded_work
+from lftomo.pipeline.core import (
+	ArtifactRequest, BufferSpec, OutputRequest, Stage, _StageInput, collect_bounded_work,
+)
 from lftomo.pipeline.dispatch import dispatch_for_stage
 from lftomo.pipeline.domains import DataDomain
-from lftomo.storage import select_buffer_alias
-from lftomo.util.shapes import ImgSlice, ProjOrder, ReconOrder, SinoOrder
-from lftomo.util.window import TomoDataSet, TomoWindow
+from lftomo.storage import _RETENTION_PIN, select_buffer_alias
 
 
 class MaterializationKind(Enum):
@@ -69,10 +68,32 @@ class PlanStep:
 	materializations: tuple[Materialization, ...] = ()
 	warnings: tuple[str, ...] = ()
 	input_buffer: BufferSpec | None = None
-	output_buffer: BufferSpec | None = None
-	allocation_buffer: BufferSpec | None = None
-	output_role: str | None = None
-	retires_role: str | None = None
+	output_request: OutputRequest | None = None
+	artifact_requests: tuple[ArtifactRequest, ...] = ()
+
+	@property
+	def output_buffer(self):
+		return self.input_buffer if self.output_request is None else self.output_request.buffer_spec
+
+	@property
+	def allocation_buffer(self):
+		return self.output_buffer if self.output_request is None else self.output_request._physical_spec
+
+	@property
+	def output_role(self):
+		return None if self.output_request is None else self.output_request.role
+
+	@property
+	def retires_role(self):
+		if self.output_request is None or self.input_buffer is None:
+			return None
+		return self.output_request.retire_input_as or "current"
+
+
+def _artifact_keys(steps):
+	return tuple(dict.fromkeys(
+		request.artifact_key for step in steps for request in step.artifact_requests
+	))
 
 
 @dataclass(frozen=True)
@@ -103,6 +124,11 @@ class BufferScheduleEvent:
 	reuse_from: tuple[str, ...] = ()
 	alias_from: str | None = None
 	external_pins: tuple[str, ...] = ()
+	_retire_as: str | None = None
+	_artifact_key: str | None = None
+	# A sweep that keeps the read's rows (#180) holds this allocation's segment
+	# between windows under this key, and the next read takes it back.
+	_kept: str | None = None
 
 
 @dataclass(frozen=True)
@@ -150,20 +176,56 @@ def reserve_streaming_buffers(
 		prepass_stops = (None,) * len(plans)
 	if len(prepass_stops) != len(plans):
 		raise ValueError("prepass_stops must contain one optional stop per plan")
+	sweeps = (
+		_window_runs(plan, count, stop)
+		for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True)
+	)
+	return _replay_sweeps(plans, sweeps, storage)
+
+
+def _replay_sweeps(plans, sweeps, storage=None):
 	replay = _ScheduleReplay(plans)
 	reserve = getattr(storage, "reserve", None)
 	if reserve is not None:
 		for role, capacity in replay.capacities.items():
 			reserve(role, capacity)
-	for plan, count, stop in zip(plans, window_counts, prepass_stops, strict=True):
-		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count)
+	for runs in sweeps:
+		replay.sweep(runs)
 	return replay.total
 
 
-def _prepass(plan: PipelinePlan, stop: int | None) -> tuple[BufferScheduleEvent, ...]:
+def _window_runs(plan, count, stop, declarations=None):
+	"""Group consecutive windows with the same build events for overlap replay.
+
+	A center prepass hands its artifacts to the main pipeline, which in turn
+	hands them to the next window. Only a changed signature needs a new buffer.
+	In a sweep that keeps the read's rows (#180), each read's raw buffer stays
+	live until the next read takes it.
+	"""
+	schedule = plan.allocation_schedule
+	prefix = tuple(e for e in schedule if stop is not None and e.stage_index < stop)
+	if declarations is None:
+		return ((count, prefix, schedule),)
+
+	signatures = {}
+
+	def builds(events, requests):
+		for event in events:
+			if event._artifact_key is not None:
+				key = event._artifact_key
+				request = requests[event.stage_index, key]
+				if request._matches(signatures.get(key)):
+					continue
+				signatures[key] = request.signature
+			yield event
+
+	def windows():
+		for requests in declarations:
+			yield tuple(builds(prefix, requests)), tuple(builds(schedule, requests))
+
 	return tuple(
-		event for event in plan.allocation_schedule
-		if stop is not None and event.stage_index < stop
+		(sum(1 for _ in group), prepass, main)
+		for (prepass, main), group in groupby(windows())
 	)
 
 
@@ -226,10 +288,11 @@ class _ScheduleReplay:
 		replay.windows = {slot: dict(live) for slot, live in self.windows.items()}
 		return replay
 
-	def retire(self, live: dict[str, str], role: str) -> None:
+	def retire(self, live: dict[str, str], role: str, retire_as: str | None = None) -> None:
 		selected = live.pop(role, None)
 		if selected is None or any(selected in window.values() for window in self.windows.values()):
 			return
+		role = retire_as or role
 		if role not in self.reusable:
 			self.spent += self.physical.pop(selected)
 			return
@@ -237,32 +300,48 @@ class _ScheduleReplay:
 		if selected not in candidates:
 			candidates.append(selected)
 
+	def _allocate(self, live, role, size, reuse_from, alias_from, proof, pins, artifact_key=None, kept=None):
+		held = None if kept is None else self.windows.get(f"kept:{kept}", {}).pop(role, None)
+		selected, alias = select_buffer_alias(
+			size, self.retired, reuse_from,
+			capacity=self.physical.__getitem__, pinned=lambda key: key in pins,
+			alias_from=held if held is not None else live.get(alias_from),
+			proof=_RETENTION_PIN if held is not None else proof,
+		)
+		if selected is None:
+			created = self.created[role] = self.created.get(role, 0) + 1
+			selected = role if created == 1 else f"{role}:{created}"
+			self.physical[selected] = max(size, self.capacities.get(role, 0))
+		else:
+			for candidates in self.retired.values():
+				if selected in candidates:
+					candidates.remove(selected)
+		if artifact_key is not None:
+			# run_artifact replaces by key, even when several keys share a
+			# reuse role. A replacement is built before its predecessor retires.
+			live = self.windows.setdefault(f"artifact:{artifact_key}", {})
+			for previous in tuple(live):
+				self.retire(live, previous)
+		else:
+			self.retire(live, role)
+		live[role] = selected
+		if kept is not None:
+			# Held in its own slot, the segment outlives the window and no other role reuses it.
+			self.windows.setdefault(f"kept:{kept}", {})[role] = selected
+		return selected, alias
+
 	def apply(self, slot: str, events: tuple[BufferScheduleEvent, ...]) -> None:
-		live = self.windows.setdefault(slot, {})
+		window = self.windows.setdefault(slot, {})
 		for event in events:
 			if event.action is BufferAction.RETIRE:
-				self.retire(live, event.role)
+				self.retire(window, event.role, event._retire_as)
 				continue
 			if event.action not in (BufferAction.ALLOCATE, BufferAction.ALIAS):
 				continue
-			selected, _proof = select_buffer_alias(
-				event.bytes, self.retired, event.reuse_from,
-				capacity=self.physical.__getitem__,
-				pinned=lambda key: key in event.external_pins,
-				alias_from=live.get(event.alias_from), proof=event.proof,
+			self._allocate(
+				window, event.role, event.bytes, event.reuse_from, event.alias_from,
+				event.proof, event.external_pins, event._artifact_key, event._kept,
 			)
-			if selected is None:
-				created = self.created[event.role] = self.created.get(event.role, 0) + 1
-				selected = event.role if created == 1 else f"{event.role}:{created}"
-				self.physical[selected] = max(event.bytes, self.capacities[event.role])
-			else:
-				for candidates in self.retired.values():
-					while selected in candidates:
-						candidates.remove(selected)
-			# Producer artifacts replace their previous handle only after the
-			# new allocation succeeds, so both must fit during the handoff.
-			self.retire(live, event.role)
-			live[event.role] = selected
 
 	def close(self, slot: str) -> None:
 		live = self.windows.get(slot, {})
@@ -270,7 +349,7 @@ class _ScheduleReplay:
 			self.retire(live, role)
 		self.windows.pop(slot, None)
 
-	def sweep(self, schedule, prepass, count: int, *, ahead: bool = False) -> None:
+	def sweep(self, runs, *, ahead: bool = False) -> None:
 		"""Replay windows one at a time, retiring each before the next starts.
 
 		With ``ahead``, the runner reads each next window before this one
@@ -278,23 +357,31 @@ class _ScheduleReplay:
 		"""
 
 		if ahead:
-			if prepass:
+			if any(prepass for _, prepass, _ in runs):
 				raise ValueError("a sweep with a center prepass does not read ahead")
-			read = tuple(event for event in schedule if event.stage_index < 1)
-			rest = tuple(event for event in schedule if event.stage_index >= 1)
-			self.apply("window", read)
-			for index in range(count):
-				if index + 1 < count:
-					self.apply("ahead", read)
-				self.apply("window", rest)
+			windows = [schedule for count, _, schedule in runs for _ in range(count)]
+
+			def read(schedule):
+				return tuple(event for event in schedule if event.stage_index < 1)
+
+			if windows:
+				self.apply("window", read(windows[0]))
+			for index, schedule in enumerate(windows):
+				if index + 1 < len(windows):
+					self.apply("ahead", read(windows[index + 1]))
+				self.apply("window", tuple(event for event in schedule if event.stage_index >= 1))
 				self.close("window")
 				self.windows["window"] = self.windows.pop("ahead", {})
-			self.windows.pop("window")
-			return
-		for _ in range(count):
-			for events in (prepass, schedule) if prepass else (schedule,):
-				self.apply("window", events)
-				self.close("window")
+			self.windows.pop("window", None)
+		else:
+			for count, prepass, schedule in runs:
+				for _ in range(count):
+					for events in (prepass, schedule) if prepass else (schedule,):
+						self.apply("window", events)
+						self.close("window")
+		# Only the segment's persistent artifacts and kept rows remain after the final window.
+		for slot in tuple(self.windows):
+			self.close(slot)
 
 
 def _keep(states: dict[tuple, _ScheduleReplay], state: _ScheduleReplay) -> None:
@@ -337,8 +424,7 @@ def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleRe
 
 
 def _overlapped_streaming_peak(
-	plans: tuple[PipelinePlan, ...] | list[PipelinePlan], *, window_counts: tuple[int, ...],
-	prepass_stops: tuple[int | None, ...], phase: tuple[int, bool] | None, reads_ahead: tuple[bool, ...],
+	plans, sweeps, *, phase: tuple[int, bool] | None, reads_ahead: tuple[bool, ...] = (),
 ) -> int:
 	"""Shared-memory peak of directional sweeps whose windows overlap.
 
@@ -355,24 +441,38 @@ def _overlapped_streaming_peak(
 	phase does not read ahead.
 	"""
 
+	reads_ahead = tuple(reads_ahead) or (False,) * len(sweeps)
+	sequential = len(sweeps) - (phase is not None)
 	replay = _ScheduleReplay(plans)
-	sequential = len(plans) - (phase is not None)
-	for plan, count, stop, ahead in zip(
-		plans[:sequential], window_counts, prepass_stops, reads_ahead[:sequential],
-	):
-		replay.sweep(plan.allocation_schedule, _prepass(plan, stop), count, ahead=ahead)
+	for runs, ahead in zip(sweeps[:sequential], reads_ahead[:sequential], strict=True):
+		replay.sweep(runs, ahead=ahead)
 	if phase is None:
 		return replay.total
 	start, fused = phase
-	schedule = plans[-1].allocation_schedule
-	main = [
-		*(("held", event) for event in _prepass(plans[-1], prepass_stops[-1])), ("held", None),
-		*(("window", event) for event in schedule if event.stage_index < start),
-	]
-	thread = [("running", event) for event in schedule if event.stage_index >= start]
-	moves = {"running": "writing", "window": "running"} if fused else {"window": "running"}
 	states = {replay.key(): replay}
-	count, index, seen = window_counts[-1], 0, {}
+	thread, done = None, 0
+	for count, prepass, schedule in sweeps[-1]:
+		main = [
+			*(("held", event) for event in prepass), ("held", None),
+			*(("window", event) for event in schedule if event.stage_index < start),
+		]
+		current = [("running", event) for event in schedule if event.stage_index >= start]
+		states = _overlap_run(states, count, main, thread, current, fused=fused, done=done)
+		thread, done = current, done + count
+	# The last reconstruction, while the window before it may still be written.
+	states = _interleavings(states, [("writing", None)] if fused and done >= 2 else [], thread)
+	return max(state.total for state in _advance(states, ("running", None)).values())
+
+
+def _overlap_run(states, count, main, thread, current, *, fused=False, done=0):
+	"""Skip repeated states only while the same allocations are requested.
+
+	``done`` windows of the sweep ran before this run. After a fused span the
+	previous window moves from ``running`` to ``writing`` and is retired after
+	the main thread's events of the window after next.
+	"""
+	moves = {"running": "writing", "window": "running"} if fused else {"window": "running"}
+	index, seen = 0, {}
 	while index < count:
 		if index >= 2:
 			# From the third window on, each window maps the states alike. Once
@@ -391,297 +491,163 @@ def _overlapped_streaming_peak(
 		# Window N's gather and filters race window N-1's reconstruction thread;
 		# after them, the runner retires N-2 while N-1 may still reconstruct
 		# (fused), or N-1 once its thread has ended.
-		steps = main + ([("writing", None)] if fused and index >= 2 else [])
-		states = _interleavings(states, steps, thread if index else [])
-		if not fused and index:
+		steps = main + ([("writing", None)] if fused and done + index >= 2 else [])
+		states = _interleavings(states, steps, thread or [])
+		if thread is not None and not fused:
 			states = _advance(states, ("running", None))
+		thread = current
 		moved: dict[tuple, _ScheduleReplay] = {}
 		for state in states.values():
 			state.windows = {moves.get(slot, slot): live for slot, live in state.windows.items()}
 			_keep(moved, state)
 		states = moved
 		index += 1
-	# The last reconstruction, while the window before it may still be written.
-	states = _interleavings(states, [("writing", None)] if fused and count >= 2 else [], thread)
-	return max(state.total for state in _advance(states, ("running", None)).values())
+	return states
 
 
-def _nbytes(spec: BufferSpec | None) -> int:
-	if spec is None:
-		return 0
-	return spec.shape.nbytes(spec.dtype)
+def _intermediate_request(spec: BufferSpec) -> OutputRequest:
+	"""The runner reloads a directional intermediate as the next sweep's input."""
 
-
-def _read_spec(
-	stage: Stage,
-	scan: Any,
-	dataset: TomoDataSet,
-	source_window: TomoWindow,
-) -> BufferSpec | None:
-	window = source_window.with_pad()
-	layout = stage.contract.output_layout(ProjOrder)
-	shape = window.frange.length.to(layout)
-	from lftomo.pipeline.stages.read import read_output_dtype
-
-	return BufferSpec(shape, read_output_dtype(stage, window))
-
-
-def stage_output_spec(
-	stage: Stage,
-	input_spec: BufferSpec | None,
-	scan: Any,
-	*,
-	dataset: TomoDataSet,
-	source_window: TomoWindow,
-) -> BufferSpec | None:
-	"""Resolve the concrete BufferSpec transition for one known Stage."""
-
-	if stage.name.startswith("read."):
-		return _read_spec(stage, scan, dataset, source_window)
-	if input_spec is None:
-		return None
-	shape = input_spec.shape
-	layout = stage.contract.output_layout(input_spec.layout)
-	dtype = input_spec.dtype
-	if stage.name.startswith("normalize.") or stage.name == "weighted-normalize":
-		dtype = np.dtype(source_window.internal.dtype)
-	elif stage.name == "layout.convert":
-		shape = shape.to(layout)
-	elif stage.name == "geometry.affine_skew_movement" and getattr(stage, "target_layout", None) is not None:
-		shape = stage.output_shape(shape)
-	elif stage.name == "helical_correct.index_remap" and getattr(stage.params, "enabled", True):
-		pitch = stage.params.pitch_px_per_projection
-		if pitch is None and scan.helical.pitch_um_per_projection is not None:
-			pitch = scan.helical.pitch_um_per_projection / scan.pixel_size_um
-		if pitch is not None:
-			shape, _shifts, _start, _stop = stage.output_geometry(
-				shape, pitch, source_window,
-			)
-	elif stage.name.startswith("recon."):
-		geometry = getattr(stage, "output_geometry", None)
-		shape = (
-			ReconOrder.of(shape) if geometry is None
-			else geometry(shape, source_window)[1]
-		)
-		dtype = np.dtype(np.float32)
-	elif stage.name.startswith("super_resolve."):
-		dtype = np.dtype(np.float32)
-	return BufferSpec(shape, dtype)
-
-
-def stage_allocation_spec(
-	stage: Stage, input_spec: BufferSpec | None, output_spec: BufferSpec | None,
-	*, source_window: TomoWindow,
-) -> BufferSpec | None:
-	"""Return the physical allocation spec when the published output is a view."""
-
-	if input_spec is None or output_spec is None or not stage.name.startswith("recon."):
-		return output_spec
-	geometry = getattr(stage, "output_geometry", None)
-	shape = (
-		ReconOrder.of(input_spec.shape) if geometry is None
-		else geometry(input_spec.shape, source_window)[0]
+	return OutputRequest(
+		buffer_spec=spec, role="raw_staging", reuse_from=("raw_staging", "normalized", "reconstruction"),
 	)
-	return BufferSpec(shape, np.dtype(np.float32))
-
-
-def _transition_role(stage: Stage) -> tuple[str | None, str | None]:
-	if stage.name.startswith("read."):
-		return "raw_staging", None
-	if stage.name.startswith("normalize.") or stage.name == "weighted-normalize":
-		return "normalized", "raw_staging"
-	if stage.name == "layout.convert":
-		return "layout_converted", "current"
-	if stage.name == "geometry.affine_skew_movement" and getattr(stage, "target_layout", None) is not None:
-		return "fused_geometry", "current"
-	if stage.name == "helical_correct.index_remap" and getattr(stage.params, "enabled", True):
-		return "helical_remap", "current"
-	if stage.name.startswith("recon."):
-		return "reconstruction", "current"
-	if stage.name.startswith("super_resolve."):
-		return "super_resolution", "current"
-	return None, None
 
 
 def build_allocation_schedule(
-	steps: tuple[PlanStep, ...], stages: tuple[Stage, ...] | list[Stage], scan: Any, *,
+	steps: tuple[PlanStep, ...], stages: tuple[Stage, ...] | list[Stage],
+	inputs: list[_StageInput | None], *,
 	enable_aliasing: bool = True, enable_engine_aliasing: bool = True,
 	external_pins: tuple[str, ...] = (),
 	segments: tuple[PlanSegment, ...] = (),
 	initial_buffer: BufferSpec | None = None,
 	workers: int = 1,
 ) -> tuple[BufferScheduleEvent, ...]:
-	"""Build the named physical-buffer schedule required for execution.
-
-	Per-worker bounded work is one slot per worker under one shared role, so
-	the role is planned at its largest per-slot size times ``workers``.
-	"""
-
-	from lftomo.pipeline.execution import _PER_WORKER_ROLE
+	"""Schedule Stage declarations with the same physical selection as streaming replay."""
 
 	events: list[BufferScheduleEvent] = []
-	physical: dict[str, int] = {}
-	live: dict[str, str] = {}
-	retired: dict[str, list[str]] = {}
-	current_role: str | None = None
-	bounded_segments = {
-		segment.start: segment for segment in segments
-		if segment.kind is ExecutionKind.BOUNDED_SINOGRAM
-	}
-	bounded_steps = {
-		index for segment in bounded_segments.values()
-		for index in range(segment.start, segment.stop)
-	}
-	device_steps = {
-		index for segment in segments if segment.kind is ExecutionKind.CUDA_SINOGRAM
-		for index in range(segment.start, segment.stop)
-	}
-	requests = ()
-	work_stop = 0
+	replay = _ScheduleReplay(())
+	live = replay.windows.setdefault("window", {})
+	current_role = None
 
-	def publish(index: int, action: BufferAction, role: str, size: int,
-			physical_role: str, proof: str | None = None, *,
-			reuse_from: tuple[str, ...] = (), alias_from: str | None = None):
+	def live_roles():
+		# The window and its retention slot can hold the same segment.
+		bindings = {item for slot in replay.windows.values() for item in slot.items()}
+		return tuple(sorted(role for role, _ in bindings))
+
+	def allocate(index, role, spec, reuse_from, *, alias_input=None, alias_retained=None,
+			proof=None, artifact_key=None):
+		size = spec.shape.nbytes(spec.dtype)
+		if not enable_aliasing:
+			reuse_from = ()
+			alias_retained = None
+		alias_from = current_role if enable_aliasing and enable_engine_aliasing and alias_input else None
+		# Retain all candidates while constructing the schedule. The streaming
+		# replay can then discard roles no later event will reuse.
+		replay.reusable.add(role)
+		selected, alias = replay._allocate(
+			live, role, size, reuse_from, alias_from, alias_input, external_pins, artifact_key, alias_retained,
+		)
+		if alias is not None:
+			proof = "internal_liveness" if alias.startswith("retired:") else alias
 		events.append(BufferScheduleEvent(
-			stage_index=index, action=action, role=role, bytes=size,
-			physical_role=physical_role, proof=proof,
-			live_roles=tuple(sorted(live)),
-			reuse_from=reuse_from if enable_aliasing else (),
-			alias_from=alias_from if enable_aliasing else None,
-			external_pins=external_pins,
+			index, BufferAction.ALLOCATE if alias is None else BufferAction.ALIAS,
+			role, size, selected, proof, live_roles(), reuse_from, alias_from,
+			external_pins, _artifact_key=artifact_key, _kept=alias_retained,
 		))
 
-	def prepare_work(index, work_requests):
-		for request in work_requests:
-			role = _PER_WORKER_ROLE if request.per_worker else request.role
-			size = _nbytes(request.buffer_spec) * (workers if request.per_worker else 1)
-			selected, _alias = select_buffer_alias(
-				size, retired, (role,) if enable_aliasing else (),
-				capacity=physical.__getitem__, pinned=lambda key: key in external_pins,
-			)
-			if selected is None:
-				selected = role
-				suffix = 1
-				while selected in physical:
-					suffix += 1
-					selected = f"{role}:{suffix}"
-				physical[selected] = size
-				action = BufferAction.ALLOCATE
-			else:
-				action = BufferAction.ALIAS
-			live[role] = selected
-			publish(index, action, role, size, selected, "bounded_work_requests", reuse_from=(role,))
+	def retire(index, role, retire_as=None):
+		selected = live[role]
+		size = replay.physical[selected]
+		replay.retire(live, role, retire_as)
+		events.append(BufferScheduleEvent(
+			index, BufferAction.RETIRE, role, size, selected, live_roles=live_roles(),
+			_retire_as=retire_as,
+		))
 
-	def retire_work(index, work_requests):
-		for request in work_requests:
-			role = _PER_WORKER_ROLE if request.per_worker else request.role
-			selected = live.pop(role)
-			retired.setdefault(role, []).append(selected)
-			publish(index, BufferAction.RETIRE, role, physical[selected], selected)
+	def publish(index, request):
+		nonlocal current_role
+		allocate(
+			index, request.role, request._physical_spec,
+			request.reuse_from, alias_input=request.alias_input, alias_retained=request.alias_retained,
+		)
+		if current_role is not None and current_role != request.role:
+			retire(index, current_role, request.retire_input_as)
+		current_role = request.role
+
+	def device_span(start, stop):
+		"""Schedule a CUDA span, whose members work in place on device planes.
+
+		Each member binds its persistent artifacts. A CUDA normalizer at the
+		head allocates its output and stages its flat-field scratch while the
+		raw input is live; a CUDA Gridrec at the end allocates its
+		reconstruction. Device workspaces and page-locked staging are outside
+		shared memory.
+		"""
+		from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
+		from lftomo.pipeline.validation import _cuda_projection_source
+
+		members = [position for position in range(start, stop) if not stages[position].contract.no_op]
+		for position in members:
+			for artifact in steps[position].artifact_requests:
+				allocate(
+					position, artifact.role, artifact.buffer_spec, artifact._reuse_from,
+					proof="artifact_requests", artifact_key=artifact.artifact_key,
+				)
+		head, tail = members[0], members[-1]
+		request = steps[head].output_request
+		if _cuda_projection_source(stages[head]) and request is not None:
+			context = inputs[head]
+			work = () if context is None or steps[head].input_buffer is None else tuple(
+				collect_bounded_work((stages[head],), context._work(read=True))
+			)
+			for item in work:
+				allocate(head, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
+			publish(head, request)
+			for item in work:
+				retire(head, item.role)
+		request = steps[tail].output_request
+		if isinstance(stages[tail], GridrecCudaStage) and request is not None:
+			publish(tail, request)
 
 	if initial_buffer is not None:
-		physical["raw_staging"] = _nbytes(initial_buffer)
-		live["raw_staging"] = "raw_staging"
-		current_role = "raw_staging"
-		publish(
-			-1, BufferAction.ALLOCATE, "raw_staging", _nbytes(initial_buffer), "raw_staging",
-			reuse_from=("raw_staging", "normalized", "reconstruction"),
-		)
+		publish(-1, _intermediate_request(initial_buffer))
 
-	from lftomo.pipeline.stages.phase import _phase_precision
-
-	for step, stage in zip(steps, stages):
-		artifact_specs: list[tuple[str, int]] = []
-		if "flat_fields" in stage.contract.produces_artifacts and step.output_buffer is not None:
-			rows, width = step.output_buffer.shape.Y, step.output_buffer.shape.X
-			artifact_specs.append(("flat_fields", 4 * rows * width * np.dtype(np.float32).itemsize))
-		if "phase_filter" in stage.contract.produces_artifacts and step.output_buffer is not None:
-			shape = step.output_buffer.shape
-			resolve_shape = getattr(stage, "phase_filter_shape", None)
-			filter_shape = resolve_shape(shape) if resolve_shape is not None else ImgSlice(shape.Y, shape.X)
-			precision = _phase_precision(getattr(stage, "params", None))
-			artifact_specs.append(("phase_filter", filter_shape.nbytes(precision)))
-		if "phase_envelope" in stage.contract.managed_artifacts and step.output_buffer is not None:
-			artifact_specs.append(("phase_envelope", step.output_buffer.shape.nbytes(np.float32)))
-		for artifact_role, artifact_bytes in artifact_specs:
-			physical_role = artifact_role
-			suffix = 1
-			while physical_role in physical:
-				suffix += 1
-				physical_role = f"{artifact_role}:{suffix}"
-			physical[physical_role] = artifact_bytes
-			live[artifact_role] = physical_role
-			publish(step.index, BufferAction.ALLOCATE, artifact_role,
-				artifact_bytes, physical_role, "producer_contract", reuse_from=(artifact_role,))
-		# Bounded members share the collector's maximum capacities. Sequential
-		# sinogram dispatch retains its numerical fallback without managed work.
-		if (
-			step.input_buffer is not None and step.index not in device_steps
-			and not stage.name.startswith("read.")
-			and (
-				step.index in bounded_segments or (
-					step.index not in bounded_steps
-					and dispatch_for_stage(stage).kernel != "run_sinogram_chain_kernel"
-				)
-			)
-		):
-			segment = bounded_segments.get(step.index)
-			work_stop = segment.stop if segment is not None else step.index + 1
-			requests = collect_bounded_work(stages[step.index:work_stop], step.input_buffer)
-			prepare_work(step.index, requests)
-		# Scratch stays live until the complete bounded segment has finished.
-		if step.index + 1 == work_stop:
-			retire_work(step.index, requests)
-		role = step.output_role
-		if role is None or step.output_buffer is None:
+	for segment in segments:
+		index, stop = segment.start, segment.stop
+		if segment.kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
+			device_span(index, stop)
 			continue
-		size = _nbytes(step.allocation_buffer or step.output_buffer)
-		selected = None
-		proof = None
-		alias_from = None
-		if enable_aliasing and role == "reconstruction":
-			if (
-				enable_engine_aliasing
-				and any(m.kind is MaterializationKind.TOMOPY_BOUNDARY for m in step.materializations)
-				and current_role == "normalized" and step.input_layout is ProjOrder
-				and current_role not in external_pins
-			):
-				alias_from = current_role
-			selected, alias = select_buffer_alias(
-				size, retired, ("raw_staging",),
-				capacity=physical.__getitem__, pinned=lambda key: key in external_pins,
-				alias_from=live.get(alias_from), proof="tomopy_input_materialization",
+		stage, step = stages[index], steps[index]
+		bounded = segment.kind is ExecutionKind.BOUNDED_SINOGRAM
+		# A source has no input until its output exists. Other out-of-place
+		# Stages keep their input live while filling the prospective output.
+		request = step.output_request
+		source = request is not None and step.input_buffer is None
+		if source:
+			publish(index, request)
+		for artifact in step.artifact_requests:
+			allocate(
+				index, artifact.role, artifact.buffer_spec, artifact._reuse_from,
+				proof="artifact_requests", artifact_key=artifact.artifact_key,
 			)
-			if selected is not None:
-				proof = "internal_liveness" if alias.startswith("retired:") else alias
-		if selected is None:
-			selected = role
-			suffix = 1
-			while selected in physical:
-				suffix += 1
-				selected = f"{role}:{suffix}"
-			physical[selected] = size
-			action = BufferAction.ALLOCATE
-		else:
-			action = BufferAction.ALIAS
-		live[role] = selected
-		reuse_from = {
-			"raw_staging": ("raw_staging", "reconstruction"),
-			"normalized": ("normalized", "reconstruction"),
-			"reconstruction": ("raw_staging", "reconstruction"),
-		}.get(role, ())
-		publish(step.index, action, role, size, selected, proof,
-			reuse_from=reuse_from, alias_from=alias_from)
-		if current_role is not None and step.retires_role is not None:
-			old_physical = live.pop(current_role)
-			retired.setdefault(current_role, []).append(old_physical)
-			publish(step.index, BufferAction.RETIRE, current_role,
-				physical[old_physical], old_physical)
-		current_role = role
-		if stage.name.startswith("read."):
-			# Source Stages prepare their work after the output buffer exists.
-			read_work = collect_bounded_work((stage,), step.output_buffer)
-			prepare_work(step.index, read_work)
-			retire_work(step.index, read_work)
-
+		work = ()
+		context = inputs[index]
+		spec = step.output_buffer if source else step.input_buffer
+		if context is not None and spec is not None and (bounded or (
+			type(stage).bounded_work_requests is not Stage.bounded_work_requests
+			and dispatch_for_stage(stage).kernel != "run_sinogram_chain_kernel"
+		)):
+			if source:
+				context = replace(context, buffer_spec=spec, role=request.role)
+			work_input = context._work(read=not bounded)
+			work = tuple(
+				item._for_dispatch("Y" if bounded else "Theta", workers)
+				for item in collect_bounded_work(stages[index:stop], work_input)
+			)
+			for item in work:
+				allocate(index, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
+		if request is not None and not source:
+			publish(index, request)
+		for item in work:
+			retire(stop - 1, item.role)
 	return tuple(events)

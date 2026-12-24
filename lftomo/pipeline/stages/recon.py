@@ -10,7 +10,7 @@ import numpy as np
 from pydantic import Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
 from lftomo.pipeline.core import (
-	PipelineState,
+	BufferSpec, OutputRequest, PipelineState,
 	ResourceHints,
 	Stage,
 	StageContract,
@@ -174,23 +174,25 @@ class GridrecStage(Stage):
 			slice(output_start, output_stop),
 		)
 
-	def _allocate_reconstruction(
-		self, state: PipelineState, shape: ReconOrder,
-	):
-		current_role = getattr(state.working_array, "role", None)
-		can_alias_input = self.materializes_tomopy_input and state.layout is ProjOrder and current_role == "normalized"
-		return allocate_output(
-			state,
-			shape,
-			np.float32,
-			role="reconstruction",
-			reuse_from=("raw_staging", "reconstruction"),
-			alias_from_current=can_alias_input,
-			proof="tomopy_input_materialization" if can_alias_input else None,
+	def _geometry(self, input_spec):
+		return self.output_geometry(input_spec.shape, input_spec.source_window)
+
+	def output_request(self, input_spec):
+		allocation, output, _, _ = input_spec._geometry
+		# Projection-order normalized input may back the output only where the
+		# Stage materializes TomoPy's input first; a lateral pad copies it in any layout.
+		aliased = (
+			self.materializes_tomopy_input and input_spec.layout is ProjOrder and input_spec.role == "normalized"
+		)
+		return OutputRequest(
+			buffer_spec=BufferSpec(output, np.float32),
+			allocation_spec=BufferSpec(allocation, np.float32) if allocation != output else None,
+			role="reconstruction", reuse_from=("raw_staging", "reconstruction"),
+			alias_input="tomopy_input_materialization" if aliased else None,
 		)
 
 	def _finish_reconstruction(
-		self, state: PipelineState, output, target: np.ndarray, tomopy,
+		self, state: PipelineState, request, output, target: np.ndarray, tomopy,
 		output_x: slice, *, ncore: int | None,
 	) -> PipelineState:
 		if self.params.circle_mask:
@@ -202,9 +204,7 @@ class GridrecStage(Stage):
 				ncore=ncore,
 			)
 		cropped = output[ReconOrder.point_index(X=output_x)]
-		return commit_output(
-			state, cropped, retire_as=None,
-		)
+		return commit_output(state, cropped, request)
 
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
@@ -213,9 +213,9 @@ class GridrecStage(Stage):
 		if data.ndim != 3:
 			raise ValueError("recon.gridrec expects a three-dimensional tomography array")
 		layout = state.layout
-		allocation_shape, _output_shape, input_x, output_x = self.output_geometry(
-			state.working_array.shape, state.source_window,
-		)
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		allocation_shape, _, input_x, output_x = input_spec._geometry
 		data, input_y = self._input_view(state, data, layout, input_x)
 		sinogram_order = layout is SinoOrder
 		angles = self._angles(state, data.shape[layout.axis_of("Theta")])
@@ -224,7 +224,7 @@ class GridrecStage(Stage):
 		pad = self.params.lateral_pad
 		if pad:
 			# The padded sinograms are TomoPy's contiguous working input, so TomoPy does not copy them again.
-			# Projection-order output may alias this input (_allocate_reconstruction), so the copy must be
+			# Projection-order output may alias this input (output_request), so the copy must be
 			# complete before anything writes the output: keep it ahead of the allocation and tomopy.recon.
 			data = np.pad(
 				state.working_array.shape.transposed_view(data, SinoOrder),
@@ -239,7 +239,7 @@ class GridrecStage(Stage):
 			"num_gridx": allocation_shape.Z, "num_gridy": allocation_shape.X}
 		if self.params.filter_parameters is not None:
 			kwargs["filter_par"] = self.params.filter_parameters
-		output, target = self._allocate_reconstruction(state, allocation_shape)
+		output, target = allocate_output(state, request)
 		tomopy.recon(
 			data,
 			angles,
@@ -251,7 +251,7 @@ class GridrecStage(Stage):
 			**kwargs,
 		)
 		return self._finish_reconstruction(
-			state, output, target, tomopy, output_x, ncore=self.params.ncore,
+			state, request, output, target, tomopy, output_x, ncore=self.params.ncore,
 		)
 
 
@@ -295,9 +295,9 @@ class AstraCudaStage(GridrecStage):
 		if data.ndim != 3:
 			raise ValueError(f"{self.name} expects a three-dimensional tomography array")
 		layout = state.layout
-		allocation_shape, _output_shape, input_x, output_x = self.output_geometry(
-			state.working_array.shape, state.source_window,
-		)
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		_, _, input_x, output_x = input_spec._geometry
 		data, input_y = self._input_view(state, data, layout, input_x)
 		sinogram_order = layout is SinoOrder
 		angles = self._angles(state, data.shape[layout.axis_of("Theta")])
@@ -315,7 +315,7 @@ class AstraCudaStage(GridrecStage):
 		kwargs = {"filter_name": self.params.filter_name}
 		if self.params.filter_parameters is not None:
 			kwargs["filter_par"] = self.params.filter_parameters
-		output, target = self._allocate_reconstruction(state, allocation_shape)
+		output, target = allocate_output(state, request)
 		tomopy.recon(
 			data,
 			angles,
@@ -328,7 +328,7 @@ class AstraCudaStage(GridrecStage):
 			**kwargs,
 		)
 		return self._finish_reconstruction(
-			state, output, target, tomopy, output_x, ncore=1,
+			state, request, output, target, tomopy, output_x, ncore=1,
 		)
 
 

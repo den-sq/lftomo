@@ -7,7 +7,7 @@ from typing import Literal
 import numpy as np
 from pydantic import Field, model_validator
 
-from lftomo.pipeline.core import ResourceHints, RuntimeRequirement, StageParams, commit_output
+from lftomo.pipeline.core import ResourceHints, RuntimeRequirement, StageParams, allocate_output, commit_output
 from lftomo.storage import StorageBackend
 from lftomo.util.log import LOG, log
 from lftomo.util.shapes import ProjOrder, ReconOrder
@@ -57,8 +57,9 @@ class _PairReconstruction:
 		from lftomo.pipeline.execution import _PinnedDownloads
 
 		self.stage = stage
-		allocation, _, self.input_x, self.output_x = stage.output_geometry(
-			state.working_array.shape, state.source_window)
+		input_spec = stage._input(state)
+		self.request = stage.output_request(input_spec)
+		allocation, _, self.input_x, self.output_x = input_spec._geometry
 		data, input_y = stage._input_view(state, np.asarray(state.working_array), state.layout, self.input_x)
 		self.projections = state.working_array.shape.transposed_view(data, ProjOrder)
 		angles = stage._angles(state, self.projections.shape[0])
@@ -73,7 +74,7 @@ class _PairReconstruction:
 			f"legacy_gain {plan.legacy}{', plan built' if self.built else ', plan reused'}", log_level=LOG.INFO, out=sys.stderr)
 		# The frame offsets live on the device, so no pair waits on their upload.
 		self.xs, self.ys = (cupy.asarray(offsets) for offsets in plan.tomopy_xy(allocation.Z, allocation.X))
-		self.output, self.target = stage._allocate_reconstruction(state, allocation)
+		self.output, self.target = allocate_output(state, self.request)
 		storage = state.storage if state.storage is not None else StorageBackend
 		# One pair's input rows as the engine's (Theta, rows, X) band; it pads their edges as it reads them.
 		self.pair = ProjOrder(Theta=len(angles), Y=min(2, allocation.Y), X=allocation.X)
@@ -137,7 +138,7 @@ class _PairReconstruction:
 
 	def finish(self, state):
 		self.downloads.drain()
-		return commit_output(state, self.output[ReconOrder.point_index(X=self.output_x)], retire_as=None)
+		return commit_output(state, self.output[ReconOrder.point_index(X=self.output_x)], self.request)
 
 
 _GRIDREC_GPU_ACTION = "install gridrec_gpu 0.13.0 or newer with its CuPy CUDA backend"

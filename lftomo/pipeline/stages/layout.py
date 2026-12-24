@@ -9,7 +9,8 @@ import numpy as np
 from pydantic import field_validator
 
 from lftomo.pipeline.core import (
-	PipelineState, Stage, StageContract, StageParams, allocate_output, commit_output,
+	BufferSpec, OutputRequest, PipelineState, Stage, StageContract, StageParams,
+	allocate_output, commit_output,
 )
 from lftomo.pipeline.domains import PRESERVE
 from lftomo.util.shapes import ProjOrder, SinoOrder
@@ -65,23 +66,36 @@ class LayoutConvertStage(Stage):
 		# Preserve the public two-positional-argument form as an input adapter.
 		super().__init__(target=target, reason=reason)
 
+	def output_request(self, input_spec):
+		if input_spec.layout not in (ProjOrder, SinoOrder):
+			raise TypeError("layout.convert requires ProjOrder or SinoOrder input")
+		target = self.contract.produces
+		if input_spec.layout is target:
+			raise ValueError("layout.convert target is already the current layout")
+		return OutputRequest(
+			buffer_spec=BufferSpec(input_spec.shape.to(target), input_spec.dtype),
+			role=f"layout:{target.__name__}",
+		)
+
+	def _fill_output(self, state, output, executor, input_spec):
+		from lftomo.pipeline.execution import run_layout_fill_kernel
+
+		executor.submit_all(run_layout_fill_kernel, (
+			(
+				state.working_array[state.layout.point_index(Theta=index)],
+				output[type(output.shape).point_index(Theta=index)],
+			)
+			for index in state.source_window.internal.with_pad().int_iter("Theta")
+		))
+		return {}
+
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("layout.convert currently requires the NumPy backend")
-		if state.layout not in (ProjOrder, SinoOrder):
-			raise TypeError("layout.convert requires ProjOrder or SinoOrder input")
-		target = self.contract.produces
-		if state.layout is target:
-			raise ValueError("layout.convert target is already the current layout")
+		request = self.output_request(self._input(state))
 		data = np.asarray(state.working_array)
 		if data.ndim != 3:
 			raise ValueError("layout.convert expects a three-dimensional tomography array")
-		input_shape = state.working_array.shape
-		shape = input_shape.to(target)
-		output, converted = allocate_output(
-			state, shape, data.dtype, role=f"layout:{target.__name__}",
-		)
-		converted[...] = input_shape.transposed_view(data, target)
-		return commit_output(
-			state, output, retire_as=None,
-		)
+		output, converted = allocate_output(state, request)
+		converted[...] = state.working_array.shape.transposed_view(data, type(output.shape))
+		return commit_output(state, output, request)

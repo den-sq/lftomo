@@ -68,7 +68,7 @@ def test_stage_reads_and_writes_follow_the_planned_window():
 	values[:, :, 4] = 3
 	state = attach_source_geometry(pipeline.LocalArray(values, ProjOrder(*values.shape)), scan, Recon(pipeline=[]))
 	state.dataset, state.source_window = dataset, window
-	for stage, rows in zip(stages, (slice(1, 73), slice(21, 53))):
+	for stage, rows in zip(stages, (slice(1, 36), slice(2, 34))):
 		if isinstance(stage, PaganinFilterStage):
 			values[:, :, 4] = 2
 		before = values.copy()

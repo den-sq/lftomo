@@ -182,7 +182,6 @@ def test_a_stage_that_changes_something_is_planned_and_run(kind, algorithm, para
 	{"produces": ProjOrder},
 	{"produces_domain": DataDomain.ATTENUATION},
 	{"produces_artifacts": ("artifact",)},
-	{"managed_artifacts": ("artifact",)},
 	{"forks_pipeline": True},
 	{"fused_transition": True},
 	{"resamples_detector": True},

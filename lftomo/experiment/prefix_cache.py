@@ -32,7 +32,7 @@ from lftomo.pipeline import (
 	StageObserver,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.pipeline.planning import PipelinePlan
+from lftomo.pipeline.planning import PipelinePlan, _artifact_keys
 from lftomo.pipeline.validation import _executed_names
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, TypedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
@@ -548,7 +548,7 @@ def _directory_bytes(path: Path) -> int:
 	return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
-def _run_stages(
+def _stage_pipeline(
 	state: PipelineState,
 	stages: Sequence[Stage],
 	observer: StageObserver | None = None,
@@ -557,9 +557,7 @@ def _run_stages(
 	execution_observer: ExecutionSpanObserver | None = None,
 	stage_index_offset: int = 0,
 	plan: PipelinePlan | None = None,
-) -> PipelineState:
-	if not stages:
-		return state
+) -> Pipeline:
 	pipeline = Pipeline(
 		list(stages),
 		backend=state.backend,
@@ -583,7 +581,11 @@ def _run_stages(
 			allocation_schedule=tuple(replace(event, stage_index=event.stage_index - start)
 				for event in plan.allocation_schedule if start <= event.stage_index < stop),
 		)
-	return pipeline.run(state)
+	return pipeline
+
+
+def _run_stages(state, stages, *args, **kwargs):
+	return _stage_pipeline(state, stages, *args, **kwargs).run(state) if stages else state
 
 
 def _clone_initial_state(state: PipelineState) -> PipelineState:
@@ -852,7 +854,7 @@ class PrefixCacheStore:
 		identity: dict[str, Any],
 		stage_count: int,
 		state: PipelineState,
-		managed_artifacts: tuple[str, ...] = (),
+		artifact_keys: tuple[str, ...] = (),
 	) -> tuple[PrefixSnapshotManifest, tuple[str, ...]]:
 		build = self.root / "builds" / f"{cache_key}-{uuid4().hex}"
 		build.mkdir(parents=True)
@@ -865,7 +867,7 @@ class PrefixCacheStore:
 			artifact_files = {}
 			artifact_sha256 = {}
 			artifact_bytes = {}
-			for index, name in enumerate(managed_artifacts):
+			for index, name in enumerate(artifact_keys):
 				if name not in state.artifacts:
 					# A Stage may declare an artifact it does not create for this
 					# input; there is nothing to snapshot or restore.
@@ -1091,9 +1093,6 @@ class PrefixCacheStore:
 		prefix_stages = tuple(stages[:decision.stage_count])
 		suffix_stages = tuple(stages[decision.stage_count:])
 		prefix_configs = tuple(configs[:decision.stage_count])
-		managed_artifacts = tuple(dict.fromkeys(
-			name for stage in prefix_stages for name in stage.contract.managed_artifacts
-		))
 		if len(prefix_stages) != decision.stage_count or any(
 			not _cacheable(stage) for stage in prefix_stages
 		):
@@ -1184,20 +1183,22 @@ class PrefixCacheStore:
 					with _pinned_state(
 						state, owner=f"cache-build:{prefix_id}:{uuid4().hex}",
 					):
-						built = _run_stages(
-							_clone_initial_state(state), prefix_stages, observer, checkpoint,
+						initial = _clone_initial_state(state)
+						pipeline = _stage_pipeline(
+							initial, prefix_stages, observer, checkpoint,
 							plan=plan,
 							execution_observer=(
 								cache_build_execution_observer or execution_observer
 							),
 						)
+						built = pipeline.run(initial)
 						build_seconds = time.perf_counter() - started
 						with _pinned_state(
 							built, owner=f"cache-publish:{prefix_id}:{uuid4().hex}",
 						):
 							manifest, evicted = self._publish(
 								prefix_id, cache_key, identity, decision.stage_count, built,
-								managed_artifacts,
+								_artifact_keys(pipeline.plan.steps),
 							)
 					fork, manifest, load_seconds = self._load(
 						self._entry(prefix_id, cache_key), state, requires_copy=requires_copy,

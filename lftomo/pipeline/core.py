@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
@@ -14,7 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 from lftomo.config import Recon, Scan
 from lftomo.pipeline.domains import ContractEffect, DataDomain, PRESERVE
-from lftomo.storage import LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, buffer_view
+from lftomo.storage import LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, SinoOrder
 
 if TYPE_CHECKING:
@@ -111,10 +112,6 @@ class StageContract:
 	required_metadata: tuple[str, ...] = ()
 	consumes_artifacts: tuple[str, ...] = ()
 	produces_artifacts: tuple[str, ...] = ()
-	# Large arrays that an experiment prefix snapshot must retain as reopenable
-	# process-shared buffers. This is producer-declared; small/QC artifacts stay
-	# ordinary Python values regardless of size.
-	managed_artifacts: tuple[str, ...] = ()
 	forks_pipeline: bool = False
 	tomopy_input_materialization: bool | None = None
 	resources: ResourceHints = field(default_factory=ResourceHints)
@@ -144,7 +141,7 @@ class StageContract:
 		if self.no_op and (
 			self.mutates_input or self.produces is not PRESERVE
 			or self.produces_domain not in (None, PRESERVE)
-			or self.produces_artifacts or self.managed_artifacts
+			or self.produces_artifacts
 			or self.forks_pipeline or self.fused_transition
 			or self.resamples_detector or self.resources.requires_gpu
 			or type(self.required_pad) is not PadRequirement
@@ -165,12 +162,6 @@ class StageContract:
 			None, self.required_window_axis,
 		):
 			raise ValueError("required_window_axis and preferred_window_axis disagree")
-		undeclared = set(self.managed_artifacts) - set(self.produces_artifacts)
-		if undeclared:
-			raise ValueError(
-				"managed_artifacts must also be declared in produces_artifacts: "
-				+ ", ".join(sorted(undeclared))
-			)
 
 	@property
 	def accepted_layouts(self) -> tuple[type[Any], ...] | None:
@@ -296,7 +287,97 @@ class BufferSpec:
 
 
 @dataclass(frozen=True)
-class BoundedWorkRequest:
+class _NamedRequest:
+	"""Scratch and persistent buffers can reuse storage retired under their own role."""
+
+	artifact_key: str
+	buffer_spec: BufferSpec
+	role: str
+
+	@property
+	def _reuse_from(self):
+		return (self.role,)
+
+
+@dataclass(frozen=True)
+class ArtifactRequest(_NamedRequest):
+	"""A read-only buffer retained across windows under its build signature."""
+
+	signature: Any
+	matches: Callable[[Any, Any], bool] | None = None
+
+	def _matches(self, previous: Any) -> bool:
+		if previous is None:
+			return False
+		if self.matches is not None:
+			return self.matches(previous, self.signature)
+		return previous == self.signature
+
+
+@dataclass(frozen=True, kw_only=True)
+class OutputRequest:
+	"""A prospective handoff. Only a published view needs a separate allocation.
+
+	``alias_retained`` names the artifact carrying the previous window's buffer.
+	When present its contents take precedence over retired storage.
+	"""
+
+	buffer_spec: BufferSpec
+	allocation_spec: BufferSpec | None = None
+	role: str
+	reuse_from: tuple[str, ...] = ()
+	alias_input: str | None = None
+	alias_retained: str | None = None
+	retire_input_as: str | None = None
+
+	@property
+	def _physical_spec(self):
+		return self.allocation_spec or self.buffer_spec
+
+	def _retained(self, state: PipelineState):
+		return None if self.alias_retained is None else state.artifacts.get(self.alias_retained)
+
+
+@dataclass(frozen=True)
+class _StageInput:
+	"""Unbound input to a declaration, never retained on a Stage or a worker.
+
+	The planner supplies the current descriptor and live role. Execution derives
+	them from the bound buffer. Source Stages have no incoming buffer.
+	"""
+
+	buffer_spec: BufferSpec | None
+	role: str | None
+	scan: Scan
+	dataset: TomoDataSet
+	source_window: TomoWindow
+	artifacts: dict[str, Any]
+	stage: Stage
+
+	@cached_property
+	def _geometry(self):
+		"""Resolve numerical views and allocation geometry in one call for this handoff."""
+		return self.stage._geometry(self)
+
+	@property
+	def shape(self):
+		return self.buffer_spec.shape
+
+	@property
+	def dtype(self):
+		return self.buffer_spec.dtype
+
+	@property
+	def layout(self):
+		return self.buffer_spec.layout
+
+	def _work(self, *, read: bool):
+		window = self.stage._window(self, read=read)
+		return replace(self, buffer_spec=BufferSpec(window.internal.shape.to(self.layout), self.dtype))
+
+
+@dataclass(frozen=True)
+class BoundedWorkRequest(_NamedRequest):
 	"""One segment-owned workspace, shared by its artifact key.
 
 	``buffer_spec`` is the minimum capacity. Only ``grow_axes`` may grow when
@@ -310,17 +391,24 @@ class BoundedWorkRequest:
 	the first unit of the buffer it is given.
 	"""
 
-	artifact_key: str
-	buffer_spec: BufferSpec
-	role: str
 	fill_value: float | int | None = None
 	grow_axes: tuple[str, ...] = ()
 	required_for_fallback: bool = False
 	per_worker: bool = False
 
+	def _for_dispatch(self, axis: str | None, workers: int) -> BoundedWorkRequest:
+		"""Workers share a single reusable role, with one slot per process."""
+
+		if not self.per_worker:
+			return self
+		if axis is None or getattr(self.buffer_spec.shape, axis) != 1:
+			raise ValueError("per-worker bounded work must be one unit on a dispatched axis")
+		shape = replace(self.buffer_spec.shape, **{axis: workers})
+		return replace(self, role="per_worker_scratch", buffer_spec=replace(self.buffer_spec, shape=shape))
+
 
 def collect_bounded_work(
-	stages: Sequence[Stage], input_spec: BufferSpec,
+	stages: Sequence[Stage], input_spec: _StageInput | BufferSpec,
 ) -> tuple[BoundedWorkRequest, ...]:
 	"""Resolve shared capacities from Stage-owned requirements without allocating."""
 
@@ -452,73 +540,68 @@ class PipelineState:
 		)
 
 
-def allocate_output(
-	state: PipelineState,
-	shape: DataShape,
-	dtype: np.dtype,
-	*,
-	role: str,
-	reuse_from: tuple[str, ...] = (),
-	alias_from_current: bool = False,
-	proof: str | None = None,
+def _allocate_buffer(
+	state: PipelineState, spec: BufferSpec, *, role: str, reuse_from: tuple[str, ...],
+	alias_from: ManagedBuffer | None = None, proof: str | None = None,
 ) -> tuple[TypedBuffer, np.ndarray]:
-	"""Allocate a prospective output without changing or retiring current state."""
-
 	if state.storage is None:
-		array = np.empty(shape.as_tuple(), dtype=dtype)
-		return LocalArray(array, shape), array
-	alias_from = state.working_array if alias_from_current and hasattr(state.working_array, "name") else None
+		array = np.empty(spec.shape.as_tuple(), dtype=spec.dtype)
+		return LocalArray(array, spec.shape), array
 	buffer = state.storage.allocate(
-		shape, np.dtype(dtype), role=role, reuse_from=reuse_from,
+		spec.shape, spec.dtype, role=role, reuse_from=reuse_from,
 		alias_from=alias_from, proof=proof,
 	)
 	return buffer, buffer_view(buffer)
 
 
+def allocate_output(state: PipelineState, request: OutputRequest) -> tuple[TypedBuffer, np.ndarray]:
+	"""Allocate a prospective output without changing or retiring current state."""
+
+	alias_from = state.working_array if request.alias_input else None
+	proof = request.alias_input
+	retained = request._retained(state)
+	if retained is not None:
+		alias_from, proof = retained.buffer, _RETENTION_PIN
+	return _allocate_buffer(
+		state, request._physical_spec, role=request.role,
+		reuse_from=request.reuse_from, alias_from=alias_from, proof=proof,
+	)
+
+
 def run_artifact(
 	state: PipelineState,
-	key: str,
-	signature: Any,
-	shape: DataShape,
-	dtype: np.dtype,
+	request: ArtifactRequest,
 	build: Callable[[np.ndarray], None],
-	*,
-	matches: Callable[[Any, Any], bool] | None = None,
 ) -> np.ndarray:
 	"""Create a declared persistent read-only artifact, or return the current one.
 
-	A Stage declares ``key`` in ``StageContract.managed_artifacts``. The array
-	depends only on ``signature``, so ``build`` fills it only when the signature
+	A Stage declares this buffer in ``artifact_requests``. The array
+	depends only on ``request.signature``, so ``build`` fills it only when the signature
 	changes and the previous array is then retired. Every worker reads it; none
 	writes it. The streaming runner carries declared artifacts that have a
 	signature into the next window and retires them when the segment ends.
 	"""
 
-	previous_signature = state.artifacts.get(f"{key}_signature")
-	if key in state.artifacts and previous_signature is not None and (
-		matches(previous_signature, signature) if matches is not None
-		else previous_signature == signature
-	):
+	key = request.artifact_key
+	if key in state.artifacts and request._matches(state.artifacts.get(f"{key}_signature")):
 		return buffer_view(state.artifacts[key])
 	previous = state.artifacts.get(key)
-	if state.storage is None:
-		values = np.empty(shape.as_tuple(), dtype=dtype)
-		buffer = values
-	else:
-		buffer, values = allocate_output(state, shape, dtype, role=key, reuse_from=(key,))
+	buffer, values = _allocate_buffer(
+		state, request.buffer_spec, role=request.role, reuse_from=request._reuse_from,
+	)
 	build(values)
-	state.artifacts[key] = buffer
-	state.artifacts[f"{key}_signature"] = signature
+	state.artifacts[key] = values if state.storage is None else buffer
+	state.artifacts[f"{key}_signature"] = request.signature
 	if state.storage is not None and isinstance(previous, ManagedBuffer):
-		state.storage.retire(previous, role=key)
+		state.storage.retire(previous, role=getattr(previous, "role", None))
 	return values
 
 
 def commit_output(
 	state: PipelineState,
 	output: TypedBuffer,
+	request: OutputRequest,
 	*,
-	retire_as: str | None,
 	domain: DataDomain | None = None,
 ) -> PipelineState:
 	"""Publish a filled output, then retire its predecessor after the handoff."""
@@ -529,7 +612,7 @@ def commit_output(
 		and output is not state.working_array
 		and isinstance(state.working_array, ManagedBuffer)
 	):
-		state.storage.retire(state.working_array, role=retire_as)
+		state.storage.retire(state.working_array, role=request.retire_input_as)
 	return result
 
 
@@ -596,7 +679,26 @@ class Stage(ABC):
 		rows = self._window(state).internal.axis_slice("Y")
 		return range(rows.start, rows.stop, rows.step)
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+	def _input(self, state: PipelineState) -> _StageInput:
+		"""Describe this invocation at the allocation boundary only."""
+
+		buffer = state.working_array
+		return _StageInput(
+			BufferSpec.from_buffer(buffer) if isinstance(buffer, TypedBuffer) else None,
+			getattr(buffer, "role", None), state.scan, state.dataset, state.source_window, state.artifacts, self,
+		)
+
+	def output_request(self, input_spec: _StageInput) -> OutputRequest | None:
+		"""Declare the output handoff, or None for in-place work."""
+
+		return None
+
+	def artifact_requests(self, input_spec: _StageInput) -> tuple[ArtifactRequest, ...]:
+		"""Declare persistent buffers and the signatures that govern their reuse."""
+
+		return ()
+
+	def bounded_work_requests(self, input_spec: _StageInput | BufferSpec) -> tuple[BoundedWorkRequest, ...]:
 		"""Declare reusable segment work from the current window's buffer geometry."""
 
 		return ()
@@ -631,8 +733,7 @@ class ProjectionStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		from lftomo.pipeline.execution import run_projection_stage
 
-		self.prepare_projections(state)
-		return self.finish_projections(run_projection_stage(self, state))
+		return run_projection_stage(self, state)
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		"""Prepare shared inputs once before serial or process projection work."""
@@ -745,6 +846,7 @@ class Pipeline:
 
 		state.backend = self.backend
 		if self.validate and self.plan is None:
+			from lftomo.pipeline.execution import _worker_slots
 			from lftomo.pipeline.validation import validate_pipeline
 
 			self.plan = validate_pipeline(
@@ -755,6 +857,12 @@ class Pipeline:
 				mode=self.validation_mode,
 				initial_layout=self.initial_layout,
 				initial_domain=self.initial_domain,
+				initial_buffer=(
+					BufferSpec.from_buffer(state.working_array)
+					if isinstance(state.working_array, TypedBuffer) and self.validation_mode != "complete"
+					else None
+				),
+				workers=_worker_slots(state),
 				enable_aliasing=state.recon.buffer_aliasing,
 				enable_engine_aliasing=state.recon.tomopy_input_aliasing,
 				dataset=state.dataset,

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Sequence
 
 import numpy as np
 
-from lftomo.pipeline.core import Backend, BufferSpec, NumpyBackend, Stage
+from lftomo.pipeline.core import Backend, BufferSpec, NumpyBackend, Stage, _StageInput
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import (
 	Materialization,
@@ -17,10 +18,8 @@ from lftomo.pipeline.planning import (
 	PipelinePlan,
 	PlanSegment,
 	PlanStep,
-	_transition_role,
+	_intermediate_request,
 	build_allocation_schedule,
-	stage_allocation_spec,
-	stage_output_spec,
 )
 from lftomo.util.window import TomoDataSet, TomoWindow
 from lftomo.util.shapes import ProjOrder, SinoOrder
@@ -174,6 +173,24 @@ def _complete_skeleton(stages: tuple[Stage, ...] | list[Stage]) -> None:
 		)
 
 
+def _declarations(stages, scan, dataset, window, artifacts, buffer):
+	"""Resolve each handoff in order, including the window a Stage publishes."""
+	role = _intermediate_request(buffer).role if buffer is not None else None
+	for stage in stages:
+		context = request = None
+		persistent = ()
+		if dataset is not None and window is not None:
+			context = _StageInput(buffer, role, scan, dataset, window, artifacts, stage)
+			if buffer is not None or not stage.contract.accepted_layouts:
+				request = stage.output_request(context)
+				persistent = stage.artifact_requests(context)
+		yield context, buffer, request, persistent
+		if request is not None:
+			buffer, role = request.buffer_spec, request.role
+		if window is not None and buffer is not None and buffer.layout in (ProjOrder, SinoOrder):
+			window = stage.output_window(window)
+
+
 def validate_pipeline(
 	stages: tuple[Stage, ...] | list[Stage],
 	scan: Any,
@@ -193,6 +210,8 @@ def validate_pipeline(
 ) -> PipelinePlan:
 	"""Validate a Stage sequence and return its resolved execution plan.
 
+	Supply both ``dataset`` and ``source_window`` to size Stage allocations.
+	Without either, the schedule covers only the supplied ``initial_buffer``.
 	``workers`` is the executor's process count, which sizes per-worker work.
 	"""
 
@@ -218,8 +237,9 @@ def validate_pipeline(
 	attenuation_transitions = 0
 	steps: list[PlanStep] = []
 	warnings: list[str] = []
-	current_buffer = initial_buffer
-	current_window = source_window
+	artifacts = available_artifacts if isinstance(available_artifacts, Mapping) else {}
+	declarations = _declarations(stages, scan, dataset, source_window, artifacts, initial_buffer)
+	inputs = []
 
 	for index, stage in enumerate(stages):
 		occurrence = getattr(stage, "occurrence_id", None)
@@ -227,7 +247,6 @@ def validate_pipeline(
 		contract = stage.contract
 		input_layout = current_layout
 		input_domain = current_domain
-		input_buffer = current_buffer
 
 		accepted = contract.accepted_layouts
 		if (
@@ -341,21 +360,16 @@ def validate_pipeline(
 				MaterializationKind.LAYOUT_CONVERSION, reason=reason,
 			))
 
-		output_buffer = allocation_buffer = None
-		if dataset is not None and current_window is not None:
-			output_buffer = stage_output_spec(
-				stage, input_buffer, scan, dataset=dataset, source_window=current_window,
-			)
-			allocation_buffer = stage_allocation_spec(
-				stage, input_buffer, output_buffer, source_window=current_window,
-			)
+		context, input_buffer, request, persistent = next(declarations)
+		inputs.append(context)
 		# TomoPy works on contiguous float32 SinoOrder sinograms of the reconstructed rows and columns. It copies
 		# projection-order input itself; a lateral pad makes the Stage build that array, padded, in any layout.
 		pad = getattr(getattr(stage, "params", None), "lateral_pad", 0)
 		if stage.materializes_tomopy_input and (input_layout is ProjOrder or pad):
-			sinograms = None if allocation_buffer is None else SinoOrder(
-				Y=allocation_buffer.shape.Y, Theta=current_window.internal.shape.Theta,
-				X=allocation_buffer.shape.X + 2 * pad,
+			allocation = None if request is None else request._physical_spec
+			sinograms = None if allocation is None else SinoOrder(
+				Y=allocation.shape.Y, Theta=context.source_window.internal.shape.Theta,
+				X=allocation.shape.X + 2 * pad,
 			)
 			materializations.append(Materialization(
 				MaterializationKind.TOMOPY_BOUNDARY,
@@ -366,24 +380,18 @@ def validate_pipeline(
 				hidden=not pad,
 				bytes=None if sinograms is None else sinograms.nbytes(np.float32),
 			))
-		output_role, retires_role = _transition_role(stage)
 		steps.append(PlanStep(
 			index=index, stage_name=stage.name,
 			input_layout=input_layout, output_layout=output_layout,
 			input_domain=input_domain, output_domain=output_domain,
 			materializations=tuple(materializations), warnings=tuple(step_warnings),
-			input_buffer=input_buffer, output_buffer=output_buffer,
-			allocation_buffer=allocation_buffer,
-			output_role=output_role, retires_role=retires_role,
+			input_buffer=input_buffer, output_request=request, artifact_requests=persistent,
 		))
 		upstream_mutated = upstream_mutated or contract.mutates_input
 		row_identity_available = row_identity_available and not contract.resamples_detector
 		produced_artifacts.update(contract.produces_artifacts)
 		current_layout = output_layout
 		current_domain = output_domain
-		current_buffer = output_buffer
-		if current_window is not None and output_layout in (ProjOrder, SinoOrder):
-			current_window = stage.output_window(current_window)
 
 	if mode is ValidationMode.COMPLETE:
 		if normalize_transitions != 1:
@@ -479,7 +487,7 @@ def validate_pipeline(
 	resolved_steps = tuple(steps)
 	resolved_segments = tuple(segments)
 	schedule = build_allocation_schedule(
-		resolved_steps, stages, scan,
+		resolved_steps, stages, inputs,
 		enable_aliasing=enable_aliasing,
 		enable_engine_aliasing=enable_engine_aliasing,
 		external_pins=external_pins,

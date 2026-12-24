@@ -38,7 +38,7 @@ from lftomo.experiment.runner import ExperimentInputs, TrialExecution
 from lftomo.experiment.prefix_cache import _fingerprint, _hash_document
 from lftomo.util.converter import CONVERTER
 from lftomo.pipeline import Pipeline, PipelineRunContext, Stage, StageContract
-from lftomo.pipeline.core import PadRequirement
+from lftomo.pipeline.core import ArtifactRequest, BufferSpec, PadRequirement, run_artifact
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.stages.phase import BacPadRequirement, PaganinPadRequirement
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, buffer_view
@@ -152,25 +152,23 @@ class ManagedArtifactSourceStage(Stage):
 		produces=ProjOrder,
 		produces_domain=DataDomain.TRANSMISSION,
 		produces_artifacts=("large_mask", "center", "qc"),
-		managed_artifacts=("large_mask",),
 		cacheable_prefix=True,
 	)
 
 	def __init__(self, values):
 		self.values = np.asarray(values, dtype=np.float32)
 
+	def artifact_requests(self, input_spec):
+		return (ArtifactRequest(
+			"large_mask", BufferSpec(ProjOrder(*self.values.shape), bool), "large_mask", self.values.shape,
+		),)
+
 	def run(self, state):
 		values = self.values.copy()
 		state = state.with_array(LocalArray(values, ProjOrder(*values.shape)))
-		mask = self.values > self.values.mean()
-		if state.storage is not None:
-			managed = state.storage.allocate(
-				ProjOrder(*mask.shape), mask.dtype, role="large_mask",
-			)
-			managed.array()[...] = mask
-			mask = managed
+		request, = self.artifact_requests(self._input(state))
+		run_artifact(state, request, lambda out: np.greater(values, values.mean(), out=out))
 		state.artifacts.update({
-			"large_mask": mask,
 			"center": 7.5,
 			"qc": {"valid": True},
 		})
@@ -605,17 +603,18 @@ class DeclaredArtifactStage(Stage):
 		accepts=(ProjOrder,), produces=PRESERVE, accepts_domain=(DataDomain.TRANSMISSION,),
 		produces_domain=PRESERVE, mutates_input=True, cacheable_prefix=True,
 		produces_artifacts=("test_kernel", "test_absent"),
-		managed_artifacts=("test_kernel", "test_absent"),
 	)
 
-	def run(self, state):
-		from lftomo.pipeline.core import run_artifact
-
-		data = np.asarray(state.working_array)
-		kernel = run_artifact(
-			state, "test_kernel", ("test", data.shape), ProjOrder(*data.shape), np.float32,
-			lambda out: out.fill(2),
+	def artifact_requests(self, input_spec):
+		return tuple(
+			ArtifactRequest(key, input_spec.buffer_spec, key, ("test", input_spec.shape.as_tuple()))
+			for key in self.contract.produces_artifacts
 		)
+
+	def run(self, state):
+		data = np.asarray(state.working_array)
+		request, _ = self.artifact_requests(self._input(state))
+		kernel = run_artifact(state, request, lambda out: out.fill(2))
 		data *= kernel
 		return state
 

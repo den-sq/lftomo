@@ -12,8 +12,9 @@ import numpy as np
 from scipy.ndimage import shift
 
 from lftomo.pipeline.core import (
-	BoundedWorkRequest, BufferSpec, PadRequirement, PipelineState, ProjectionStage, ResourceHints, RuntimeRequirement,
-	Stage, StageContract, StageParams, allocate_output, commit_output, run_artifact,
+	ArtifactRequest, BoundedWorkRequest, BufferSpec, OutputRequest, PadRequirement, PipelineState, ProjectionStage,
+	ResourceHints, RuntimeRequirement, Stage, StageContract, StageParams, allocate_output, commit_output,
+	run_artifact,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
@@ -326,7 +327,7 @@ class DetectorDistortionStage(ProjectionStage):
 	name = "geometry.detector_distortion"
 	contract = replace(
 		_contract(), extent_sensitive_axes=(),
-		produces_artifacts=(_DISTORTION_MAP,), managed_artifacts=(_DISTORTION_MAP,),
+		produces_artifacts=(_DISTORTION_MAP,),
 	)
 
 	class Params(StageParams):
@@ -339,8 +340,7 @@ class DetectorDistortionStage(ProjectionStage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		if not _distortion_active(params):
-			return replace(cls.contract, mutates_input=False, produces_artifacts=(), managed_artifacts=(),
-				no_op=True)
+			return replace(cls.contract, mutates_input=False, produces_artifacts=(), no_op=True)
 		contract = replace(cls.contract, resamples_detector=True,
 			required_pad=DistortionPadRequirement(params=params))
 		if params.device == "cuda":
@@ -377,6 +377,22 @@ class DetectorDistortionStage(ProjectionStage):
 		physical = _read_window(state, reads).internal
 		return physical.rescope(pos=physical.pos - reads.internal.pos)
 
+	def artifact_requests(self, input_spec) -> tuple[ArtifactRequest, ...]:
+		"""OpenCV's x and y maps for one read-canvas row, kept while the canvas columns stay the same."""
+
+		if not _distortion_active(self.params):
+			return ()
+		reads = self._window(input_spec, read=True)
+		canvas = reads.interval("X")
+		physical = _read_window(input_spec, reads).interval("X")
+		signature = (
+			"detector_distortion", self.params.center_px, self.params.coefficients,
+			canvas.start.X, canvas.stop.X, physical.start.X, physical.stop.X,
+		)
+		return (ArtifactRequest(
+			_DISTORTION_MAP, BufferSpec(ImgSlice(2, reads.internal.shape.X), np.float32), _DISTORTION_MAP, signature,
+		),)
+
 	def prepare_projections(self, state: PipelineState) -> None:
 		"""Publish OpenCV's x and y maps for one read-canvas row once per canvas.
 
@@ -384,22 +400,18 @@ class DetectorDistortionStage(ProjectionStage):
 		zero because each detector row is remapped on its own.
 		"""
 
-		if not _distortion_active(self.params):
+		requests = self.artifact_requests(self._input(state))
+		if not requests:
 			return
-		reads = self._window(state, read=True)
-		canvas = reads.interval("X")
-		physical = _read_window(state, reads).interval("X")
-		signature = (
-			"detector_distortion", self.params.center_px, self.params.coefficients,
-			canvas.start.X, canvas.stop.X, physical.start.X, physical.stop.X,
-		)
+		request, = requests
+		_, _, _, canvas_start, canvas_stop, physical_start, _ = request.signature
 
 		def build(out):
-			columns = np.arange(canvas.start.X, canvas.stop.X, dtype=np.float64)
-			out[0] = columns + _column_displacement(self.params, columns) - physical.start.X
+			columns = np.arange(canvas_start, canvas_stop, dtype=np.float64)
+			out[0] = columns + _column_displacement(self.params, columns) - physical_start
 			out[1] = 0
 
-		run_artifact(state, _DISTORTION_MAP, signature, ImgSlice(2, reads.internal.shape.X), np.float32, build)
+		run_artifact(state, request, build)
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> None:
 		if not _distortion_active(self.params):
@@ -580,6 +592,32 @@ class AffineSkewMovementStage(Stage):
 		expanded = source_shape + X(self.params.pad_x) + X(self.params.pad_x)
 		return expanded.to(self.target_layout)
 
+	def output_request(self, input_spec):
+		if self.target_layout is None:
+			return None
+		if input_spec.layout not in (ProjOrder, SinoOrder):
+			raise ValueError("fused affine transition requires a known tomography layout")
+		if input_spec.layout is self.target_layout:
+			raise ValueError("fused affine transition must change layout")
+		return OutputRequest(
+			buffer_spec=BufferSpec(self.output_shape(input_spec.shape), input_spec.dtype), role="fused_geometry",
+		)
+
+	def _transition(self, state):
+		return {"fused_layout_transition": {
+			"from": state.layout.__name__, "to": self.target_layout.__name__,
+			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,
+		}}
+
+	def _fill_output(self, state, output, executor, input_spec):
+		from lftomo.pipeline.execution import _payload, _work_ranges, run_affine_fill_kernel
+
+		executor.submit_all(run_affine_fill_kernel, (
+			(state.working_array, output, self, _payload(state), work_range)
+			for work_range in _work_ranges(state, "Theta")
+		))
+		return self._transition(state)
+
 	def run(self, state: PipelineState) -> PipelineState:
 		if self.target_layout is None:
 			movement = MovementCorrectStage(
@@ -601,27 +639,15 @@ class AffineSkewMovementStage(Stage):
 		if data.ndim != 3:
 			raise ValueError("geometry.affine_skew_movement expects a three-dimensional array")
 		input_layout = state.layout
-		if input_layout not in (ProjOrder, SinoOrder):
-			raise ValueError("fused affine transition requires a known tomography layout")
-		if input_layout is self.target_layout:
-			raise ValueError("fused affine transition must change layout")
-		source_shape = state.working_array.shape
-		shape = self.output_shape(source_shape)
-		output_buffer, output = allocate_output(
-			state, shape, data.dtype, role="fused_geometry",
-		)
+		request = self.output_request(self._input(state))
+		output_buffer, output = allocate_output(state, request)
 		for projection in state.work_indices("Theta"):
 			image = data[input_layout.point_index(Theta=projection)]
 			transform_affine_projection(
 				self, image, state, projection,
 				target=output[self.target_layout.point_index(Theta=projection)],
 			)
-		result = commit_output(
-			state, output_buffer, retire_as=None,
-		)
+		result = commit_output(state, output_buffer, request)
 		result.source_window = self.output_window(state.source_window)
-		result.artifacts["fused_layout_transition"] = {
-			"from": input_layout.__name__, "to": self.target_layout.__name__,
-			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,
-		}
+		result.artifacts.update(self._transition(state))
 		return result

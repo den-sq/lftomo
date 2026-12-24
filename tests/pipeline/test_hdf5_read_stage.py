@@ -16,11 +16,11 @@ from lftomo.pipeline import (
 	NumpyBackend, Pipeline, PipelineRunContext, PipelineState, WindowConfig,
 	resolve_streaming_plan,
 )
-from lftomo.pipeline.planning import _read_spec
+from lftomo.pipeline import validate_pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import BilateralFilterStage, STAGE_REGISTRY, create_stage
 from lftomo.util.mem import SharedNPArray
-from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, Y
+from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 
 
 def _state(path, count, size, config, *, acquisition=None):
@@ -59,7 +59,40 @@ def _run(state, *stages):
 		)
 
 
-def test_registered_hdf5_stage_reads_bounded_sinogram_and_calibration(tmp_path):
+@pytest.mark.parametrize("other_pin", [False, True])
+def test_retained_read_preserves_rows_ahead_of_retired_storage(tmp_path, other_pin):
+	from lftomo.pipeline.stages.read import _KEPT_ROWS
+
+	count, size = 4, 6
+	data = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
+	path = tmp_path / "scan.h5"
+	_write(path, data)
+	config = StageConfig(kind="read", algorithm="hdf5_dxchange")
+	stage = create_stage(config)
+	state = _state(path, count, size, config)
+	state.artifacts[_KEPT_ROWS] = None
+	with PipelineRunContext() as context:
+		state.storage = storage = context.storage
+		first = stage.run(state)
+		kept = first.working_array
+		# A center prepass repeats the read. Another retired segment fits,
+		# but only the retained one has the rows the next read needs.
+		spare = storage.allocate(kept.shape, kept.dtype, role=kept.role)
+		spare.array().fill(0)
+		storage.retire(spare)
+		storage.retire(kept)
+		if other_pin:
+			storage.pin(kept, owner="other")
+		state.artifacts = first.artifacts
+		second = stage.run(state).working_array
+		if other_pin:
+			assert second.name != kept.name
+		else:
+			assert second.name == kept.name
+		np.testing.assert_array_equal(second, data)
+
+
+def test_registered_hdf5_stage_reads_bounded_sinogram_without_publishing_calibration(tmp_path):
 	count, size = 4, 6
 	data = np.arange(count * size * size, dtype=np.uint16).reshape(count, size, size)
 	path = tmp_path / "scan.h5"
@@ -71,17 +104,17 @@ def test_registered_hdf5_stage_reads_bounded_sinogram_and_calibration(tmp_path):
 
 	stage = create_stage(config)
 	result = _run(_state(path, count, size, config), stage)
-	planned = _read_spec(stage, result.scan, result.dataset, result.source_window)
+	planned = validate_pipeline(
+		[stage], result.scan, dataset=result.dataset, source_window=result.source_window,
+	).steps[0].output_buffer
 	assert planned.shape == result.working_array.shape
 	assert planned.dtype == result.working_array.dtype
 
 	assert "read.hdf5_dxchange" in STAGE_REGISTRY
 	assert stage.contract.produces is SinoOrder
 	np.testing.assert_array_equal(result.working_array, np.transpose(data[1:3, 2:5, :], (1, 0, 2)))
-	assert result.artifacts["white_fields"].shape == GenericOrder(2, 3, size)
-	assert result.artifacts["dark_fields"].shape == GenericOrder(2, 3, size)
-	assert isinstance(result.artifacts["white_fields"], SharedNPArray)
-	assert isinstance(result.artifacts["dark_fields"], SharedNPArray)
+	assert "white_fields" not in result.artifacts
+	assert "dark_fields" not in result.artifacts
 	assert result.artifacts["hdf5_read_strategy"] == "bounded_scratch"
 	assert result.dataset.physical_shape == ProjOrder(Theta=count, Y=size, X=size)
 	assert result.source_window.pos == ProjOrder(Theta=1, Y=2, X=0)
@@ -112,7 +145,9 @@ def test_raw_noise_is_identical_across_padded_windows_and_theta_selection(tmp_pa
 	for window in state.dataset:
 		state.source_window = window
 		result = _run(state, stage)
-		planned = _read_spec(stage, state.scan, state.dataset, window)
+		planned = validate_pipeline(
+			[stage], state.scan, dataset=state.dataset, source_window=window,
+		).steps[0].output_buffer
 		assert planned.shape == result.working_array.shape
 		assert planned.dtype == result.working_array.dtype
 		expected = baseline[window.axis_slice("Theta")]

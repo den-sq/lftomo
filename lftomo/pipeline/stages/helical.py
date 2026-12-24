@@ -8,7 +8,7 @@ import numpy as np
 from pydantic import model_validator
 
 from lftomo.pipeline.core import (
-	PipelineState, Stage, StageContract, StageParams,
+	BufferSpec, OutputRequest, PipelineState, Stage, StageContract, StageParams,
 	allocate_output, commit_output,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
@@ -94,46 +94,48 @@ class HelicalIndexRemapStage(Stage):
 		shape = type(source_shape)(**{**source_shape.as_dict(), "Y": stop - start})
 		return shape, shifts, start, stop
 
+	def _geometry(self, input_spec):
+		return self.output_geometry(input_spec.shape, self._pitch(input_spec), input_spec.source_window)
+
+	def output_request(self, input_spec):
+		if not self.params.enabled:
+			return None
+		shape, *_ = input_spec._geometry
+		return OutputRequest(buffer_spec=BufferSpec(shape, input_spec.dtype), role="helical_remap")
+
+	def _fill_output(self, state, output, executor, input_spec):
+		from lftomo.pipeline.execution import run_helical_fill_kernel
+
+		_, shifts, start, stop = input_spec._geometry
+		if not self.params.crop_valid:
+			output.array().fill(self.params.fill_value)
+		columns = self._window(state).internal.axis_slice("X")
+		tasks = (
+			(
+				state.working_array[state.layout.point_index(Theta=index, X=columns)],
+				output[type(output.shape).point_index(Theta=index, X=columns)],
+				int(shifts[index]), start, stop, self.params.crop_valid,
+			)
+			for index in state.source_window.internal.with_pad().int_iter("Theta")
+		)
+		if executor is None:
+			for task in tasks:
+				run_helical_fill_kernel(*task)
+		else:
+			executor.submit_all(run_helical_fill_kernel, tasks)
+		return {"helical_row_shifts": shifts}
+
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("HelicalIndexRemapStage currently requires the NumPy backend")
-		data = np.asarray(state.working_array)
-		layout = state.layout
-		if data.ndim != 3:
+		if np.asarray(state.working_array).ndim != 3:
 			raise ValueError("helical_correct.index_remap expects a (Y, Theta, X) sinogram array")
-		if not self.params.enabled:
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		if request is None:
 			return state
-		source_shape = state.working_array.shape
-		count = source_shape.Theta
-		y_size = source_shape.Y
-		shape, shifts, start, stop = self.output_geometry(
-			source_shape, self._pitch(state), state.source_window,
-		)
-		columns = self._window(state).internal.axis_slice("X")
-
-		if self.params.crop_valid:
-			output_rows = np.arange(start, stop)
-			output, remapped = allocate_output(
-				state, shape, data.dtype, role="helical_remap",
-			)
-			for projection, shift_px in enumerate(shifts):
-				remapped[layout.point_index(Theta=projection, X=columns)] = (
-					data[layout.point_index(Theta=projection, X=columns)][output_rows + shift_px]
-				)
-		else:
-			output, remapped = allocate_output(
-				state, source_shape, data.dtype, role="helical_remap",
-			)
-			remapped.fill(self.params.fill_value)
-			rows = np.arange(y_size)
-			for projection, shift_px in enumerate(shifts):
-				source = rows + shift_px
-				valid = (source >= 0) & (source < y_size)
-				remapped[layout.point_index(Theta=projection, X=columns)][valid] = (
-					data[layout.point_index(Theta=projection, X=columns)][source[valid]]
-				)
-		result = commit_output(
-			state, output, retire_as=None,
-		)
-		result.artifacts["helical_row_shifts"] = shifts
+		output, _ = allocate_output(state, request)
+		artifacts = self._fill_output(state, output, None, input_spec)
+		result = commit_output(state, output, request)
+		result.artifacts.update(artifacts)
 		return result

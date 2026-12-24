@@ -155,24 +155,29 @@ def test_projection_dispatch_uses_source_envelope_and_managed_filter(reference, 
 			kind="phase", algorithm="paganin", params=stage.params.model_dump(),
 		)]
 		original_config = state.recon.model_dump()
-		result = Pipeline([stage]).run(state)
+		pipeline = Pipeline([stage])
+		result = pipeline.run(state)
 		actual = np.asarray(result.working_array)
 		if layout is SinoOrder:
 			actual = actual.transpose(1, 0, 2)
 		np.testing.assert_array_equal(actual, reference[f"selected_{int(pad)}"])
 		assert isinstance(result.artifacts["phase_filter"], ManagedBuffer)
 		assert isinstance(result.artifacts["phase_filter_signature"][1], TomoWindow)
-		envelope = result.artifacts["phase_envelope"]
-		assert isinstance(envelope, ManagedBuffer)
+		assert "phase_envelope" not in result.artifacts
+		retired, = (event for event in context.storage.allocation_events
+			if event["action"] == "retire" and event["role"] == "phase_envelope")
 		assert all(result.artifacts[f"affine_worker_{index}"] != os.getpid() for index in (1, 3, 5))
 		assert all(result.artifacts[f"affine_envelope_{index}"] == (
-			envelope.name, 1, None, False,
+			retired["name"], 1, None, False,
 		) for index in (1, 3, 5))
 		assert state.recon.model_dump() == original_config
 		assert stage.params.envelope_m == reference["envelope"].tolist()
 		allocations = [event for event in context.storage.allocation_events
 			if event["action"] == "allocate" and event["role"] in ("phase_filter", "phase_envelope")]
-		assert [event["role"] for event in allocations] == ["phase_filter", "phase_envelope"]
+		assert sorted(event["role"] for event in allocations) == ["phase_envelope", "phase_filter"]
+		for allocation in allocations:
+			planned = next(event for event in pipeline.plan.allocation_schedule if event.role == allocation["role"])
+			assert planned.bytes == allocation["bytes"]
 
 
 @pytest.mark.parametrize("kind", ["scalar", "spatial"])
@@ -193,8 +198,7 @@ def test_serial_affine_stage_prepares_envelope_once(reference, kind, precision):
 		# attenuation is of order one; the affine step adds a few roundings.
 		np.testing.assert_allclose(values, reference[f"{kind}_1"], rtol=0, atol=2e-6)
 	assert state.artifacts["phase_filter"].dtype == np.dtype(precision)
-	if kind == "spatial":
-		assert state.artifacts["phase_envelope"].shape == values.shape
+	assert "phase_envelope" not in state.artifacts
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])

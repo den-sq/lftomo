@@ -57,13 +57,15 @@ from lftomo.pipeline import (
 from lftomo.pipeline.core import _log_time
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
+from lftomo.pipeline.core import _StageInput, allocate_output
 from lftomo.pipeline.planning import (
-	PipelinePlan, _overlapped_streaming_peak, reserve_streaming_buffers, stage_output_spec,
+	PipelinePlan, _artifact_keys, _intermediate_request, _overlapped_streaming_peak,
+	_replay_sweeps, _window_runs, reserve_streaming_buffers,
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.pipeline.validation import _fused_reconstruction_start
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
+from lftomo.pipeline.validation import _declarations, _fused_reconstruction_start
+from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -505,7 +507,9 @@ def _reads_ahead(stages: list[Stage], plan: PipelinePlan, windows: int) -> bool:
 	issues the span while they read. The sweep needs another window, the read
 	followed by a CUDA projection span, no center prepass, which reads its
 	window again, and no reconstruction, whose thread would race the next read
-	for retired buffers.
+	for retired buffers. A sweep that keeps its read's rows (#180) reads only
+	the rows each window adds, into the previous read's buffer, so it does not
+	read ahead.
 	"""
 
 	from lftomo.pipeline.planning import ExecutionKind
@@ -517,6 +521,7 @@ def _reads_ahead(stages: list[Stage], plan: PipelinePlan, windows: int) -> bool:
 		and not any(stage.name.startswith("recon.") for stage in stages)
 		and len(plan.segments) > 1 and plan.segments[0].stop == 1
 		and plan.segments[1].kind is ExecutionKind.CUDA_PROJECTION
+		and not any(event._kept for event in plan.allocation_schedule)
 	)
 
 
@@ -674,9 +679,28 @@ def _run_streaming_pipeline(
 			LOG.INFO, out=sys.stderr,
 		)
 	started = time.perf_counter()
-	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
+	declared = _artifact_keys(buffer_plan.steps)
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
+	# The raw rows of the sweep's last read, which the next read takes the rows it shares from (#180).
+	source = buffer_plan.steps[0].output_request
+	retained_key = source.alias_retained if source is not None else None
+	kept_rows = None
+
+	def with_kept_rows(artifacts):
+		return {**artifacts, retained_key: kept_rows} if retained_key is not None else artifacts
+
+	def take_kept_rows(state):
+		nonlocal kept_rows
+		if retained_key is not None:
+			kept_rows = state.artifacts.pop(retained_key)
+
+	def release_kept_rows():
+		nonlocal kept_rows
+		if kept_rows is not None:
+			run_context.storage.unpin(kept_rows.buffer, owner=_RETENTION_PIN)
+			run_context.storage.retire(kept_rows.buffer, role=source.role)
+			kept_rows = None
 
 	def carry(state):
 		carried.update(_persistent_artifacts(state, declared))
@@ -685,7 +709,7 @@ def _run_streaming_pipeline(
 		for key in declared:
 			value = carried.get(key)
 			if run_context.storage is not None and isinstance(value, ManagedBuffer):
-				run_context.storage.retire(value, role=key)
+				run_context.storage.retire(value, role=getattr(value, "role", None))
 		carried.clear()
 
 	def finish_window(state, window, center_artifacts):
@@ -744,10 +768,9 @@ def _run_streaming_pipeline(
 				layout = type(incoming.shape)
 				exist = _read_window(state)
 				index = incoming_window.packed_index(exist, layout)
-				working = run_context.storage.allocate(
-					window.internal.with_pad().shape.to(layout), incoming.dtype, role="raw_staging",
-					reuse_from=("raw_staging", "normalized", "reconstruction"),
-				)
+				working, _ = allocate_output(state, _intermediate_request(BufferSpec(
+					window.internal.with_pad().shape.to(layout), incoming.dtype,
+				)))
 				# Each intermediate region is read once.
 				advise_runs(incoming.path, distribute_npy_read(
 					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
@@ -780,14 +803,15 @@ def _run_streaming_pipeline(
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
 			prepass_stages = window_stages[:prepass_stop]
-			prepass_state = initial_state(window_initial)
+			prepass_state = initial_state(with_kept_rows(window_initial))
 			prepass = _planned_pipeline(
-				prepass_stages, run_scan, backend, window_initial, stage_observer,
+				prepass_stages, run_scan, backend, prepass_state.artifacts, stage_observer,
 				concrete, execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(prepass_state),
 			)
 			prepass_state = prepass.run(prepass_state)
+			take_kept_rows(prepass_state)
 			center_artifacts = _center_artifacts(prepass_state)
 			carry(prepass_state)
 			_retire_window_state(prepass_state, carried)
@@ -818,26 +842,28 @@ def _run_streaming_pipeline(
 				raise ValueError("windowed writers require a reconstruction-producing Stage")
 			return writer.run(state)
 
-		state = initial_state(window_initial)
+		state = initial_state(with_kept_rows(window_initial))
 		if reconstruction_start is None:
 			settle_pending()
 			compute = _planned_pipeline(
-				compute_stages, run_scan, backend, window_initial, stage_observer,
+				compute_stages, run_scan, backend, state.artifacts, stage_observer,
 				concrete, execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = compute.run(state)
+			take_kept_rows(state)
 			carry(state)
 		else:
 			prefix = _planned_pipeline(
 				compute_stages[:reconstruction_start], run_scan, backend,
-				window_initial, stage_observer, concrete,
+				state.artifacts, stage_observer, concrete,
 				execution_observer=execution_observer,
 				dataset=dataset, source_window=window,
 				stage_index_offset=stage_index_offset, **input_options(state),
 			)
 			state = prefix.run(state)
+			take_kept_rows(state)
 			carry(state)
 			settle_pending(writing=True)
 			reconstruction = _planned_pipeline(
@@ -898,6 +924,7 @@ def _run_streaming_pipeline(
 		raise
 	finally:
 		retire_carried()
+		release_kept_rows()
 	aggregated["window_results"] = window_records
 	if output_files:
 		aggregated["output_files"] = output_files
@@ -1066,10 +1093,28 @@ def _log_skipped_stages(run_index: int, stages, plan) -> None:
 			)
 
 
+def _window_artifacts(plan, stages, dataset, scan, initial_artifacts):
+	"""Resolve only the handoffs through the last persistent buffer producer."""
+
+	stop = max(step.index for step in plan.steps if step.artifact_requests) + 1
+	initial = plan.steps[0].input_buffer
+	for window in dataset:
+		buffer = None if initial is None else BufferSpec(
+			window.internal.with_pad().shape.to(initial.layout), initial.dtype,
+		)
+		declarations = _declarations(
+			stages[:stop], scan, dataset, window, initial_artifacts, buffer,
+		)
+		yield {
+			(index, request.artifact_key): request
+			for index, (_, _, _, persistent) in enumerate(declarations) for request in persistent
+		}
+
+
 def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
-	whole_selection: bool, retained_bytes: int,
+	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
 ) -> tuple[int, dict[str, Any]]:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
@@ -1083,23 +1128,23 @@ def _check_shared_memory(
 	for the run report's ``shared_memory_check``.
 	"""
 
-	window_counts = tuple(len(segment.dataset.frange) for segment in segments)
-	prepass_stops = tuple(
-		None if whole_selection else _center_prepass_stop(stages[segment.start:segment.stop])
-		for segment in segments
-	)
-	planned = reserve_streaming_buffers(
-		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
-	)
+	sweeps = []
+	reads_ahead = []
+	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
+		pipeline = stages[segment.start:segment.stop]
+		stop = None if whole_selection else _center_prepass_stop(pipeline)
+		count = len(segment.dataset.frange)
+		declarations = None
+		if (count > 1 or stop is not None) and _artifact_keys(plan.steps):
+			declarations = _window_artifacts(plan, pipeline, segment.dataset, scan, initial_artifacts)
+		sweeps.append(_window_runs(plan, count, stop, declarations))
+		reads_ahead.append(not whole_selection and index == 0 and _reads_ahead(pipeline, plan, count))
+	planned = _replay_sweeps(buffer_plans, sweeps)
 	_writer_start, phase_start, fused = _window_phases(stages[segments[-1].start:segments[-1].stop])
-	reads_ahead = tuple(
-		not whole_selection and index == 0 and _reads_ahead(stages[segment.start:segment.stop], plan, count)
-		for index, (segment, plan, count) in enumerate(zip(segments, buffer_plans, window_counts, strict=True))
-	)
 	overlap = 0 if whole_selection or (phase_start is None and not any(reads_ahead)) else max(
 		0, _overlapped_streaming_peak(
-			buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
-			phase=None if phase_start is None else (phase_start, fused), reads_ahead=reads_ahead,
+			buffer_plans, sweeps, phase=None if phase_start is None else (phase_start, fused),
+			reads_ahead=tuple(reads_ahead),
 		) - planned,
 	)
 	intermediate = 0
@@ -1153,6 +1198,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			window_config: WindowConfig | None = None,
 			source_window: TomoWindow | None = None, whole_selection: bool = False):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
+	from lftomo.pipeline.stages.read import _KEPT_ROWS, _retains_rows
+
 	resolved_scan = resolve_scan(scan_path)
 	scan = resolved_scan.scan
 	backend = backend or NumpyBackend()
@@ -1236,11 +1283,17 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		dataset = segments[0].dataset
 		largest = max(dataset, key=lambda item: item.with_pad().frange.length.nbytes(dataset.dtype))
 		workers = concrete.process_workers or min(4, os.cpu_count() or 1)
+		# Only the source sweep can carry raw rows. An empty slot declares
+		# retention before the first read has a buffer to hand off.
+		first_stages = stages[segments[0].start:segments[0].stop]
+		source_artifacts = initial_artifacts
+		if _retains_rows(first_stages, dataset, prepass=_center_prepass_stop(first_stages) is not None):
+			source_artifacts = {**initial_artifacts, _KEPT_ROWS: None}
 		complete_plan = validate_pipeline(
 			stages,
 			run_scan,
 			backend,
-			available_artifacts=initial_artifacts,
+			available_artifacts=source_artifacts,
 			mode="complete",
 			enable_aliasing=concrete.buffer_aliasing,
 			enable_engine_aliasing=concrete.tomopy_input_aliasing,
@@ -1266,7 +1319,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			)
 			plan = validate_pipeline(
 				stages[segment.start:segment.stop], run_scan, backend,
-				available_artifacts=initial_artifacts, mode="fragment",
+				available_artifacts=source_artifacts if previous is None else initial_artifacts, mode="fragment",
 				initial_buffer=input_buffer,
 				initial_domain=None if previous is None else previous.output_domain,
 				enable_aliasing=concrete.buffer_aliasing,
@@ -1281,10 +1334,13 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				full_output = None if input_buffer is None else BufferSpec(
 					full_window.with_pad().frange.length.to(input_buffer.layout), input_buffer.dtype,
 				)
+				role = _intermediate_request(full_output).role if full_output is not None else None
 				for stage in stages[segment.start:segment.stop]:
-					full_output = stage_output_spec(
-						stage, full_output, run_scan, dataset=dataset, source_window=full_window,
-					)
+					request = stage.output_request(_StageInput(
+						full_output, role, run_scan, dataset, full_window, initial_artifacts, stage,
+					))
+					if request is not None:
+						full_output, role = request.buffer_spec, request.role
 					full_window = stage.output_window(full_window)
 				published = dataset.full_window().with_pad().frange.length.to(full_output.layout)
 				if full_output.shape != published:
@@ -1297,6 +1353,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		retained, initial_artifacts["shared_memory_check"] = _check_shared_memory(
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
+			scan=run_scan, initial_artifacts=initial_artifacts,
 		)
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,

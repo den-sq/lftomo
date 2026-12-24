@@ -32,13 +32,20 @@ to start along Theta; Stages that require complete projection angles still
 return to Y. Theta windows contain the complete selected detector height and
 width plus the phase filter's source context.
 
-Phase Stages request finite source padding through their padding requirements.
-Paganin uses the larger of the geometric Fresnel count and three decay lengths
-at each end; BAC uses three decay lengths at each end. Both round the padded
-transform length up with `next_fast_len`, putting any odd extra sample after
-the window. A row selection is an output region of interest, so its context
-includes neighboring detector rows. Emitted windows retain requested Y/X
-padding; reads copy the nearest detector row and column outside the scan,
+`phase.paganin_filter`, `phase.paganin` and `phase.paganin_phase_absorption`
+accept a positive, finite `pad_decay_lengths` in their Stage parameters.
+The default is 4. For example, `params: {alpha: 1, pad_decay_lengths: 3.5}`
+requests 3.5 decay lengths on each side of Y and X. For alpha or slope,
+the Stage rounds the requested distance up to whole pixels per side,
+then rounds the full padded length up with `next_fast_len`. Any odd extra
+sample goes after the window. There is no geometric minimum.
+
+BAC uses three decay lengths. Multimaterial supplies neither alpha nor
+slope and keeps the geometric Fresnel count. Both retain FFT rounding.
+
+A row selection is an output region of interest, so its context includes
+neighboring detector rows. Emitted windows retain requested
+Y/X padding. Reads copy the nearest detector row and column outside the scan,
 including corners. Finite padding can change phase results near window
 boundaries compared with a full-height transform. Internal numerical FFT
 padding remains separate.
@@ -174,6 +181,14 @@ each window and takes the largest peak; orders that leave the same buffers
 are followed once. A segment that publishes an intermediate does not overlap
 reconstructions.
 
+Preflight checks persistent artifacts in window order, including any center
+prepass. Equal filter signatures need one buffer across windows. A shorter last
+window can change the filter and require space for both versions during the
+handoff. The checked peak can still exceed `measured_shared_memory_bytes`
+because the check covers the largest allowed overlap and reserves each role
+at its largest planned size. A run that would fit with a favorable thread
+order can therefore fail the capacity check.
+
 A sweep whose TIFF read is followed by a CUDA projection span reads each next
 window ahead: the read of window n + 1 runs on the run's worker processes
 while the coordinator issues window n's span. Window n's read Stage starts it
@@ -182,7 +197,9 @@ buffer is allocated, and recorded in window n's read span, while window n
 still holds its own. The sweep needs another window, no center prepass, which
 reads its window again, and no reconstruction, whose thread would take retired
 buffers in an order that depends on timing; the projection sweep of a
-Theta-first run qualifies. Read-ahead does not change results. An error
+Theta-first run qualifies. A sweep that keeps its read's rows (#180) reads
+only the rows each window adds, into the last read's buffer, so it does not
+read ahead. Read-ahead does not change results. An error
 reading window n + 1 is raised by that window's read Stage, after window n has
 finished; if window n fails, the runner cancels the next read, waits for the
 shares already reading, and raises window n's error. The shared-memory check

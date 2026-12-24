@@ -76,14 +76,15 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
   workspace: dtype, initialization, and padding the algorithm generates itself
   (for example `stripe.fw`'s mirrored Θ extension), which it still expresses
   through `TomoWindow`. The extent on the windowed axis comes from the window,
-  not from the Stage or the executor. Temporary work is separate from published
-  `managed_artifacts` and prefix-cache state.
-- Each stage may declare and create artifacts, persistent read-only
-  allocations: declare them in `StageContract.managed_artifacts` and create
-  them with `lftomo.pipeline.core.run_artifact`. A declared artifact with a
-  signature is kept across the windows of a segment and rebuilt only when its
-  signature changes. If the stage declares but does not create an artifact,
-  the prefix cache skips it. There is no separate registry.
+  not from the Stage or the executor. Temporary work is separate from
+  persistent artifacts and prefix-cache state.
+- Declare persistent read-only buffers in `Stage.artifact_requests(input_spec)`.
+  Each `ArtifactRequest` owns the key, buffer spec, role, build signature and
+  optional comparison function. Pass it to `run_artifact(state, request, build)`
+  in `lftomo.pipeline.core`. Preflight and execution use the same signature
+  comparison to reuse a buffer across windows of a segment. The requests are
+  the sole source of persistent keys for the runner and prefix cache. The
+  cache skips artifacts the Stage did not create.
 - Declare unavoidable output temporaries created by external numerical
   libraries. Do not promise zero allocation when the external API cannot
   provide it.

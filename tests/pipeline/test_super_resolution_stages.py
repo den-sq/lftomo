@@ -8,7 +8,7 @@ import pytest
 import lftomo.pipeline.stages.super_resolve as super_resolve_module
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import LocalArray, Pipeline, PipelineRunContext
-from lftomo.pipeline.stages import DRHTStage, LDMStage, STAGE_REGISTRY, create_stage
+from lftomo.pipeline.stages import DRHTStage, HelicalIndexRemapStage, LDMStage, STAGE_REGISTRY, create_stage
 from lftomo.pipeline.stages.super_resolve import _DRHT_SCRATCH_NAMES
 from lftomo.util.shapes import SinoOrder
 from tests.sample_data import attach_source_geometry
@@ -75,13 +75,15 @@ class _FakeTensor:
 		return self.values
 
 
-def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch):
+@pytest.mark.parametrize("helical_crop", [False, True])
+def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch, helical_crop):
 	config = StageConfig(
 		kind="super_resolve",
 		algorithm="drht",
 		params={"patch_size": 3, "patch_overlap": 1 / 3},
 	)
-	working = np.arange(2 * 3 * 6, dtype=np.float32).reshape(2, 3, 6)
+	rows = 4 if helical_crop else 2
+	working = np.arange(rows * 3 * 6, dtype=np.float32).reshape(rows, 3, 6)
 	stage = create_stage(config)
 	fake_torch = SimpleNamespace(
 		cuda=SimpleNamespace(is_available=lambda: False),
@@ -105,11 +107,15 @@ def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch):
 	with PipelineRunContext(max_workers=1) as context:
 		state = _state(working, config, np.ones(3, dtype=bool))
 		state.storage = context.storage
+		expected = working
+		if helical_crop:
+			state = HelicalIndexRemapStage(pitch_px_per_projection=1).run(state)
+			expected = np.stack((working[:2, 0], working[1:3, 1], working[2:, 2]), axis=1)
 		result = stage.run(state)
 		output = np.asarray(result.working_array).copy()
 		events = context.storage.allocation_events
 
-	np.testing.assert_allclose(output, working)
+	np.testing.assert_allclose(output, expected)
 	assert list(grids[1]) == [slice(0, 3), slice(2, 5), slice(3, 6)]
 	assert all(event["role"] != "super_resolution_assembly" for event in events)
 	for name in _DRHT_SCRATCH_NAMES:
@@ -122,6 +128,42 @@ def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch):
 			event["action"] == "retire" and event["role"] == role
 			for event in events
 		)
+
+
+def _ldm_stage(monkeypatch, tmp_path, restore):
+	monkeypatch.setitem(sys.modules, "test_ldm_engine", SimpleNamespace(restore_sinograms=restore))
+	config = tmp_path / "config.yaml"
+	checkpoint = tmp_path / "checkpoint.pt"
+	config.touch()
+	checkpoint.touch()
+	return LDMStage(
+		repo_path=tmp_path, config_path=config, checkpoint_path=checkpoint,
+		module="test_ldm_engine", device="cpu",
+	)
+
+
+def test_ldm_stores_array_like_results_in_sinogram_order(monkeypatch, tmp_path):
+	working = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+	state = _state(working, StageConfig(kind="super_resolve", algorithm="ldm"), [True] * 3)
+	stage = _ldm_stage(monkeypatch, tmp_path, lambda volume, **kwargs: (volume + 1).tolist())
+
+	result = stage.run(state)
+
+	assert result.working_array.dtype == np.float32
+	np.testing.assert_array_equal(np.asarray(result.working_array), working + 1)
+
+
+@pytest.mark.parametrize("angles", [1, 4])
+def test_ldm_rejects_changed_angle_count_before_allocation(monkeypatch, tmp_path, angles):
+	working = np.ones((2, 3, 4), dtype=np.float32)
+	state = _state(working, StageConfig(kind="super_resolve", algorithm="ldm"), [True] * 3)
+	stage = _ldm_stage(monkeypatch, tmp_path, lambda **kwargs: np.zeros((angles, 2, 4)))
+
+	with PipelineRunContext(max_workers=1) as context:
+		state.storage = context.storage
+		with pytest.raises(ValueError, match=rf"super_resolve.ldm.*\({angles}, 2, 4\).*expected.*\(3, 2, 4\)"):
+			stage.run(state)
+		assert not context.storage.allocation_events
 
 
 def test_ldm_requires_restored_external_assets_without_fallback():

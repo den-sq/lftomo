@@ -27,31 +27,23 @@ from lftomo.config import (
 	UniformAngleSource,
 )
 from lftomo.pipeline.core import (
-	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
+	BoundedWorkRequest, BufferSpec, OutputRequest, PipelineState, Stage, StageContract, StageParams,
+	_StageInput, allocate_output,
 )
 from lftomo.pipeline.domains import DataDomain
-from lftomo.storage import ManagedBuffer
-from lftomo.util.shapes import DataShape, FlatFieldOrder, GenericOrder, ProjOrder, SinoOrder, Theta, X
-from lftomo.util.window import TomoWindow
+from lftomo.storage import ManagedBuffer, _RETENTION_PIN
+from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, Theta, X
+from lftomo.util.window import TomoDataSet, TomoWindow
 
 
-def _output_contract(order: str, *, required_metadata: tuple[str, ...],
-		produces_artifacts: tuple[str, ...] = ()) -> StageContract:
+def _output_contract(order: str, *, required_metadata: tuple[str, ...]) -> StageContract:
 	return StageContract(
 		produces=ProjOrder if order == "projection" else SinoOrder,
 		cacheable_prefix=True,
 		produces_domain=DataDomain.RAW,
 		window_axes=("Theta", "Y"),
 		required_metadata=required_metadata,
-		produces_artifacts=produces_artifacts,
-		managed_artifacts=produces_artifacts,
 	)
-
-
-def _storage(state: PipelineState):
-	if state.storage is None:
-		raise RuntimeError("read stages require an active PipelineRunContext")
-	return state.storage
 
 
 def _source_angles(
@@ -294,6 +286,101 @@ def _projection_write_region(state: PipelineState, stage: Stage) -> tuple[tuple[
 	)
 
 
+# Window retention (#180). When a sweep keeps rows, the runner hands each read this private
+# artifact: the raw buffer of the sweep's last read, or None before the first. The read takes
+# the rows both windows hold from it, reads only the rest, and leaves its own buffer in its
+# place, pinned so that no allocation reuses it before the next read.
+_KEPT_ROWS = "_kept_rows"
+
+
+@dataclass(frozen=True)
+class _KeptRows:
+	"""A raw read buffer kept for the next read, and the read window whose rows it holds."""
+
+	buffer: ManagedBuffer
+	window: TomoWindow
+
+
+def _retains_rows(stages, dataset: TomoDataSet, *, prepass: bool) -> bool:
+	"""Whether a windowed sweep that starts at the source keeps each read's rows for the next read.
+
+	The Stage after the read must be a normalization: it copies the raw rows into its own
+	output (``_normalization_output``), so no Stage writes the kept rows. Consecutive Y
+	windows share their padding rows, and a center prepass reads its window twice. A
+	whole-volume run keeps nothing: one more raw volume would outweigh one read.
+	"""
+
+	if len(stages) < 2 or not stages[0].name.startswith("read.") or not stages[1].name.startswith("normalize."):
+		return False
+	if len(dataset.frange) < 2:
+		return False
+	pad = dataset.pad_before + dataset.pad_after
+	return prepass or (dataset.step.names == ("Y",) and pad.Y > 0)
+
+
+def _shared_rows(held: TomoWindow, read: TomoWindow) -> tuple[TomoWindow, TomoWindow, TomoWindow | None] | None:
+	"""The rows of ``read`` that a buffer laid out for ``held`` already holds.
+
+	Both are read windows of one sweep (``_read_window``). Returns the shared rows as placed
+	in the held buffer and in the read's buffer, and the window of the rows still to read
+	(None when every row is shared). Returns None when the buffers differ in layout,
+	projections or columns, or when the shared rows do not start the read.
+	"""
+
+	if held.with_pad().shape != read.with_pad().shape:
+		return None
+	if any(held.axis_slice(axis) != read.axis_slice(axis) for axis in ("Theta", "X")):
+		return None
+	rows, held_rows = read.axis_slice("Y"), held.axis_slice("Y")
+	stop = min(rows.stop, held_rows.stop)
+	if held_rows.start > rows.start or stop <= rows.start:
+		return None
+
+	def rows_of(window, before, after):
+		return window.rescope(
+			pad=replace(window.pad_before, Y=window.pad_before.Y + before),
+			pad_after=replace(window.pad_after, Y=window.pad_after.Y + after),
+		)
+
+	fresh = None if stop == rows.stop else rows_of(read, stop - rows.start, 0)
+	return (
+		rows_of(held, rows.start - held_rows.start, held_rows.stop - stop),
+		rows_of(read, 0, rows.stop - stop),
+		fresh,
+	)
+
+
+def _move_rows(target: np.ndarray, source: np.ndarray, layout: type[DataShape],
+		target_rows: slice, source_rows: slice) -> None:
+	"""Copy rows between raw buffers, which may be the same buffer, without a temporary copy.
+
+	Rows move in blocks no longer than the distance they move, in the order that copies each
+	row before it is overwritten, so no block overlaps the rows it is copied from.
+	"""
+
+	distance = target_rows.start - source_rows.start
+	count = source_rows.stop - source_rows.start
+	same = np.may_share_memory(target, source)
+	if same and distance == 0:
+		return
+	step = abs(distance) if same else count
+	starts = range(0, count, step)
+	for start in (reversed(starts) if distance > 0 else starts):
+		stop = min(start + step, count)
+		target[layout.point_index(Y=slice(target_rows.start + start, target_rows.start + stop))] = (
+			source[layout.point_index(Y=slice(source_rows.start + start, source_rows.start + stop))]
+		)
+
+
+def _keep_rows(result: PipelineState, request: OutputRequest, read_window: TomoWindow) -> PipelineState:
+	"""Leave this read's buffer for the sweep's next read, when the sweep keeps rows."""
+
+	if request.alias_retained is not None:
+		result.storage.pin(result.working_array, owner=_RETENTION_PIN)
+		result.artifacts[request.alias_retained] = _KeptRows(result.working_array, read_window)
+	return result
+
+
 def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 	"""Derive read precision from canonical source/work dtypes."""
 
@@ -306,19 +393,52 @@ def read_output_dtype(stage: Stage, window: TomoWindow) -> np.dtype:
 def _bind_source_state(
 	state: PipelineState,
 	working,
-	read_window: TomoWindow,
-	stage: Stage,
 ) -> PipelineState:
-	shape = read_window.with_pad().frange.length.to(type(working.shape))
-	if working.shape != shape or np.dtype(working.dtype) != read_output_dtype(stage, read_window):
-		raise ValueError("read allocation disagrees with the planned source window")
 	result = state.with_array(working, domain=DataDomain.RAW)
 	if result.dataset is not state.dataset or result.source_window is not state.source_window:
 		raise AssertionError("read replaced canonical plan geometry")
 	return result
 
 
-class HDF5DxchangeReadStage(Stage):
+class _ReadStage(Stage):
+	def output_request(self, input_spec):
+		window = input_spec.source_window
+		return OutputRequest(
+			buffer_spec=BufferSpec(
+				window.with_pad().frange.length.to(self.contract.produces), read_output_dtype(self, window),
+			),
+			role="raw_staging", reuse_from=("raw_staging", "reconstruction"),
+			alias_retained=_KEPT_ROWS if _KEPT_ROWS in input_spec.artifacts else None,
+		)
+
+	def _allocate_read(self, state, read_window):
+		"""Claim the declared output and move any shared rows before reading the rest."""
+
+		if state.storage is None:
+			raise RuntimeError("read stages require an active PipelineRunContext")
+		request = self.output_request(self._input(state))
+		memory, _ = allocate_output(state, request)
+		kept = request._retained(state)
+		if kept is None:
+			return memory, read_window, request
+
+		# A different extent or no overlap requires a full read, even when
+		# the retained segment has enough capacity for the new window.
+		shared = _shared_rows(kept.window, read_window)
+		fresh = read_window
+		if shared is not None and kept.buffer.dtype == memory.dtype:
+			held, placed, fresh = shared
+			_move_rows(
+				memory.array(), kept.buffer.array(), self.contract.produces,
+				placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
+			)
+		state.storage.unpin(kept.buffer, owner=_RETENTION_PIN)
+		if memory.name != kept.buffer.name:
+			state.storage.retire(kept.buffer, role=request.role)
+		return memory, fresh, request
+
+
+class HDF5DxchangeReadStage(_ReadStage):
 	"""Read projections and optional calibration fields from dxchange HDF5."""
 
 	name = "read.hdf5_dxchange"
@@ -350,25 +470,34 @@ class HDF5DxchangeReadStage(Stage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		artifacts = ("white_fields", "dark_fields") if params.calibration_policy == "required" else ()
-		return replace(
-			cls.contract,
-			produces=ProjOrder if params.order == "projection" else SinoOrder,
-			produces_artifacts=artifacts, managed_artifacts=artifacts,
-		)
+		return replace(cls.contract, produces=ProjOrder if params.order == "projection" else SinoOrder)
 
-	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+	def bounded_work_requests(self, input_spec: _StageInput) -> tuple[BoundedWorkRequest, ...]:
 		if self.params.noise is None:
 			return ()
-		return tuple(BoundedWorkRequest(
-			f"_noise_{name}", BufferSpec(X(input_spec.shape.X), np.float64), f"noise_{name}",
-		) for name in ("dark", "sigma", "samples"))
+		import h5py
 
-	def _add_noise(self, state: PipelineState) -> None:
+		source = input_spec.scan.projections
+		with h5py.File(source.path, "r") as handle:
+			if source.dark_path not in handle:
+				raise ValueError(f"raw noise requires dark dataset {source.dark_path!r}")
+			dark = handle[source.dark_path]
+			physical = input_spec.dataset.physical_shape
+			if dark.ndim != 3 or dark.shape[0] == 0 or dark.shape[1:] != (physical.Y, physical.X):
+				raise ValueError("raw noise requires non-empty dark frames matching the detector")
+			shape = input_spec.source_window.internal.with_pad().shape
+			fields = BufferSpec(GenericOrder(dark.shape[0], shape.Y, shape.X), dark.dtype)
+		return (BoundedWorkRequest("dark_fields", fields, "dark_fields"),) + tuple(
+			BoundedWorkRequest(f"_noise_{name}", BufferSpec(X(shape.X), np.float64), f"noise_{name}")
+			for name in ("dark", "sigma", "samples")
+		)
+
+	def _add_noise(self, state: PipelineState, handle, window: TomoWindow) -> None:
+		"""Add noise to the rows of ``window``, the rows this read fetched."""
+
 		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
 
 		noise = self.params.noise
-		window = _read_window(state)
 		requests = _prepare_bounded_work(state, (self,))
 		try:
 			columns = window.internal.axis_slice("X")
@@ -376,10 +505,13 @@ class HDF5DxchangeReadStage(Stage):
 			sigma = state.artifacts["_noise_sigma"].array()[columns]
 			samples = state.artifacts["_noise_samples"].array()[columns]
 			fields = state.artifacts["dark_fields"].array()
+			handle[state.scan.projections.dark_path].read_direct(
+				fields, source_sel=np.s_[:, window.axis_slice("Y"), :],
+				dest_sel=np.s_[:, window.internal.axis_slice("Y"), columns],
+			)
 			working = np.asarray(state.working_array)
 			for row, source_row in zip(window.internal.int_iter("Y"), window.int_iter("Y")):
-				# NumPy median owns an unavoidable dark-frame-by-X temporary;
-				# preserve the calibration input artifact for downstream consumers.
+				# NumPy median owns an unavoidable dark-frame-by-X temporary.
 				np.median(fields[:, row, columns], axis=0, out=dark)
 				for projection, source_projection in zip(
 					window.internal.int_iter("Theta"), window.int_iter("Theta"),
@@ -411,7 +543,6 @@ class HDF5DxchangeReadStage(Stage):
 		read_window = _read_window(state)
 		dataset = state.dataset
 		layout = self.contract.produces
-		shape = read_window.with_pad().frange.length.to(layout)
 
 		with h5py.File(source.path, "r") as handle:
 			if source.data_path not in handle:
@@ -427,92 +558,48 @@ class HDF5DxchangeReadStage(Stage):
 				)
 			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
 				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory = _storage(state).allocate(
-				shape, read_output_dtype(self, read_window), role="raw_staging",
-				reuse_from=("raw_staging", "reconstruction"),
-			)
+			memory, rows, request = self._allocate_read(state, read_window)
 			target = memory.array()
-			selection = read_window.index
-			if layout is ProjOrder and data.chunks is None and data.compression is None:
-				data.read_direct(target, source_sel=selection, dest_sel=read_window.internal.index)
-				read_strategy = "direct"
+			direct = layout is ProjOrder and data.chunks is None and data.compression is None
+			read_strategy = "direct" if direct else "bounded_scratch"
+			if rows is not None and direct:
+				data.read_direct(target, source_sel=rows.index, dest_sel=rows.internal.index)
 				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
-			else:
-				read_strategy = "bounded_scratch"
-				selected_count = shape.Theta
+			elif rows is not None:
+				selected_count = read_window.internal.shape.Theta
 				chunk = min(32, selected_count)
-				theta_slice = read_window.axis_slice("Theta")
-				y_slice = read_window.axis_slice("Y")
+				theta_slice = rows.axis_slice("Theta")
+				y_slice = rows.axis_slice("Y")
 				for offset in range(0, selected_count, chunk):
 					count = min(chunk, selected_count - offset)
 					start = theta_slice.start + offset * theta_slice.step
 					stop = start + count * theta_slice.step
 					scratch = np.empty(
-						(count, read_window.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
+						(count, rows.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
 					)
 					data.read_direct(
 						scratch,
 						source_sel=np.s_[start:stop:theta_slice.step, y_slice, :],
 					)
 					target[layout.point_index(
-						Theta=slice(offset, offset + count), Y=read_window.internal.axis_slice("Y"),
-						X=read_window.internal.axis_slice("X"),
+						Theta=slice(offset, offset + count), Y=rows.internal.axis_slice("Y"),
+						X=rows.internal.axis_slice("X"),
 					)] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
 
-			artifacts = dict(state.artifacts)
-			artifacts["hdf5_read_strategy"] = read_strategy
-			calibration_inputs = []
-			if self.params.calibration_policy != "ignore":
-				missing = [
-					path for path in (source.white_path, source.dark_path) if path not in handle
-				]
-				if missing and self.params.calibration_policy == "required":
-					raise ValueError(
-						"dxchange calibration dataset(s) missing: " + ", ".join(missing)
-					)
-				if not missing:
-					calibration_inputs.extend((
-						("white_fields", source.white_path), ("dark_fields", source.dark_path),
-					))
-			noise_dark_only = self.params.noise is not None and not calibration_inputs
-			if noise_dark_only:
-				if source.dark_path not in handle:
-					raise ValueError(f"raw noise requires dark dataset {source.dark_path!r}")
-				calibration_inputs.append(("dark_fields", source.dark_path))
-			for artifact_name, path in calibration_inputs:
-				calibration = handle[path]
-				if self.params.noise is not None and artifact_name == "dark_fields" and (
-					calibration.ndim != 3 or calibration.shape[0] == 0
-					or calibration.shape[1:] != (dataset.physical_shape.Y, dataset.physical_shape.X)
-				):
-					raise ValueError("raw noise requires non-empty dark frames matching the detector")
-				artifact_shape = GenericOrder(calibration.shape[0], shape.Y, shape.X)
-				artifact = _storage(state).allocate(
-					artifact_shape, calibration.dtype, role=artifact_name,
-					reuse_from=(artifact_name,) if noise_dark_only else (),
-				)
-				calibration.read_direct(
-					artifact.array(), source_sel=np.s_[:, read_window.axis_slice("Y"), :],
-					dest_sel=np.s_[
-						:, read_window.internal.axis_slice("Y"), read_window.internal.axis_slice("X"),
-					],
-				)
-				artifacts[artifact_name] = artifact
-		result = _bind_source_state(state, memory, read_window, self)
-		result.artifacts = artifacts
-		try:
-			if self.params.noise is not None:
-				self._add_noise(result)
-			_fill_generated_edges(target, read_window.internal, layout)
-			for artifact_name, _path in calibration_inputs:
-				_fill_generated_edges(result.artifacts[artifact_name].array(), read_window.internal, FlatFieldOrder)
-		finally:
-			if noise_dark_only:
-				_storage(result).retire(result.artifacts.pop("dark_fields"), role="dark_fields")
-		return result
+			if self.params.calibration_policy == "required":
+				missing = [path for path in (source.white_path, source.dark_path) if path not in handle]
+				if missing:
+					raise ValueError("dxchange calibration dataset(s) missing: " + ", ".join(missing))
+			result = _bind_source_state(state, memory)
+			result.artifacts["hdf5_read_strategy"] = read_strategy
+			# Kept rows already carry their noise; it depends only on each row and projection.
+			if self.params.noise is not None and rows is not None:
+				self._add_noise(result, handle, rows)
+		_fill_generated_edges(target, read_window.internal, layout)
+		return _keep_rows(result, request, read_window)
 
 
-class TIFFStackReadStage(Stage):
+class TIFFStackReadStage(_ReadStage):
 	"""Read a naturally sorted TIFF stack through lftomo's direct-byte reader."""
 
 	name = "read.tiff_stack"
@@ -569,7 +656,7 @@ class TIFFStackReadStage(Stage):
 			raise AssertionError("a read started for another window")
 		if started.futures:
 			started.executor._collect(started.futures)
-		return _bind_source_state(state, started.memory, _read_window(state), self)
+		return _keep_rows(_bind_source_state(state, started.memory), started.request, started.read_window)
 
 	def _start_read(self, state: PipelineState) -> _StartedRead:
 		"""Allocate the window's raw buffer and start reading it.
@@ -594,23 +681,25 @@ class TIFFStackReadStage(Stage):
 			files = self._source_files(state.scan.projections)
 		read_window = _read_window(state)
 		layout = self.contract.produces
-		shape = read_window.with_pad().frange.length.to(layout)
-		memory = _storage(state).allocate(
-			shape, dataset.dtype, role="raw_staging",
-			reuse_from=("raw_staging", "reconstruction"),
-		)
-		physical_shape, sources, swap = _tiff_read_sources(files, memory, read_window, dataset.source_page_offset)
+		# In a sweep that keeps rows (#180), the declared buffer already holds the
+		# rows this window shares with the last read; only ``rows`` are read.
+		memory, rows, request = self._allocate_read(state, read_window)
+		started = dict(window=state.source_window, memory=memory, request=request, read_window=read_window)
+		if rows is None:
+			_fill_generated_edges(memory.array(), read_window.internal, layout)
+			return _StartedRead(**started)
+		physical_shape, sources, swap = _tiff_read_sources(files, memory, rows, dataset.source_page_offset)
 		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
 		if executor is None or not isinstance(memory, ManagedBuffer):
-			_read_tiff_share(memory, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources, swap)
-			return _StartedRead(state.source_window, memory)
+			_read_tiff_share(memory, rows, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources, swap)
+			return _StartedRead(**started)
 		count = min(self.params.workers or executor.max_workers, executor.max_workers, len(sources))
 		bounds = [len(sources) * share // count for share in range(count + 1)]
 		futures = executor._submit(_read_tiff_share, (
-			(memory, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop], swap)
+			(memory, rows, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop], swap)
 			for start, stop in zip(bounds, bounds[1:])
 		))
-		return _StartedRead(state.source_window, memory, futures, executor)
+		return _StartedRead(**started, futures=futures, executor=executor)
 
 
 @dataclass(frozen=True)
@@ -619,6 +708,8 @@ class _StartedRead:
 
 	window: TomoWindow
 	memory: ManagedBuffer
+	request: OutputRequest
+	read_window: TomoWindow
 	futures: tuple = ()
 	executor: object = None
 
@@ -630,22 +721,25 @@ class _StartedRead:
 
 
 def _read_tiff_share(
-	memory, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources, swap: bool = False,
+	memory, rows: TomoWindow, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources,
+	swap: bool = False,
 ) -> None:
 	"""Read one share of a window's files into the held buffer and generate their projections' edges.
 
-	``projections`` holds the buffer's Theta positions of ``sources``. Rows are
-	copied as stored; with ``swap`` the files are in the other byte order, so the
-	rows read are swapped in place before each projection's edges are made from
-	its own rows and columns.
+	``projections`` holds the buffer's Theta positions of ``sources``. Only the
+	rows of ``rows``, a rescope of ``read_window`` that may leave out rows the
+	buffer already holds, are read. Rows are copied as stored; with ``swap``
+	the files are in the other byte order, so the rows read are swapped in
+	place before each projection's edges are made from the read window's own
+	rows and columns.
 	"""
 	from lftomo.util.io import _read_tiff_files
 
-	_read_tiff_files(memory, read_window, physical_shape, projections, sources)
+	_read_tiff_files(memory, rows, physical_shape, projections, sources)
 	layout = type(memory.shape)
 	held = memory.array()[projections.slice_index(memory.shape)]
 	if swap:
-		rows, columns = read_window.internal.axis_slice("Y"), read_window.internal.axis_slice("X")
-		read = held[:, rows, columns] if layout is ProjOrder else held[rows, :, columns]
+		read_rows, columns = rows.internal.axis_slice("Y"), rows.internal.axis_slice("X")
+		read = held[:, read_rows, columns] if layout is ProjOrder else held[read_rows, :, columns]
 		read.byteswap(inplace=True)
 	_fill_generated_edges(held, read_window.internal, layout)

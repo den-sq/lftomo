@@ -291,6 +291,9 @@ class FileBackedNPArray(ManagedBuffer):
 		return type(self), (self.__path, self.__base_shape, self.__views, self.__mode)
 
 
+_RETENTION_PIN = "window_retention"
+
+
 def select_buffer_alias(
 	required: int, retired: dict[str, list[str]], reuse_from: tuple[str, ...], *,
 	capacity: Callable[[str], int], pinned: Callable[[str], bool],
@@ -302,6 +305,10 @@ def select_buffer_alias(
 	without constructing or importing a production allocator or storage backend.
 	"""
 
+	# A retained segment carries live data. A retired candidate, even one
+	# with the same role, cannot supply those contents.
+	if alias_from is not None and proof == _RETENTION_PIN:
+		reuse_from = ()
 	for role in reuse_from:
 		for candidate in retired.get(role, ()):
 			if not pinned(candidate) and capacity(candidate) >= required:

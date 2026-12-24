@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Literal
+from typing import Callable, Literal
 
 import numpy as np
 from pydantic import Field, model_validator
 from scipy.fft import next_fast_len
 
 from lftomo.pipeline.core import (
+	ArtifactRequest, BoundedWorkRequest, BufferSpec,
 	PadRequirement,
 	PipelineState,
 	ProjectionStage,
@@ -37,25 +38,28 @@ from .read import _fill_generated_edges, _read_window
 
 @dataclass(frozen=True)
 class PaganinPadRequirement(PadRequirement):
-	"""Finite Fresnel and material-decay context on the transformed axes."""
+	"""Four decay lengths per side by default, or Fresnel padding without alpha or slope."""
 
 	alpha: float | None = None
 	slope: float | None = None
 	phase_fft_passes: int = 1
+	pad_decay_lengths: float = 4.0
 
 	def __post_init__(self):
 		super().__post_init__()
 		if self.phase_fft_passes < 1:
 			raise ValueError("phase FFT passes must be positive")
+		if not 0 < self.pad_decay_lengths < np.inf:
+			raise ValueError("pad_decay_lengths must be positive and finite")
 
 	def resolve(self, scan, input_shape, *, physical_shape=None):
 		before, after = super().resolve(scan, input_shape, physical_shape=physical_shape)
 		wavelength = _wavelength(float(scan.energy_keV))
 		fresnel = np.pi * wavelength * float(scan.ssd_cm) / (float(scan.pixel_size_um) * 1e-4) ** 2
 		alpha = self.alpha if self.slope is None else 4 * np.pi * self.slope / (wavelength * 1e-2)
-		needed = int(np.ceil(fresnel))
-		if alpha is not None:
-			needed = max(needed, 2 * int(np.ceil(3 * np.sqrt(alpha * fresnel) / (2 * np.pi))))
+		needed = int(np.ceil(fresnel)) if alpha is None else 2 * int(
+			np.ceil(self.pad_decay_lengths * np.sqrt(alpha * fresnel) / (2 * np.pi))
+		)
 		length = input_shape + self.future_pad[0] + self.future_pad[1]
 		added = ProjOrder(0, *(
 			next_fast_len(getattr(length, axis) + needed) - getattr(length, axis)
@@ -85,15 +89,14 @@ class BacPadRequirement(PadRequirement):
 
 
 def _managed_phase_filter(
-	state: PipelineState, values: Callable[[], np.ndarray], shape: ImgSlice, dtype,
-	signature: tuple, matches: Callable[[Any, Any], bool] | None = None,
+	state: PipelineState, request: ArtifactRequest, values: Callable[[], np.ndarray],
 ) -> np.ndarray:
 	"""Publish the read canvas's Fourier filter as a shared run artifact."""
 
 	def build(out):
 		out[...] = values()
 
-	return run_artifact(state, "phase_filter", signature, shape, dtype, build, matches=matches)
+	return run_artifact(state, request, build)
 
 
 # Planes per float32 Paganin transform on CUDA. A cuFFT plan's work area grows
@@ -120,112 +123,89 @@ def _paganin_filter_shape(shape, precision: str) -> ImgSlice:
 	return ImgSlice(shape.Y, shape.X if precision == "float64" else shape.X // 2 + 1)
 
 
-def _resolved_phase_filter(
-	state: PipelineState, shape: tuple[int, int], alpha: float, precision: str = "float64",
-) -> np.ndarray:
-	signature = (
-		"paganin", shape, float(alpha), float(state.scan.energy_keV),
-		float(state.scan.pixel_size_um), float(state.scan.ssd_cm), precision,
-	)
-	allocation = _paganin_filter_shape(ImgSlice(*shape), precision)
+def _resolved_phase_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
+	_, shape, alpha, energy_kev, pixel_size_um, ssd_cm, _precision = request.signature
+	columns = request.buffer_spec.shape.X
 	return _managed_phase_filter(
-		state,
+		state, request,
 		# The float32 half spectrum is the float64 transfer rounded once.
 		lambda: _paganin_transfer(
-			shape,
-			alpha=alpha,
-			energy_kev=state.scan.energy_keV,
-			pixel_size_um=state.scan.pixel_size_um,
-			ssd_cm=state.scan.ssd_cm,
-		)[:, :allocation.X],
-		allocation, np.dtype(precision), signature,
+			shape, alpha=alpha, energy_kev=energy_kev, pixel_size_um=pixel_size_um, ssd_cm=ssd_cm,
+		)[:, :columns],
 	)
 
 
 def prepare_phase_filter(stage: Stage, state: PipelineState) -> None:
 	"""Create one shared filter before projection workers are dispatched."""
 
-	if getattr(stage.params, "slope", None) is not None and not stage.params.enabled:
+	input_spec = stage._input(state)
+	requests = stage.artifact_requests(input_spec)
+	if not requests:
 		return
-	reads = stage._window(state, read=True)
-	shape = (reads.internal.shape.Y, reads.internal.shape.X)
-	precision = _phase_precision(stage.params)
+	request, = requests
 	if getattr(stage.params, "slope", None) is None:
-		_resolved_phase_filter(state, shape, stage.params.alpha, precision)
+		_resolved_phase_filter(state, request)
 	else:
-		_resolved_slope_filter(
-			state, shape, slope=stage.params.slope, pad=stage.params.fft_pad, precision=precision,
-		)
-		_prepare_material_envelope(stage, state)
+		_resolved_slope_filter(state, request)
+		if "phase_envelope" in state.artifacts:
+			_prepare_material_envelope(stage, state)
+
+
+def _slope_geometry(shape, pad):
+	window = phase_fft_window((shape.Y, shape.X), pad)
+	canvas = window.with_pad().shape
+	return window, ImgSlice(canvas.Y, canvas.X // 2 + 1)
 
 
 def slope_filter_shape(shape, pad: bool) -> ImgSlice:
 	"""Derive the shared real-frequency allocation from its canonical canvas."""
-	canvas = phase_fft_window((shape.Y, shape.X), pad).with_pad().shape
-	return ImgSlice(canvas.Y, canvas.X // 2 + 1)
+	return _slope_geometry(shape, pad)[1]
 
 
-def _resolved_slope_filter(
-	state: PipelineState, shape: tuple[int, int], *, slope: float, pad: bool,
-	precision: str = "float64",
-) -> np.ndarray:
-	window = phase_fft_window(shape, pad)
-	pixel_m, distance_m = state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2
-	signature = ("slope", window, pixel_m, distance_m, slope, precision)
+def _slope_matches(previous, signature):
+	return (
+		previous[0] == "slope" and previous[2:] == signature[2:]
+		and previous[1].shape == signature[1].shape
+		and previous[1].pad_before == signature[1].pad_before
+		and previous[1].pad_after == signature[1].pad_after
+	)
 
-	def matches(previous, signature):
-		return (
-			previous[0] == "slope" and previous[2:] == signature[2:]
-			and previous[1].shape == signature[1].shape
-			and previous[1].pad_before == signature[1].pad_before
-			and previous[1].pad_after == signature[1].pad_after
-		)
 
+def _slope_filter_request(input_spec, slope, precision: str = "float64"):
+	window, shape = input_spec._geometry
+	scan = input_spec.scan
+	return ArtifactRequest(
+		"phase_filter", BufferSpec(shape, np.dtype(precision)), "phase_filter",
+		("slope", window, scan.pixel_size_um * 1e-6, scan.ssd_cm * 1e-2, slope, precision),
+		matches=_slope_matches,
+	)
+
+
+def _resolved_slope_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
+	_, window, pixel_m, distance_m, slope, _precision = request.signature
 	return _managed_phase_filter(
-		state, lambda: slope_denominator(window, pixel_m, distance_m, slope),
-		slope_filter_shape(ImgSlice(*shape), pad), np.dtype(precision), signature, matches,
+		state, request, lambda: slope_denominator(window, pixel_m, distance_m, slope),
 	)
 
 
 def _prepare_material_envelope(stage: Stage, state: PipelineState) -> None:
 	"""Normalize the config boundary once into the window's owned envelope."""
 
-	value = stage.params.envelope_m
-	if value is None or stage.params.material_alpha == 0:
-		return
-	value = np.asarray(value)
-	previous = state.artifacts.get("phase_envelope")
-	if value.ndim == 0:
-		state.artifacts["phase_envelope"] = float(value)
-		if state.storage is not None and hasattr(previous, "name"):
-			state.storage.retire(previous, role="phase_envelope")
-		return
+	value = np.asarray(stage.params.envelope_m)
 	physical = state.dataset.physical_shape
 	exist = _read_window(state)
 	full = np.broadcast_to(value, physical.as_tuple())
 	selected = full[tuple(exist.axis_slice(axis) for axis in ("Theta", "Y", "X"))]
 	selected = selected.transpose(tuple(ProjOrder.axis_of(axis) for axis in state.working_array.shape.names))
-	if state.storage is None:
-		if exist.with_pad().shape == exist.shape:
-			state.artifacts["phase_envelope"] = np.asarray(selected, dtype=np.float32)
-			return
-		envelope = np.empty(state.working_array.shape.as_tuple(), dtype=np.float32)
-	else:
-		envelope = state.storage.allocate(
-			state.working_array.shape, np.float32, role="phase_envelope", reuse_from=("phase_envelope",),
-		)
-	target = buffer_view(envelope)
+	target = buffer_view(state.artifacts["phase_envelope"])
 	target[tuple(exist.internal.axis_slice(axis) for axis in state.working_array.shape.names)] = selected
 	_fill_generated_edges(target, exist.internal, state.layout)
-	state.artifacts["phase_envelope"] = envelope
-	if state.storage is not None and hasattr(previous, "name"):
-		state.storage.retire(previous, role="phase_envelope")
 
 
-def _material_envelope(state: PipelineState):
+def _material_envelope(stage, state: PipelineState):
 	value = state.artifacts.get("phase_envelope")
-	if value is None or np.isscalar(value):
-		return value
+	if value is None:
+		return stage.params.envelope_m if stage.params.material_alpha else None
 	return buffer_view(value)[state.layout.point_index(Theta=0)]
 
 
@@ -233,11 +213,8 @@ def _slope_filtered(stage: Stage, state: PipelineState, image: np.ndarray) -> np
 	return single_material_filter(
 		image, state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2,
 		stage.params.slope, material_alpha=stage.params.material_alpha,
-		envelope=_material_envelope(state), pad=stage.params.fft_pad,
-		denominator=_resolved_slope_filter(
-			state, image.shape, slope=stage.params.slope, pad=stage.params.fft_pad,
-			precision=_phase_precision(stage.params),
-		), workers=1,
+		envelope=_material_envelope(stage, state), pad=stage.params.fft_pad,
+		denominator=buffer_view(state.artifacts["phase_filter"]), workers=1,
 	)
 
 
@@ -316,20 +293,19 @@ def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
 _QC_ROWS = 128
 
 
-def _resolved_bac_kernel(state: PipelineState, shape: tuple[int, int], alpha: float) -> np.ndarray:
+def _resolved_bac_kernel(state, request) -> np.ndarray:
 	"""Publish BAC's half-spectrum kernel once per shape and ``alpha``.
 
 	The kernel is real and even, so the real-input transform's half spectrum
 	carries the complete filter.
 	"""
 
+	_, shape, alpha = request.signature
+
 	def build(out):
 		out[...] = _bac_filter_kernel(shape, alpha)[:, :shape[1] // 2 + 1]
 
-	return run_artifact(
-		state, "bac_kernel", ("bac", shape, float(alpha)),
-		ImgSlice(shape[0], shape[1] // 2 + 1), np.float64, build,
-	)
+	return run_artifact(state, request, build)
 
 
 def _bac_corrected_transmission(
@@ -367,6 +343,20 @@ def _bac_corrected_transmission(
 	return corrected
 
 
+def _phase_filter_request(shape, scan, alpha, precision: str = "float64"):
+	"""The alpha transfer for a read canvas of ``shape``, at the filter's precision (``_paganin_filter_shape``)."""
+	return ArtifactRequest(
+		"phase_filter", BufferSpec(_paganin_filter_shape(shape, precision), np.dtype(precision)), "phase_filter",
+		("paganin", shape.as_tuple(), float(alpha), float(scan.energy_keV),
+			float(scan.pixel_size_um), float(scan.ssd_cm), precision),
+	)
+
+
+class _PaganinParams(StageParams):
+	alpha: float = Field(default=0.06, gt=0)
+	pad_decay_lengths: float = Field(default=PaganinPadRequirement.pad_decay_lengths, gt=0, allow_inf_nan=False)
+
+
 class PaganinFilterStage(ProjectionStage):
 	"""Apply only Paganin's transmission-preserving Fourier filter."""
 
@@ -381,12 +371,10 @@ class PaganinFilterStage(ProjectionStage):
 		accepts_domain=(DataDomain.TRANSMISSION,),
 		produces_domain=PRESERVE,
 		produces_artifacts=("phase_filter",),
-		managed_artifacts=("phase_filter",),
 		required_pad=PaganinPadRequirement(),
 	)
 
-	class Params(StageParams):
-		alpha: float = Field(default=0.06, gt=0)
+	class Params(_PaganinParams):
 		enabled: bool = True
 		device: Literal["cpu", "cuda"] = "cpu"
 		slope: float | None = Field(default=None, gt=0)
@@ -426,23 +414,10 @@ class PaganinFilterStage(ProjectionStage):
 					),),
 				)
 		if params.enabled:
-			required_pad = (
-				PaganinPadRequirement(slope=params.slope) if params.slope is not None
-				else PaganinPadRequirement(alpha=params.alpha)
-			)
-			if params.material_alpha != 0:
-				return replace(
-					contract,
-					required_pad=required_pad,
-					produces_artifacts=cls.contract.produces_artifacts + ("phase_envelope",),
-					managed_artifacts=cls.contract.managed_artifacts + (
-						("phase_envelope",) if isinstance(params.envelope_m, list) else ()
-					),
-				)
-			return replace(
-				contract,
-				required_pad=required_pad,
-			)
+			return replace(contract, required_pad=PaganinPadRequirement(
+				alpha=params.alpha if params.slope is None else None, slope=params.slope,
+				pad_decay_lengths=params.pad_decay_lengths,
+			))
 		return replace(
 			cls.contract,
 			mutates_input=False,
@@ -450,7 +425,6 @@ class PaganinFilterStage(ProjectionStage):
 			accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
 			produces_domain=PRESERVE,
 			produces_artifacts=(),
-			managed_artifacts=(),
 			required_pad=PadRequirement(),
 			no_op=True,
 		)
@@ -501,21 +475,43 @@ class PaganinFilterStage(ProjectionStage):
 		return apply
 
 	def prepare_projections(self, state: PipelineState) -> None:
-		if self.params.enabled:
-			prepare_phase_filter(self, state)
+		prepare_phase_filter(self, state)
+
+	def _filter_geometry(self, shape):
+		if self.params.slope is None:
+			return None, ImgSlice(shape.Y, shape.X)
+		return _slope_geometry(shape, self.params.fft_pad)
+
+	def _geometry(self, input_spec):
+		return self._filter_geometry(self._window(input_spec, read=True).internal.shape)
+
+	def artifact_requests(self, input_spec):
+		if not self.params.enabled:
+			return ()
+		if self.params.slope is not None:
+			return (_slope_filter_request(input_spec, self.params.slope, self.params.precision),)
+		_, shape = input_spec._geometry
+		return (_phase_filter_request(shape, input_spec.scan, self.params.alpha, self.params.precision),)
+
+	def bounded_work_requests(self, input_spec):
+		if not (self.params.enabled and self.params.material_alpha and isinstance(self.params.envelope_m, list)):
+			return ()
+		shape = input_spec.source_window.internal.with_pad().shape.to(input_spec.layout)
+		return (BoundedWorkRequest(
+			"phase_envelope", BufferSpec(shape, np.float32), "phase_envelope", required_for_fallback=True,
+		),)
 
 	def phase_filter_shape(self, shape) -> ImgSlice:
-		return (
-			_paganin_filter_shape(shape, self.params.precision) if self.params.slope is None
-			else slope_filter_shape(shape, self.params.fft_pad)
-		)
+		if self.params.slope is None:
+			return _paganin_filter_shape(shape, self.params.precision)
+		return self._filter_geometry(shape)[1]
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
 		if not self.params.enabled:
 			return None
 		if self.params.slope is not None:
 			return _slope_filtered(self, state, image)
-		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha, self.params.precision)
+		transfer = buffer_view(state.artifacts["phase_filter"])
 		return _paganin_filter(image, transfer)
 
 
@@ -645,13 +641,18 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 		PaganinFilterStage.contract, produces_domain=DataDomain.ATTENUATION,
 	)
 
-	class Params(StageParams):
-		alpha: float = Field(default=0.06, gt=0)
+	class Params(_PaganinParams):
 		epsilon: float | None = 1e-8
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		return replace(cls.contract, required_pad=PaganinPadRequirement(alpha=params.alpha))
+		return replace(cls.contract, required_pad=PaganinPadRequirement(
+			alpha=params.alpha, pad_decay_lengths=params.pad_decay_lengths,
+		))
+
+	def artifact_requests(self, input_spec):
+		shape = self._window(input_spec, read=True).internal.shape
+		return (_phase_filter_request(ImgSlice(shape.Y, shape.X), input_spec.scan, self.params.alpha),)
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		prepare_phase_filter(self, state)
@@ -659,7 +660,7 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		wavelength = _wavelength_cm(state.scan.energy_keV)
 		beta_scale = 4 * np.pi / wavelength
-		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
+		transfer = buffer_view(state.artifacts["phase_filter"])
 		# Corrected-paper branch from dan_scripts/prep/phase.py:22-144.
 		transmission = _paganin_filter(image, transfer)
 		absorption = _negative_log(
@@ -701,7 +702,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		produces_domain=PRESERVE,
 		window_axes=("Y", "Theta"),
 		produces_artifacts=("bac_qc", "bac_kernel"),
-		managed_artifacts=("bac_kernel",),
 	)
 
 	class Params(StageParams):
@@ -727,7 +727,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
 			produces_domain=PRESERVE,
 			produces_artifacts=(),
-			managed_artifacts=(),
 			no_op=True,
 		)
 
@@ -766,11 +765,17 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		reads = self._window(state, read=True)
-		_resolved_bac_kernel(
-			state, (reads.internal.shape.Y, reads.internal.shape.X),
-			self.params.alpha,
-		)
+		request, = self.artifact_requests(self._input(state))
+		_resolved_bac_kernel(state, request)
+
+	def artifact_requests(self, input_spec):
+		if not self.params.enabled:
+			return ()
+		shape = self._window(input_spec, read=True).internal.shape
+		return (ArtifactRequest(
+			"bac_kernel", BufferSpec(ImgSlice(shape.Y, shape.X // 2 + 1), np.float64), "bac_kernel",
+			("bac", (shape.Y, shape.X), float(self.params.alpha)),
+		),)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		return _bac_corrected_transmission(
@@ -798,7 +803,6 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 		resources=ResourceHints(cpu_thread_pool="torch"),
 		runtime_requirements=(_BAC_RUNTIME_REQUIREMENT,),
 		produces_artifacts=("bac_qc", "bac_hotopy_kernel"),
-		managed_artifacts=("bac_hotopy_kernel",),
 	)
 
 	class Params(BronnikovAidedCorrectionFilterStage.Params):
@@ -817,9 +821,8 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
 			return
-		reads = self._window(state, read=True)
-		shape = (reads.internal.shape.Y, reads.internal.shape.X)
-		alpha = float(self.params.alpha)
+		request, = self.artifact_requests(self._input(state))
+		_, shape, alpha = request.signature
 
 		def build(out):
 			# HoToPy's BronnikovAidedCorrection constructor expression, evaluated
@@ -829,10 +832,16 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			laplace_kernel = -(qx**2 + qy**2)
 			out[...] = -laplace_kernel / (-laplace_kernel + alpha)
 
-		run_artifact(
-			state, "bac_hotopy_kernel", ("bac_hotopy", shape, alpha),
-			ImgSlice(*shape), np.float64, build,
-		)
+		run_artifact(state, request, build)
+
+	def artifact_requests(self, input_spec):
+		if not self.params.enabled:
+			return ()
+		shape = self._window(input_spec, read=True).internal.shape
+		return (ArtifactRequest(
+			"bac_hotopy_kernel", BufferSpec(ImgSlice(shape.Y, shape.X), np.float64), "bac_hotopy_kernel",
+			("bac_hotopy", (shape.Y, shape.X), float(self.params.alpha)),
+		),)
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		try:

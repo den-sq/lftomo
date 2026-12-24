@@ -209,35 +209,54 @@ therefore leaves the input current. Retirement never unlinks storage; it makes
 the physical segment eligible for an explicitly named alias later in the same
 run.
 
-Two aliases are recognized rather than inferred generically. Raw staging may
-back reconstruction output after normalization has retired it, proved by the
-planner's liveness schedule. Projection-order normalized input may back TomoPy
+The planner and allocator recognize explicit aliases. A windowed read can
+reclaim its pinned raw buffer from the previous window. Once normalization
+retires raw staging and no pin holds it, reconstruction may reuse it according
+to the planner's liveness schedule. Projection-order normalized input may back TomoPy
 output because the supported TomoPy boundary materializes that input before it
 writes `init_recon`; the installed runtime is exercised by the test suite and
 the hidden copy is outside the shared-memory allocation schedule. External
-prefix/cache/trial pins prevent either reuse while they are live. Set
+prefix/cache/trial pins prevent reuse while they are live. Set
 `Recon.buffer_aliasing: false` to disable all aliases, or
 `Recon.tomopy_input_aliasing: false` to disable only the engine-dependent pair.
 
-The validated `PipelinePlan` exposes each Stage's input/output `BufferSpec` and
-an allocation/alias/retirement schedule. These are unbound allocation
-descriptors; runtime Stages read shape, dtype, and layout from the current
-typed buffer instead of retaining a matching spec on state. Its `shared_memory_peak_bytes` sums
-physical allocations in that schedule; aliases add no storage, and retired
-segments remain allocated until run-context shutdown. This estimate excludes
-allocations absent from the schedule, worker-private scratch and external-engine
-temporaries. Each step's `materializations` list the full-volume copies the
-planner recognizes: layout conversions, TomoPy's copy of projection-order input
-and a Stage's padded sinograms for TomoPy. The last two are outside the schedule
-and carry their size in `bytes`. TomoPy's copy of a sinogram-order view that is
-not contiguous, such as columns trimmed by `edge_buffer_input`, is not listed.
-Flat/dark calibration arrays and detector-sized phase filters are also
-manager-issued artifacts declared by their producer contracts, as are the BAC
-kernels (`bac_kernel`, `bac_hotopy_kernel`) and the band-shift calibration
-planes (`beam_band_shift_dark`, `_gain`, `_texture`, `_spline`, `_residual`).
-Those created with `run_artifact` carry a signature and persist across the
-windows of a segment. The buffer planner does not see persistent artifacts yet;
-it plans `phase_filter` and `phase_envelope` only.
+A Stage declares managed storage through three hooks. Validation schedules
+the requests and execution resolves them against the current typed buffer,
+window and scan. The request descriptors stay at this boundary. A worker
+receives the bound buffers and its assignment.
+
+- `output_request` returns an `OutputRequest` or `None` for in-place work.
+  The request supplies the published spec, optionally a larger physical spec,
+  the output role, reuse candidates, alias policy and retirement role.
+  Reconstruction uses the physical spec for lateral padding. `alias_input`
+  supplies the proof for reusing the current input. `alias_retained` names the
+  artifact carrying the preceding window's buffer. Preflight and execution
+  give that buffer priority over `reuse_from` so the read can keep shared rows.
+  The first read uses ordinary allocation. With aliasing disabled, each read
+  allocates a new buffer and copies the shared rows across.
+- `artifact_requests` returns persistent `ArtifactRequest` values. The phase
+  filter, both BAC kernels and the beam-band-shift planes use `run_artifact`.
+  The request supplies the build signature and an optional comparison function.
+  Preflight and execution reuse a matching artifact by key. When the signature
+  changes, both account for building the replacement before retiring the old
+  buffer. The runner and prefix cache take persistent keys from these requests.
+- `bounded_work_requests` covers temporary buffers, including normalization
+  maps and 3-D mask copies, the phase envelope, dark frames for read noise,
+  and DRHT patch assembly. They retire at the end of the operation.
+
+The validated `PipelinePlan` exposes each Stage's input and output `BufferSpec`
+and an allocation, alias and retirement schedule. `shared_memory_peak_bytes`
+counts the physical allocations in that schedule. Retired segments remain
+allocated until run-context shutdown. Worker-private memory, numerical library
+temporaries and device memory are outside this estimate.
+Each step's `materializations` list the full-volume copies the planner
+recognizes: layout conversions, TomoPy's copy of projection-order input and a
+Stage's padded sinograms for TomoPy. The last two are outside the schedule and
+carry their size in `bytes`. TomoPy's copy of a sinogram-order view that is not
+contiguous, such as columns trimmed by `edge_buffer_input`, is not listed. In a
+CUDA span, only a CUDA normalizer's output and its flat-field scratch, a final
+CUDA reconstruction and the members' persistent artifacts take shared memory;
+the other members work in place on device planes.
 
 Bounded segment and composite scratch is declared by `Stage.bounded_work_requests` and
 resolved by `collect_bounded_work` before allocation. Per-worker requests
@@ -256,15 +275,9 @@ by this algorithm-independent report; benchmark result fields keep their
 existing meaning. Multimaterial planes, including the reconstruction-layout
 previous-label buffer, use this same hook and lifecycle; their initialization
 and memory plan derive from these requests. Direct NumPy composite execution
-allocates only requests marked `required_for_fallback` through `allocate_output`
-and removes temporary keys
-on completion or failure. Mixed-axis composites report no single unit axis.
-
-Requests are inspectable without execution and are included in the predictive
-allocation schedule. A bounded sinogram segment's scratch is planned once, at
-the collector's largest capacities (per-worker requests times the worker
-count), and retired when the segment ends. A sinogram Stage run alone through
-the sequential fallback uses no managed scratch.
+allocates only requests marked `required_for_fallback` and removes temporary
+keys on completion or failure. Mixed-axis composites report no single unit
+axis. The schedule counts compatible work once per bounded sinogram segment.
 
 CUDA execution leases from the same backend outside the shared-memory
 schedule. `StorageBackend.cuda_workspace` leases a device buffer for one
@@ -444,10 +457,10 @@ differs from running it in two ways:
 `no_op` is a promise about `run()`: the same buffer, values, dtype, layout,
 domain and window, and no artifacts. `StageContract` rejects it together with
 any declared effect: `mutates_input`, a layout or domain change,
-`produces_artifacts`, `managed_artifacts`, `forks_pipeline`,
-`fused_transition`, `resamples_detector`, `resources.requires_gpu`, or padding
-of its own (a non-zero `required_pad` or a `PadRequirement` subclass). A
-disabled `filter.bilateral` requests no context rows and is a no-op.
+`produces_artifacts`, `forks_pipeline`, `fused_transition`,
+`resamples_detector`, `resources.requires_gpu`, or padding of its own (a
+non-zero `required_pad` or a `PadRequirement` subclass). A disabled
+`filter.bilateral` requests no context rows and is a no-op.
 
 Window planning is unchanged: a Stage that changes nothing still takes part
 through its `window_axes`, full-axis requirements and extent declarations, so

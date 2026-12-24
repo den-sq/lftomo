@@ -156,6 +156,44 @@ def test_stage_preserves_both_layouts_and_reports_coefficients_and_qc(tmp_path):
 	assert BeamBasisFitNormalizeStage.contract.prefers is ProjOrder
 
 
+@pytest.mark.system
+def test_shared_memory_covers_supplied_projection_masks(tmp_path):
+	import tifffile
+	from lftomo.pipeline import PipelineRunContext, resolve_streaming_plan
+	from lftomo.pipeline.stages import TIFFStackReadStage
+	from lftomo.runner import _run_streaming_pipeline
+
+	frames, *_ = _beam_frames()
+	_, _, ref = _build(tmp_path, frames)
+	scan = _scan(40, 52, 3)
+	scan.projections.path = tmp_path
+	for index, image in enumerate(frames[:3]):
+		tifffile.imwrite(tmp_path / f"projection_{index}.tif", image)
+	mask = np.ones_like(frames[:3], dtype=bool)
+	initial = {"calibration_bundle": ref, "supplied_mask": mask}
+	stages = [
+		TIFFStackReadStage(),
+		BeamBasisFitNormalizeStage(air_mask_artifact="supplied_mask", maximum_out_of_basis=1.1),
+	]
+	dataset = resolve_streaming_plan(stages, scan)
+	plan = validate_pipeline(
+		stages, scan, available_artifacts=initial, mode="complete",
+		dataset=dataset, source_window=dataset.full_window(),
+	)
+	with PipelineRunContext(max_workers=1) as context:
+		result = _run_streaming_pipeline(
+			stages=stages, concrete=Recon(pipeline=[]), run_scan=scan, initial_artifacts=initial,
+			backend=NumpyBackend(), run_context=context, dataset=dataset, buffer_plan=plan,
+			stage_observer=None, execution_observer=None,
+		)
+	assert [qc["mask_source"] for qc in result["beam_basis_qc"]["projections"]] == ["supplied"] * len(mask)
+	np.testing.assert_array_equal(result["supplied_mask"], mask)
+	assert 0 < result["measured_shared_memory_bytes"] <= plan.shared_memory_peak_bytes
+	assert [event["action"] for event in result["allocation_events"] if event["role"] == "air_mask"] == [
+		"allocate", "retire",
+	]
+
+
 def test_gross_mask_contamination_is_caught_by_stage_qc(tmp_path):
 	frames, mean, vertical, horizontal = _beam_frames()
 	_, _, ref = _build(tmp_path, frames)
