@@ -32,13 +32,13 @@ to start along Theta; Stages that require complete projection angles still
 return to Y. Theta windows contain the complete selected detector height and
 width plus the phase filter's source context.
 
-Phase Stages request finite source padding through their padding requirements.
-Paganin uses the larger of the geometric Fresnel count and three decay lengths
-at each end; BAC uses three decay lengths at each end. Both round the padded
-transform length up with `next_fast_len`, putting any odd extra sample after
-the window. A row selection is an output region of interest, so its context
-includes neighboring detector rows. Emitted windows retain requested Y/X
-padding; reads copy the nearest detector row and column outside the scan,
+Paganin with an alpha or slope and BAC each request three decay lengths
+at each end of Y and X, rounded up to whole pixels. Multimaterial supplies
+neither alpha nor slope and keeps the geometric Fresnel count. Each Stage
+rounds the padded length up with `next_fast_len` and puts any odd extra sample
+after the window. A row selection is an output region of interest, so its
+context includes neighboring detector rows. Emitted windows retain requested
+Y/X padding. Reads copy the nearest detector row and column outside the scan,
 including corners. Finite padding can change phase results near window
 boundaries compared with a full-height transform. Internal numerical FFT
 padding remains separate.

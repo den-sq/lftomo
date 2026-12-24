@@ -34,7 +34,6 @@ from lftomo.pipeline.stages import (
 	ZingerFilterStage,
 	create_stage,
 )
-from lftomo.prep.phase import _phase_pad, _wavelength
 from lftomo.runner import run_reconstruction
 from lftomo.util.converter import CONVERTER
 from lftomo.util.shapes import ProjOrder, Theta, X, Y
@@ -114,7 +113,8 @@ def test_stage_padding_chain_preserves_each_predecessors_output(rows):
 				window.pad_before.Y == dataset.pad_before.Y and window.pad_after.Y == dataset.pad_after.Y
 				and window.shape.Y == rows
 			):
-				assert reads.shape.Y == writes.shape.Y + 2 * _phase_pad(writes.shape.Y, 1e-4, 10, 20)
+				# At alpha 0.06, 3L rounds up to one row per side.
+				assert reads.shape.Y == next_fast_len(writes.shape.Y + 2)
 				interior += 1
 			previous = writes
 		assert writes.index == window.index
@@ -164,14 +164,13 @@ def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog):
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=8),
 	)
-	assert dataset.pad_before.Y == _phase_pad(8, 1e-4, 10, 20)
-	assert dataset.pad_after.Y == _phase_pad(8, 1e-4, 10, 20)
+	assert dataset.pad_before.Y == dataset.pad_after.Y == 1
 	assert "phase.paganin_filter" in caplog.text
 	assert "whole-volume equivalence" in caplog.text
 
 
 @pytest.mark.parametrize("rows", [154, 155, 256, 471, 472, 2160])
-def test_phase_pad_covers_the_fresnel_width_for_every_window_height(rows):
+def test_phase_pad_rounds_three_decay_lengths_for_each_window_height(rows):
 	pixel_um, ssd_cm, energy = 0.637, 8.1795, 20
 	scan = Scan(
 		energy_keV=energy, pixel_size_um=pixel_um, ssd_cm=ssd_cm,
@@ -180,13 +179,13 @@ def test_phase_pad_covers_the_fresnel_width_for_every_window_height(rows):
 		acquisition=Acquisition(n_projections=4, rotation_end_deg=180),
 		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 	)
-	fresnel = np.ceil(np.pi * _wavelength(energy) * ssd_cm / (pixel_um * 1e-4) ** 2)
 
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=rows),
 	)
 
-	added = next_fast_len(rows + int(fresnel)) - rows
+	# At this geometry and alpha 0.06, 3L is 0.73 pixels per side.
+	added = next_fast_len(rows + 2) - rows
 	assert dataset.pad_before.Y == added // 2
 	assert dataset.pad_after.Y == added - added // 2
 

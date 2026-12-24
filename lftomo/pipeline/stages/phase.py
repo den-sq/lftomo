@@ -37,7 +37,7 @@ from .read import _fill_generated_edges, _read_window
 
 @dataclass(frozen=True)
 class PaganinPadRequirement(PadRequirement):
-	"""Finite Fresnel and material-decay context on the transformed axes."""
+	"""Three decay lengths per side, or Fresnel padding without alpha or slope."""
 
 	alpha: float | None = None
 	slope: float | None = None
@@ -53,9 +53,9 @@ class PaganinPadRequirement(PadRequirement):
 		wavelength = _wavelength(float(scan.energy_keV))
 		fresnel = np.pi * wavelength * float(scan.ssd_cm) / (float(scan.pixel_size_um) * 1e-4) ** 2
 		alpha = self.alpha if self.slope is None else 4 * np.pi * self.slope / (wavelength * 1e-2)
-		needed = int(np.ceil(fresnel))
-		if alpha is not None:
-			needed = max(needed, 2 * int(np.ceil(3 * np.sqrt(alpha * fresnel) / (2 * np.pi))))
+		needed = int(np.ceil(fresnel)) if alpha is None else 2 * int(
+			np.ceil(3 * np.sqrt(alpha * fresnel) / (2 * np.pi))
+		)
 		length = input_shape + self.future_pad[0] + self.future_pad[1]
 		added = ProjOrder(0, *(
 			next_fast_len(getattr(length, axis) + needed) - getattr(length, axis)

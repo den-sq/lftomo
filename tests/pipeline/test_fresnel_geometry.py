@@ -65,7 +65,7 @@ def owner_phase_scan():
 
 
 @pytest.mark.parametrize(("requirement", "expected"), [
-	(phase.PaganinPadRequirement(alpha=0.06), ((20, 20), (20, 20), (20, 20), (32, 33))),
+	(phase.PaganinPadRequirement(alpha=0.06), ((1, 2), (1, 1), (9, 9), (16, 16))),
 	(phase.PaganinPadRequirement(alpha=45), ((21, 22), (22, 22), (22, 23), (32, 33))),
 	(phase.PaganinPadRequirement(alpha=50), ((22, 23), (22, 22), (22, 23), (32, 33))),
 	(phase.PaganinPadRequirement(alpha=200), ((44, 44), (44, 45), (45, 45), (43, 43))),
@@ -93,9 +93,9 @@ def test_phase_padding_uses_the_future_write_extent_on_both_axes(owner_phase_sca
 	requirement = phase.PaganinPadRequirement(
 		alpha=0.06, future_pad=(ProjOrder(0, 10, 5), ProjOrder(0, 10, 15)),
 	)
-	# Both axes write 52 samples; geometry adds 40 and rounds the transform to 96.
+	# Both axes write 52 samples. Three decay lengths add one per side, and 54 is fast.
 	before, after = requirement.resolve(owner_phase_scan, ProjOrder(3, 32, 32))
-	assert before == after == ProjOrder(0, 22, 22)
+	assert before == after == ProjOrder(0, 1, 1)
 
 
 def test_multimaterial_passes_keep_the_odd_added_sample_after(owner_phase_scan):
@@ -111,7 +111,7 @@ def test_zinger_then_paganin_keeps_the_owner_example_row_padding(owner_phase_sca
 		[ZingerFilterStage(), PaganinFilterStage(alpha=0.06)],
 		owner_phase_scan, WindowConfig(rows=32),
 	)
-	assert dataset.pad_before.Y == dataset.pad_after.Y == 21
+	assert (dataset.pad_before.Y, dataset.pad_after.Y) == (2, 3)
 
 
 def test_native_geometry_change_invalidates_the_prepared_phase_filter():
