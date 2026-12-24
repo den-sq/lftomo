@@ -15,6 +15,7 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+from numpy.typing import ArrayLike
 from pydantic import Field
 
 from lftomo.pipeline.core import (
@@ -100,10 +101,17 @@ class _SuperResolutionStage(Stage):
 			buffer_spec=BufferSpec(input_spec.shape.to(SinoOrder), np.float32), role="super_resolution",
 		)
 
-	def _store_result(self, state: PipelineState, volume: np.ndarray, metadata: dict) -> PipelineState:
+	def _store_result(self, state: PipelineState, volume: ArrayLike, metadata: dict) -> PipelineState:
 		request = self.output_request(self._input(state))
+		spec = request.buffer_spec
+		values = np.asarray(volume, dtype=spec.dtype)
+		expected = spec.shape.to(ProjOrder)
+		if values.shape != expected.as_tuple():
+			raise ValueError(
+				f"{self.name} returned shape {values.shape}, expected {expected.as_tuple()} (Theta, Y, X)"
+			)
 		output, target = allocate_output(state, request)
-		target[...] = ProjOrder(*volume.shape).transposed_view(volume, SinoOrder)
+		target[...] = expected.transposed_view(values, spec.layout)
 		result = commit_output(state, output, request)
 		result.artifacts["super_resolution"] = metadata
 		return result
@@ -259,6 +267,9 @@ class DRHTStage(_SuperResolutionStage):
 
 class LDMStage(_SuperResolutionStage):
 	"""Adapter for the separately restored physics-guided LDM repository.
+
+	The configured callable must return an array-like result convertible to
+	float32 with the same (Theta, Y, X) shape as its ``volume`` argument.
 
 	The configured repository module is arbitrary Python code. Its repository,
 	configuration, and checkpoint must be treated as trusted executable inputs;
