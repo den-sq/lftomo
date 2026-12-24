@@ -8,7 +8,7 @@ import pytest
 import lftomo.pipeline.stages.super_resolve as super_resolve_module
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import LocalArray, Pipeline, PipelineRunContext
-from lftomo.pipeline.stages import DRHTStage, LDMStage, STAGE_REGISTRY, create_stage
+from lftomo.pipeline.stages import DRHTStage, HelicalIndexRemapStage, LDMStage, STAGE_REGISTRY, create_stage
 from lftomo.pipeline.stages.super_resolve import _DRHT_SCRATCH_NAMES
 from lftomo.util.shapes import SinoOrder
 from tests.sample_data import attach_source_geometry
@@ -75,13 +75,15 @@ class _FakeTensor:
 		return self.values
 
 
-def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch):
+@pytest.mark.parametrize("helical_crop", [False, True])
+def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch, helical_crop):
 	config = StageConfig(
 		kind="super_resolve",
 		algorithm="drht",
 		params={"patch_size": 3, "patch_overlap": 1 / 3},
 	)
-	working = np.arange(2 * 3 * 6, dtype=np.float32).reshape(2, 3, 6)
+	rows = 4 if helical_crop else 2
+	working = np.arange(rows * 3 * 6, dtype=np.float32).reshape(rows, 3, 6)
 	stage = create_stage(config)
 	fake_torch = SimpleNamespace(
 		cuda=SimpleNamespace(is_available=lambda: False),
@@ -105,11 +107,15 @@ def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch):
 	with PipelineRunContext(max_workers=1) as context:
 		state = _state(working, config, np.ones(3, dtype=bool))
 		state.storage = context.storage
+		expected = working
+		if helical_crop:
+			state = HelicalIndexRemapStage(pitch_px_per_projection=1).run(state)
+			expected = np.stack((working[:2, 0], working[1:3, 1], working[2:, 2]), axis=1)
 		result = stage.run(state)
 		output = np.asarray(result.working_array).copy()
 		events = context.storage.allocation_events
 
-	np.testing.assert_allclose(output, working)
+	np.testing.assert_allclose(output, expected)
 	assert list(grids[1]) == [slice(0, 3), slice(2, 5), slice(3, 6)]
 	assert all(event["role"] != "super_resolution_assembly" for event in events)
 	for name in _DRHT_SCRATCH_NAMES:

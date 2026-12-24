@@ -244,7 +244,7 @@ class DRHTStage(_SuperResolutionStage):
 		requests = _prepare_bounded_work(state, (self,))
 		try:
 			scratch = {name: state.artifacts[f"_drht_{name}"].array() for name in _DRHT_SCRATCH_NAMES}
-			for index in state.source_window.internal.with_pad().int_iter("Y"):
+			for index in range(seed.shape[1]):
 				restored[:, index], maps = self._infer(
 					model, seed[:, index], torch, device, scratch,
 				)
