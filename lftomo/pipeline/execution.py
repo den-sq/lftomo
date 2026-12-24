@@ -436,7 +436,7 @@ def run_cuda_sinogram_segment(
 	import cupy
 
 	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage, _PairReconstruction
-	from lftomo.prep.stripe_cuda import _ROW_TRANSIENTS
+	from lftomo.prep.stripe_cuda import _row_transients
 
 	stage = stages[0]
 	allocator = state.storage if state.storage is not None else StorageBackend
@@ -462,7 +462,7 @@ def run_cuda_sinogram_segment(
 			uploads, worker = _staging_worker(), _staging_worker()
 			leases.callback(uploads.shutdown)
 			leases.callback(worker.shutdown)
-			reserved = _ROW_TRANSIENTS * row.nbytes(row_spec.dtype)
+			reserved = _row_transients(row.Theta, row.X) * row.nbytes(row_spec.dtype)
 			if reconstruction is not None:
 				for stage in stages[len(kernels):-1]:
 					state = stage.run(state)
