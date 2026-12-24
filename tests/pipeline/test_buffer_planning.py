@@ -7,6 +7,7 @@ import pytest
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
 	BufferAction,
+	BufferSpec,
 	DataDomain,
 	PipelineRunContext,
 	WindowConfig,
@@ -14,6 +15,8 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
+	BeamBasisFitNormalizeStage,
+	BeamTrackingNormalizeStage,
 	DRHTStage,
 	GridrecStage,
 	HelicalIndexRemapStage,
@@ -180,6 +183,23 @@ def test_phase_filter_is_a_manager_issued_producer_artifact():
 			event["action"] == "allocate" and event["role"] == "phase_filter"
 			for event in context.storage.allocation_events
 		) == 1
+
+
+@pytest.mark.parametrize("stage, domain", [
+	(WeightedNormalizeStage(), DataDomain.RAW),
+	(BeamTrackingNormalizeStage(), DataDomain.RAW),
+	(BeamBasisFitNormalizeStage(), DataDomain.RAW),
+	(PaganinFilterStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]]), DataDomain.TRANSMISSION),
+])
+def test_fragment_with_only_initial_buffer_validates_without_sizing_scratch(stage, domain):
+	initial = BufferSpec(ProjOrder(Theta=10, Y=2, X=4), np.float32)
+	plan = validate_pipeline(
+		[stage], _scan(), initial_buffer=initial, initial_domain=domain,
+		available_artifacts=stage.contract.consumes_artifacts,
+	)
+
+	assert plan.steps[0].output_domain is DataDomain.TRANSMISSION
+	assert plan.shared_memory_peak_bytes == initial.shape.nbytes(initial.dtype)
 
 
 def test_planner_emits_liveness_alias_and_managed_artifact_allocations():

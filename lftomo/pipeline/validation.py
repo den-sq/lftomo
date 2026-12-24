@@ -131,6 +131,8 @@ def validate_pipeline(
 ) -> PipelinePlan:
 	"""Validate a Stage sequence and return its resolved execution plan.
 
+	Supply both ``dataset`` and ``source_window`` to size Stage allocations.
+	Without either, the schedule covers only the supplied ``initial_buffer``.
 	``workers`` is the executor's process count, which sizes per-worker work.
 	"""
 

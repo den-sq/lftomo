@@ -485,19 +485,18 @@ def build_allocation_schedule(
 				proof="artifact_requests", artifact_key=artifact.artifact_key,
 			)
 		work = ()
+		context = inputs[index]
 		spec = step.output_buffer if source else step.input_buffer
-		if spec is not None and (bounded or (
+		if context is not None and spec is not None and (bounded or (
 			type(stage).bounded_work_requests is not Stage.bounded_work_requests
 			and dispatch_for_stage(stage).kernel != "run_sinogram_chain_kernel"
 		)):
-			context = inputs[index]
-			if context is not None:
-				if source:
-					context = replace(context, buffer_spec=spec, role=request.role)
-				spec = context._work(read=not bounded)
+			if source:
+				context = replace(context, buffer_spec=spec, role=request.role)
+			work_input = context._work(read=not bounded)
 			work = tuple(
 				item._for_dispatch("Y" if bounded else "Theta", workers)
-				for item in collect_bounded_work(stages[index:stop], spec)
+				for item in collect_bounded_work(stages[index:stop], work_input)
 			)
 			for item in work:
 				allocate(index, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
