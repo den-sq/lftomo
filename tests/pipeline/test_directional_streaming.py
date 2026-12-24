@@ -597,3 +597,57 @@ def test_y_windows_sharing_no_rows_keep_only_the_prepass_rows(tmp_path, directio
 	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
 		tmp_path, directional_scan, pipeline, WindowConfig(rows=3), monkeypatch,
 	))
+
+
+@pytest.mark.system
+@pytest.mark.integration
+def test_y_windows_hand_cuda_projection_rows_to_the_sinogram_span_on_the_device(tmp_path, directional_scan, monkeypatch):
+	"""The CUDA sinogram span reads the projection span's rows on the device: same slices, no round trip."""
+
+	pytest.importorskip("cupy")
+	pytest.importorskip("gridrec_gpu")
+	import lftomo.runner as runner_module
+	from lftomo.pipeline import Backend
+	from lftomo.pipeline.planning import ExecutionKind
+
+	pipeline = tmp_path / "pipeline.yaml"
+	_write_yaml(pipeline, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted", "params": {"device": "cuda"}},
+		{"kind": "filter", "algorithm": "zinger", "params": {"device": "cuda"}},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": {"alpha": 0.5, "device": "cuda"}},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3, "device": "cuda"}},
+		{"kind": "center", "algorithm": "manual", "params": {"value_px": 7.5}},
+		{"kind": "recon", "algorithm": "gridrec_cuda", "params": {"circle_mask": False, "lateral_pad": 4}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]})
+
+	def run(output):
+		events = []
+		run_reconstruction(
+			pipeline, directional_scan, output, Backend(name="numpy", supports_gpu=True),
+			execution_observer=events.append, window_config=WindowConfig(rows=4),
+		)
+		transfers = {kind: [] for kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM)}
+		for event in events:
+			if event.phase.value == "completed" and event.span.kind in transfers:
+				transfers[event.span.kind].append({o.metric: o.value for o in event.resource_observations})
+		paths = sorted(output.glob("slice_*.tif"))
+		return [path.name for path in paths], np.stack([tf.imread(path) for path in paths]), transfers
+
+	names, resident, handed = run(tmp_path / "resident")
+	with monkeypatch.context() as patch:
+		patch.setattr(runner_module, "_device_handoff_start", lambda plan: None)
+		host_names, through_host, copied = run(tmp_path / "host")
+	assert names == host_names == [f"slice_{row:03d}.tif" for row in range(16)]
+	assert np.ptp(resident) > 0
+	np.testing.assert_array_equal(resident, through_host)
+	# Four windows: the projection span downloads nothing and the sinogram span uploads nothing.
+	assert len(handed[ExecutionKind.CUDA_PROJECTION]) == len(handed[ExecutionKind.CUDA_SINOGRAM]) == 4
+	assert all(item["device_to_host"] == 0 for item in handed[ExecutionKind.CUDA_PROJECTION])
+	assert all(item["host_to_device"] == 0 for item in handed[ExecutionKind.CUDA_SINOGRAM])
+	assert all(item["device_to_host"] > 0 for item in copied[ExecutionKind.CUDA_PROJECTION])
+	assert all(item["host_to_device"] > 0 for item in copied[ExecutionKind.CUDA_SINOGRAM])

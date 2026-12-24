@@ -64,6 +64,7 @@ from lftomo.pipeline.planning import (
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
+from lftomo.pipeline.execution import _RESIDENT_HANDOFF
 from lftomo.pipeline.validation import _declarations, _fused_reconstruction_start
 from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
@@ -500,6 +501,22 @@ def _window_phases(stages: list[Stage]) -> tuple[int, int | None, bool]:
 	return writer_start, span_start, span_start < reconstruction_start
 
 
+def _device_handoff_start(plan: PipelinePlan) -> int | None:
+	"""Where a window's first phase starts its GPU work, if it ends in a CUDA projection span.
+
+	The span then keeps its rows on the device for the fused CUDA sinogram span that starts the
+	reconstruction phase, and the GPU work starts only once the previous window's reconstruction has
+	finished its own, so one thread issues GPU work at a time.
+	"""
+
+	from lftomo.pipeline.planning import ExecutionKind
+
+	device = (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM)
+	if not plan.segments or plan.segments[-1].kind is not ExecutionKind.CUDA_PROJECTION:
+		return None
+	return next(segment.start for segment in plan.segments if segment.kind in device)
+
+
 def _reads_ahead(stages: list[Stage], plan: PipelinePlan, windows: int) -> bool:
 	"""Whether a sweep reads each next window while the current one runs its CUDA projection span.
 
@@ -855,14 +872,33 @@ def _run_streaming_pipeline(
 			take_kept_rows(state)
 			carry(state)
 		else:
-			prefix = _planned_pipeline(
-				compute_stages[:reconstruction_start], run_scan, backend,
-				state.artifacts, stage_observer, concrete,
-				execution_observer=execution_observer,
-				dataset=dataset, source_window=window,
-				stage_index_offset=stage_index_offset, **input_options(state),
-			)
-			state = prefix.run(state)
+			prefix_stages = compute_stages[:reconstruction_start]
+
+			def planned(begin, end):
+				return _planned_pipeline(
+					prefix_stages[begin:end], run_scan, backend,
+					state.artifacts, stage_observer, concrete,
+					execution_observer=execution_observer,
+					dataset=dataset, source_window=window,
+					stage_index_offset=stage_index_offset + begin, **input_options(state),
+				)
+
+			prefix = planned(0, len(prefix_stages))
+			handoff = _device_handoff_start(prefix.plan) if fused and publish_window is None else None
+			if handoff is None:
+				state = prefix.run(state)
+			else:
+				# One thread issues GPU work at a time: this window reads while the previous one
+				# reconstructs, then its CUDA projection span waits for that reconstruction and hands
+				# its rows to the CUDA sinogram span on the device.
+				if handoff:
+					state = planned(0, handoff).run(state)
+				settle_pending(writing=True)
+				state.artifacts[_RESIDENT_HANDOFF] = True
+				try:
+					state = planned(handoff, len(prefix_stages)).run(state)
+				finally:
+					state.artifacts.pop(_RESIDENT_HANDOFF, None)
 			take_kept_rows(state)
 			carry(state)
 			settle_pending(writing=True)
