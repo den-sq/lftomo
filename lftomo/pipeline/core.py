@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 
 from lftomo.config import Recon, Scan
 from lftomo.pipeline.domains import ContractEffect, DataDomain, PRESERVE
-from lftomo.storage import LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, buffer_view
+from lftomo.storage import LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, SinoOrder
 
 if TYPE_CHECKING:
@@ -300,18 +300,26 @@ class ArtifactRequest(_NamedRequest):
 
 @dataclass(frozen=True, kw_only=True)
 class OutputRequest:
-	"""A prospective handoff. Only a published view needs a separate allocation."""
+	"""A prospective handoff. Only a published view needs a separate allocation.
+
+	``alias_retained`` names the artifact carrying the previous window's buffer.
+	When present its contents take precedence over retired storage.
+	"""
 
 	buffer_spec: BufferSpec
 	allocation_spec: BufferSpec | None = None
 	role: str
 	reuse_from: tuple[str, ...] = ()
 	alias_input: str | None = None
+	alias_retained: str | None = None
 	retire_input_as: str | None = None
 
 	@property
 	def _physical_spec(self):
 		return self.allocation_spec or self.buffer_spec
+
+	def _retained(self, state: PipelineState):
+		return None if self.alias_retained is None else state.artifacts.get(self.alias_retained)
 
 
 @dataclass(frozen=True)
@@ -516,14 +524,14 @@ class PipelineState:
 
 def _allocate_buffer(
 	state: PipelineState, spec: BufferSpec, *, role: str, reuse_from: tuple[str, ...],
-	alias_input: str | None = None,
+	alias_from: ManagedBuffer | None = None, proof: str | None = None,
 ) -> tuple[TypedBuffer, np.ndarray]:
 	if state.storage is None:
 		array = np.empty(spec.shape.as_tuple(), dtype=spec.dtype)
 		return LocalArray(array, spec.shape), array
 	buffer = state.storage.allocate(
 		spec.shape, spec.dtype, role=role, reuse_from=reuse_from,
-		alias_from=state.working_array if alias_input else None, proof=alias_input,
+		alias_from=alias_from, proof=proof,
 	)
 	return buffer, buffer_view(buffer)
 
@@ -531,9 +539,14 @@ def _allocate_buffer(
 def allocate_output(state: PipelineState, request: OutputRequest) -> tuple[TypedBuffer, np.ndarray]:
 	"""Allocate a prospective output without changing or retiring current state."""
 
+	alias_from = state.working_array if request.alias_input else None
+	proof = request.alias_input
+	retained = request._retained(state)
+	if retained is not None:
+		alias_from, proof = retained.buffer, _RETENTION_PIN
 	return _allocate_buffer(
 		state, request._physical_spec, role=request.role,
-		reuse_from=request.reuse_from, alias_input=request.alias_input,
+		reuse_from=request.reuse_from, alias_from=alias_from, proof=proof,
 	)
 
 

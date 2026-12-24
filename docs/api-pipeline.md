@@ -167,13 +167,14 @@ therefore leaves the input current. Retirement never unlinks storage; it makes
 the physical segment eligible for an explicitly named alias later in the same
 run.
 
-Two aliases are recognized rather than inferred generically. Raw staging may
-back reconstruction output after normalization has retired it, proved by the
-planner's liveness schedule. Projection-order normalized input may back TomoPy
+The planner and allocator recognize explicit aliases. A windowed read can
+reclaim its pinned raw buffer from the previous window. Once normalization
+retires raw staging and no pin holds it, reconstruction may reuse it according
+to the planner's liveness schedule. Projection-order normalized input may back TomoPy
 output because the supported TomoPy boundary materializes that input before it
 writes `init_recon`; the installed runtime is exercised by the test suite and
 the hidden copy is outside the shared-memory allocation schedule. External
-prefix/cache/trial pins prevent either reuse while they are live. Set
+prefix/cache/trial pins prevent reuse while they are live. Set
 `Recon.buffer_aliasing: false` to disable all aliases, or
 `Recon.tomopy_input_aliasing: false` to disable only the engine-dependent pair.
 
@@ -184,8 +185,13 @@ receives the bound buffers and its assignment.
 
 - `output_request` returns an `OutputRequest` or `None` for in-place work.
   The request supplies the published spec, optionally a larger physical spec,
-  the output role, reuse candidates, input alias proof and retirement role.
-  Reconstruction uses the physical spec for lateral padding.
+  the output role, reuse candidates, alias policy and retirement role.
+  Reconstruction uses the physical spec for lateral padding. `alias_input`
+  supplies the proof for reusing the current input. `alias_retained` names the
+  artifact carrying the preceding window's buffer. Preflight and execution
+  give that buffer priority over `reuse_from` so the read can keep shared rows.
+  The first read uses ordinary allocation. With aliasing disabled, each read
+  allocates a new buffer and copies the shared rows across.
 - `artifact_requests` returns persistent `ArtifactRequest` values. The phase
   filter, both BAC kernels and the beam-band-shift planes use `run_artifact`.
   The request supplies the build signature and an optional comparison function.

@@ -136,9 +136,11 @@ Declare dependencies used for structural validation in `produces_artifacts`.
 
 For a handoff, return `OutputRequest(buffer_spec=..., role=...)` from
 `output_request(input_spec)`. Supply `allocation_spec` if publishing a view
-of a larger allocation. Put reuse roles, alias proof and any retirement
-override in `reuse_from`, `alias_input` and `retire_input_as`. The parallel
-fill path calls the Stage's `_fill_output` with the allocated buffer.
+of a larger allocation. Put reuse roles, input alias proof and any retirement
+override in `reuse_from`, `alias_input` and `retire_input_as`. Set
+`alias_retained` to the key of the artifact carrying the previous window's
+buffer when the output needs its contents. The parallel fill path calls the
+Stage's `_fill_output` with the allocated buffer.
 
 Declare layouts and numerical domains separately: `ProjOrder` and `SinoOrder`
 describe memory axes; `RAW`, `TRANSMISSION`, `ATTENUATION`, and `RECON` describe
