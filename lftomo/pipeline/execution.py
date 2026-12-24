@@ -341,6 +341,58 @@ class _DeviceRows:
 _BLOCK_ROWS = 2
 
 
+class _MemberTimes:
+	"""GPU time of each member of a CUDA span, from CUDA event pairs around its work on the launching stream.
+
+	A pair brackets one member's work on one batch or row; the pairs are read
+	once the span's work is queued. The spans of two windows launch on the same
+	legacy default stream, so while another span runs, a pair also holds the
+	kernels that span queues between the pair's events: ``shared`` says that
+	another CUDA span ran during this one.
+	"""
+
+	_lock = threading.Lock()
+	_active: set = set()
+
+	def __init__(self, count: int):
+		self.pairs = [[] for _ in range(count)]
+		self.shared = False
+
+	def __enter__(self):
+		with self._lock:
+			if self._active:
+				self.shared = True
+				for other in self._active:
+					other.shared = True
+			self._active.add(self)
+		return self
+
+	def __exit__(self, *_exception):
+		with self._lock:
+			self._active.discard(self)
+
+	def time(self, index: int, work: Callable, *args):
+		import cupy
+
+		start = cupy.cuda.Event()
+		start.record()
+		try:
+			return work(*args)
+		finally:
+			end = cupy.cuda.Event()
+			end.record()
+			self.pairs[index].append((start, end))
+
+	def samples(self) -> tuple[tuple[float, ...], ...]:
+		"""Each member's seconds per pair, once its last pair has completed."""
+		import cupy
+
+		for pairs in self.pairs:
+			if pairs:
+				pairs[-1][1].synchronize()
+		return tuple(tuple(cupy.cuda.get_elapsed_time(start, end) / 1e3 for start, end in pairs) for pairs in self.pairs)
+
+
 def _device_budget() -> int:
 	"""Free device memory, counting CuPy's cached blocks and capped by its pool limit (``CUPY_GPU_MEMORY_LIMIT``)."""
 	import cupy
@@ -369,7 +421,7 @@ def _device_block_rows(budget: int, row_bytes: int, rows: int, reserved: int, *,
 
 def run_cuda_sinogram_segment(
 	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
-	failure_observer=None, transfer_observer=None,
+	failure_observer=None, transfer_observer=None, timing_observer=None,
 ) -> PipelineState:
 	"""Run a CUDA Vo chain on device-resident row blocks.
 
@@ -390,6 +442,8 @@ def run_cuda_sinogram_segment(
 	allocator = state.storage if state.storage is not None else StorageBackend
 	reconstruction = stages[-1] if isinstance(stages[-1], GridrecCudaStage) else None
 	kernels = tuple(member for member in stages if callable(getattr(member, "run_sinogram", None)))
+	positions = {id(member): position for position, member in enumerate(stages)}
+	timer = _MemberTimes(len(stages))
 	try:
 		corrected = stage._window(state)
 		writes = corrected.internal
@@ -398,6 +452,7 @@ def run_cuda_sinogram_segment(
 		requests = collect_bounded_work(kernels, row_spec)
 		rows = list(_work_states(state, "Y", stage=stage))
 		with ExitStack() as leases:
+			leases.enter_context(timer)
 			planes = {item.artifact_key: leases.enter_context(allocator.cuda_workspace(
 				item.buffer_spec.shape, item.buffer_spec.dtype,
 			)) for item in requests}
@@ -459,7 +514,7 @@ def run_cuda_sinogram_segment(
 				row_state = rows[index][1]
 				row_state.artifacts = {**row_state.artifacts, **planes}
 				for stage in kernels:
-					stage.run_sinogram(device, row_state)
+					timer.time(positions[id(stage)], stage.run_sinogram, device, row_state)
 				return device
 
 			device_rows.prefetch(2)
@@ -478,16 +533,22 @@ def run_cuda_sinogram_segment(
 						device_rows.prefetch()
 					stage = reconstruction
 					band = pairs.band(count)
-					for slot in range(count):
-						band[:, slot] = device_rows.row(start + slot)[:, input_x]
-						device_rows.release(start + slot)
-					pairs.reconstruct(start, band)
+
+					def gather(band=band, start=start, count=count):
+						for slot in range(count):
+							band[:, slot] = device_rows.row(start + slot)[:, input_x]
+							device_rows.release(start + slot)
+						pairs.reconstruct(start, band)
+
+					timer.time(len(stages) - 1, gather)
 					device_rows.prefetch(2)
 				state = pairs.finish(state)
 				downloaded = pairs.downloads.nbytes
 			uploaded = device_rows.nbytes
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
+		if timing_observer is not None:
+			timing_observer(timer.samples(), timer.shared)
 	except BaseException as error:
 		if failure_observer is not None:
 			failure_observer(stage, error)
@@ -615,7 +676,7 @@ def _stream_cuda_projections(
 
 def run_cuda_projection_segment(
 	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
-	failure_observer=None, transfer_observer=None,
+	failure_observer=None, transfer_observer=None, timing_observer=None,
 ) -> PipelineState:
 	"""Process batches of device projections through the planned filter and point stages.
 
@@ -654,26 +715,34 @@ def run_cuda_projection_segment(
 		# The normalizer's work-dtype output, kernel and completion; other spans work in place.
 		target, normalize, finish = source._cuda_source(state) if normalizing else (host, None, None)
 
+		timer = _MemberTimes(len(stages))
+		first = 1 if normalizing else 0
+
+		def apply(stage, kernel, planes, selected):
+			# The planner admits only point operations without a kernel.
+			result = kernel(planes) if kernel is not None else stage.run_projection(planes, state)
+			planes[selected] = result[selected]
+
 		def process(raw, block, projections):
 			"""Fill a ``(K, Y, X)`` block of the source's planes and apply the bound members to it."""
 			nonlocal stage
 			if normalize is not None:
-				normalize(raw, block, projections)
-			for stage, kernel, read_index, selected in bound:
-				planes = block[read_index]
-				# The planner admits only point operations without a kernel.
-				result = kernel(planes) if kernel is not None else stage.run_projection(planes, state)
-				planes[selected] = result[selected]
+				timer.time(0, normalize, raw, block, projections)
+			for position, (stage, kernel, read_index, selected) in enumerate(bound, start=first):
+				timer.time(position, apply, stage, kernel, block[read_index], selected)
 			stage = source
 
 		# The rows the Stage after the span reads: those its last member writes.
-		uploaded, downloaded = _stream_cuda_projections(
-			state, host, target, reads, stages[-1]._window(state), process=process, checkpoint=checkpoint,
-		)
+		with timer:
+			uploaded, downloaded = _stream_cuda_projections(
+				state, host, target, reads, stages[-1]._window(state), process=process, checkpoint=checkpoint,
+			)
 		if finish is not None:
 			state = finish()
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
+		if timing_observer is not None:
+			timing_observer(timer.samples(), timer.shared)
 	except BaseException as error:
 		if failure_observer is not None:
 			failure_observer(stage, error)

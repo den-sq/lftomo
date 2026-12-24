@@ -146,6 +146,13 @@ TIME  |BOUNDED_SINOGRAM    |00:00:02.742220|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2
 TIME  |window 1/2          |00:00:02.769556|0007.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s; RSS 0.16 GiB"
 ```
 
+A CUDA span's line ends with each Stage's GPU time, `GPU <stage> <seconds> s, …`:
+CUDA events around the Stage's work on each batch of projections or row,
+summed. The spans of two windows launch on the same stream, so when one window's
+span runs while another's does, each pair of events also holds the other span's
+kernels; the line then says `(shared with another window's span)`. The first
+window's projection span and the last window's sinogram span run alone.
+
 A Stage that [changes nothing](api-pipeline.md#stages-that-change-nothing) as
 configured, such as one with `enabled: false`, is not run and has no `TIME`
 line. While the run is planned, an `INFO` line named `Plan` gives the run, the

@@ -162,6 +162,15 @@ def test_fused_gridrec_matches_the_unfused_spans(layout, block_rows, monkeypatch
 		("host_to_device", "sinogram_data"): rows * theta * columns * 4,
 		("device_to_host", "reconstruction_data"): rows * columns * columns * 4,
 	}
+	# Each GPU member's time comes from CUDA event pairs: one per row for each Vo
+	# Stage, one per slice pair for Gridrec. The manual center runs no kernels.
+	timings = {timing.member.stage_name: timing for timing in completed.member_timings}
+	for name, pairs in (("stripe.vo_dead", rows), ("stripe.vo_sort", rows), ("recon.gridrec_cuda", (rows + 1) // 2)):
+		assert timings[name].worker.invocation_count == pairs
+		assert timings[name].worker.basis.startswith("CUDA event time")
+		assert timings[name].worker.sum_seconds > 0
+	assert timings["center.manual"].worker is None
+	assert timings["center.manual"].unavailable == ("cuda_kernel_timing",)
 
 	# The Vo-only span gives the same rows in alternating blocks as in one.
 	corrected, _plan = _run(_stages()[:3], _state(sinograms, layout), layout)

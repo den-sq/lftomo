@@ -935,10 +935,12 @@ class Pipeline:
 					for offset, stage in zip(positions, segment_stages):
 						self.observer("started", offset, stage, None, state.source_window)
 				member_samples: tuple[tuple[float, ...], ...] = ()
+				# Whether another window's CUDA span shared the stream during this one.
+				device_shared = False
 
-				def capture_timings(samples: tuple[tuple[float, ...], ...]) -> None:
-					nonlocal member_samples
-					member_samples = samples
+				def capture_timings(samples: tuple[tuple[float, ...], ...], shared: bool = False) -> None:
+					nonlocal member_samples, device_shared
+					member_samples, device_shared = samples, shared
 
 				span_started = time.perf_counter()
 				try:
@@ -967,11 +969,11 @@ class Pipeline:
 							run_cuda_projection_segment if segment.kind is ExecutionKind.CUDA_PROJECTION
 							else run_cuda_sinogram_segment
 						)
+						member_samples = tuple(() for _ in segment_stages)
 						state = run_device_segment(
 							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
-							transfer_observer=report_transfers,
+							transfer_observer=report_transfers, timing_observer=capture_timings,
 						)
-						member_samples = tuple(() for _ in segment_stages)
 					else:
 						state = run_bounded_sinogram_segment(
 							state, segment_stages, max_workers=self.bounded_workers,
@@ -1012,11 +1014,17 @@ class Pipeline:
 					)
 				state.domain = expected_domain
 				if self.execution_observer is not None:
+					device_basis = (
+						"CUDA event time per batch or row on the launching stream"
+						+ (", including another window's span sharing the stream" if device_shared else "")
+					)
 					member_timings = tuple(MemberTiming(
 						member=member,
 						worker=(
-							WorkerTimingAggregate.from_samples(samples)
-							if samples else None
+							None if not samples
+							else WorkerTimingAggregate.from_samples(samples)
+							if segment.kind is ExecutionKind.BOUNDED_SINOGRAM
+							else replace(WorkerTimingAggregate.from_samples(samples), basis=device_basis)
 						),
 						unavailable=(() if samples else (
 							"cuda_kernel_timing" if segment.kind is not ExecutionKind.BOUNDED_SINOGRAM
@@ -1045,9 +1053,14 @@ class Pipeline:
 						if segment.kind is ExecutionKind.CUDA_SINOGRAM else
 						f"{state.source_window.internal.with_pad().shape.Theta} projections"
 					)
+					gpu = ", ".join(
+						f"{stage.name} {sum(samples):.3f} s"
+						for stage, samples in zip(segment_stages, member_samples) if samples
+					)
 					detail = "; ".join(filter(None, (
 						", ".join(stage.name for stage in segment_stages), processed,
 						", ".join(f"{item.metric} {item.value / 2 ** 20:.1f} MiB" for item in resources),
+						gpu and f"GPU {gpu}" + (" (shared with another window's span)" if device_shared else ""),
 					)))
 				_log_time(segment.kind.name, state.source_window, f"{wall_seconds:.3f} s; {detail}")
 				continue
