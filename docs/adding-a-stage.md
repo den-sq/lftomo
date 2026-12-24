@@ -101,8 +101,11 @@ Stages sharing a key share one allocation: dtype, layout, initialization and
 non-growing extents must agree. A request can explicitly permit larger capacity
 along `grow_axes`; Vo median padding uses `("X",)` so a chain shares its largest
 requested line canvas. Kernels must accept that capacity. Work must preserve
-the extent of the dispatched axis. The declaration input exposes the scoped shape, dtype and layout,
-with references to the canonical window, dataset, scan and available artifacts.
+the extent of the dispatched axis. The declaration input exposes the scoped
+shape, dtype and layout, with references to the canonical window, dataset
+and scan. Allocation declarations may depend only on initial artifacts in
+`input_spec.artifacts` because preflight cannot see artifacts produced by
+earlier Stages during execution.
 Use `self._input(state)` when resolving a declaration at runtime. For scratch,
 the segment scopes the input to the Stage's work before calling
 `collect_bounded_work`. Temporary keys are removed before prefix publication.
