@@ -177,21 +177,30 @@ prefix/cache/trial pins prevent either reuse while they are live. Set
 `Recon.buffer_aliasing: false` to disable all aliases, or
 `Recon.tomopy_input_aliasing: false` to disable only the engine-dependent pair.
 
-The validated `PipelinePlan` exposes each Stage's input/output `BufferSpec` and
-an allocation/alias/retirement schedule. These are unbound allocation
-descriptors; runtime Stages read shape, dtype, and layout from the current
-typed buffer instead of retaining a matching spec on state. Its `shared_memory_peak_bytes` sums
-physical allocations in that schedule; aliases add no storage, and retired
-segments remain allocated until run-context shutdown. This estimate excludes
-allocations absent from the schedule, worker-private scratch and external-engine
-temporaries.
-Flat/dark calibration arrays and detector-sized phase filters are also
-manager-issued artifacts declared by their producer contracts, as are the BAC
-kernels (`bac_kernel`, `bac_hotopy_kernel`) and the band-shift calibration
-planes (`beam_band_shift_dark`, `_gain`, `_texture`, `_spline`, `_residual`).
-Those created with `run_artifact` carry a signature and persist across the
-windows of a segment. The buffer planner does not see persistent artifacts yet;
-it plans `phase_filter` and `phase_envelope` only.
+A Stage declares managed storage through three hooks. Validation schedules
+the requests and execution resolves them against the current typed buffer,
+window and scan. The request descriptors stay at this boundary. A worker
+receives the bound buffers and its assignment.
+
+- `output_request` returns an `OutputRequest` or `None` for in-place work.
+  The request supplies the published spec, optionally a larger physical spec,
+  the output role, reuse candidates, input alias proof and retirement role.
+  Reconstruction uses the physical spec for lateral padding.
+- `artifact_requests` returns persistent `ArtifactRequest` values. The phase
+  filter, both BAC kernels and the beam-band-shift planes use `run_artifact`.
+  The request supplies the build signature and an optional comparison function.
+  Preflight and execution reuse a matching artifact by key. When the signature
+  changes, both account for building the replacement before retiring the old
+  buffer. The runner and prefix cache take persistent keys from these requests.
+- `bounded_work_requests` covers temporary buffers, including normalization
+  maps and 3-D mask copies, the phase envelope, dark frames for read noise,
+  and DRHT patch assembly. They retire at the end of the operation.
+
+The validated `PipelinePlan` exposes each Stage's input and output `BufferSpec`
+and an allocation, alias and retirement schedule. `shared_memory_peak_bytes`
+counts the physical allocations in that schedule. Retired segments remain
+allocated until run-context shutdown. Worker-private memory, numerical library
+temporaries and device memory are outside this estimate.
 
 Bounded segment and composite scratch is declared by `Stage.bounded_work_requests` and
 resolved by `collect_bounded_work` before allocation. Per-worker requests
@@ -210,14 +219,9 @@ by this algorithm-independent report; benchmark result fields keep their
 existing meaning. Multimaterial planes, including the reconstruction-layout
 previous-label buffer, use this same hook and lifecycle; their initialization
 and memory plan derive from these requests. Direct NumPy composite execution
-allocates only requests marked `required_for_fallback` through `allocate_output`
-and removes temporary keys
-on completion or failure. Mixed-axis composites report no single unit axis.
-
-Requests are inspectable without execution. Non-sinogram Stage requests are
-included in the predictive allocation schedule. Bounded sinogram scratch is
-still omitted from the shared-memory peak; [#360](https://github.com/den-sq/lftomo/issues/360)
-tracks accounting for it once per segment, including standalone sinogram dispatch.
+allocates only requests marked `required_for_fallback` and removes temporary
+keys on completion or failure. Mixed-axis composites report no single unit
+axis. The schedule counts compatible work once per bounded sinogram segment.
 
 Before starting a run's manager or reading projection pixels, the runner checks
 the largest padded windows' planned shared-memory peak against available

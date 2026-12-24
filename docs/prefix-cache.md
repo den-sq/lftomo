@@ -72,14 +72,12 @@ their semantic shape once to reopen each typed mapping and checks the working
 array's dtype against the serialized descriptor. The restored state carries
 only the typed buffer as its allocation geometry authority.
 
-Large process-shared artifact arrays use the same policy only when their producing
-`StageContract` names them in `managed_artifacts` (which must be a subset of
-`produces_artifacts`). Each is streamed from its buffer view to an integrity-hashed
-`.npy` payload, then restored as a manager-issued writable fork or a read-only
-file-backed handle. Flat/dark fields, shared phase filters, the BAC kernels and the
-band-shift calibration planes declare this contract. A declared artifact that the
-Stage did not create, such as the band-shift residual when the bundle has none, is
-skipped.
+The cache takes persistent keys from the prefix Stages' `artifact_requests`.
+Each published buffer is streamed to an integrity-hashed `.npy` payload and
+restored as a manager-issued writable fork or a read-only file-backed handle.
+This includes phase filters, BAC kernels and the band-shift calibration planes.
+The cache skips requests the Stage did not build, such as a residual absent
+from the bundle. Window scratch retires before publication.
 Angles, centers, paths, QC dictionaries, metric records, and other ordinary artifacts
 remain ordinary deep-copied state; no size threshold changes their representation.
 

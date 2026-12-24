@@ -94,7 +94,7 @@ def test_weighted_normalize_stage_matches_classic_function_in_pipeline():
 	assert WeightedNormalizeStage.contract.mutates_input is False
 	assert WeightedNormalizeStage.contract.window_axes == ("Y",)
 	assert WeightedNormalizeStage.contract.consumes_artifacts == ()
-	assert WeightedNormalizeStage.contract.produces_artifacts == ("flat_fields",)
+	assert "flat_fields" not in result.artifacts
 	np.testing.assert_allclose(result.working_array, expected, rtol=1e-6)
 
 
@@ -132,7 +132,7 @@ def test_legacy_flat_fields_are_sliced_from_the_canonical_source_window(layout, 
 		expected[active] = (10 / expected_gain)[active]
 		np.testing.assert_allclose(np.asarray(result.working_array)[layout.point_index(Theta=index)], expected)
 	assert result.source_window is window
-	assert result.artifacts["flat_fields"].shape == (4, 5, 2)
+	assert "flat_fields" not in result.artifacts
 	assert state.scan.metadata["flat_fields"].shape == (4, len(detector_rows), 2)
 
 

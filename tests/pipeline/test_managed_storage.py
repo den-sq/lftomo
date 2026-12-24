@@ -17,7 +17,7 @@ import psutil
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import DataDomain, Stage, StageContract
+from lftomo.pipeline import DataDomain, Pipeline, Stage, StageContract
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, ProjectionStage, StageParams
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.storage import LocalArray, ManagedBuffer, PipelineRunContext, StorageBackend
@@ -131,7 +131,7 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 	assert np.count_nonzero(expected != values) == 1
 	assert not any(isinstance(value, (LocalArray, ManagedBuffer)) for value in serial.artifacts.values())
 	reports = []
-	for workers in (1, 2):
+	for workers in (1, 2, 4):
 		with PipelineRunContext(max_workers=workers) as context:
 			buffer = context.storage.allocate(shape, values.dtype)
 			buffer.array()[...] = values
@@ -140,7 +140,8 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 				domain=DataDomain.TRANSMISSION,
 			)
 			state.source_window = serial.source_window
-			result = context.executor.run_stage(state, ZingerFilterStage())
+			pipeline = Pipeline([ZingerFilterStage()])
+			result = pipeline.run(state)
 			np.testing.assert_array_equal(np.asarray(result.working_array), expected)
 			assert not any(isinstance(value, (LocalArray, ManagedBuffer))
 				for value in result.artifacts.values())
@@ -161,6 +162,8 @@ def test_zinger_work_capacity_follows_request_scope_and_results_do_not_depend_on
 			for role in ("zinger_threshold", "zinger_mask", "per_worker_scratch"):
 				events = [event for event in context.storage.allocation_events if event["role"] == role]
 				assert [event["action"] for event in events] == ["allocate", "retire"]
+				planned = next(event for event in pipeline.plan.allocation_schedule if event.role == role)
+				assert planned.bytes == events[0]["bytes"]
 	assert [buffer for buffer in reports[0]["buffers"] if not buffer["per_worker"]] == [
 		buffer for buffer in reports[1]["buffers"] if not buffer["per_worker"]
 	]
@@ -207,20 +210,6 @@ def test_per_worker_requests_reuse_one_scratch_per_worker_between_stages():
 		]
 		assert [event["action"] for event in scratch] == ["allocate", "retire", "alias", "retire"]
 		assert len({event["name"] for event in scratch}) == 1
-
-
-def test_planner_sizes_the_per_worker_role_by_workers():
-	from lftomo.pipeline import validate_pipeline
-	from lftomo.pipeline.stages.filter import ZingerFilterStage
-
-	stages = [ZingerFilterStage()]
-	for workers in (1, 4):
-		plan = validate_pipeline(
-			stages, _scan(), initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
-			initial_buffer=BufferSpec(ProjOrder(3, 7, 11), np.float32), workers=workers,
-		)
-		scratch = [event for event in plan.allocation_schedule if event.role == "per_worker_scratch"]
-		assert scratch and scratch[0].bytes == workers * 7 * 11 * 4
 
 
 class _UntypedBuffer(ManagedBuffer):

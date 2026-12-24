@@ -18,7 +18,7 @@ declaration in `lftomo/pipeline/dispatch.py`:
 | Independent projections | Extend `ProjectionStage` and implement `run_projection(image, state)` for a `(Y, X)` view; the base iterates the assigned projections. | `_PROJECTION_PROCESS` | `BilateralFilterStage` |
 | Independent projections, Stage-owned loop | Plain `Stage` whose `run` iterates `state.work_indices("Theta")` (or indexes with `state.work_index()`) and derives source positions with `state.source_window.with_pad().int_iter("Theta")`; see below. | `_PROJECTION_PROCESS` | `ThetaSwitchNormalizeStage`, `BetaScaleStage` |
 | Independent detector rows | Extend `SinogramStage` and implement `run_sinogram(sinogram, state)` for a `(Theta, X)` view; the base iterates the assigned rows and declares bounded views from `ProjOrder`. | `_BOUNDED_PROCESS` | `VoSortStripeStage` |
-| A new output allocation | Allocate through `allocate_output`, fill it, then publish through `commit_output`; derive geometry from the current typed buffer and `TomoWindow`. | `_OUT_OF_PLACE_PROCESS` for an existing supported fill path | `LayoutConvertStage` |
+| A new output allocation | Declare `output_request(input_spec)`. Pass the same request to `allocate_output` and `commit_output` around the fill. | `_OUT_OF_PLACE_PROCESS` for an existing supported fill path | `LayoutConvertStage` |
 | An external engine owns parallelism | `run(state)` calls the engine with its assigned core budget; declare runtime dependencies and resource needs. | `_ENGINE` | `GridrecStage` |
 
 The out-of-place group classifies a Stage; it does not generate a worker fill
@@ -101,13 +101,15 @@ Stages sharing a key share one allocation: dtype, layout, initialization and
 non-growing extents must agree. A request can explicitly permit larger capacity
 along `grow_axes`; Vo median padding uses `("X",)` so a chain shares its largest
 requested line canvas. Kernels must accept that capacity. Work must preserve
-the extent of the dispatched axis. The hook takes only the current window's
-allocation `BufferSpec`, so `collect_bounded_work(stages, input_spec)` can inspect exact
-requirements before execution without reading pixels or allocating storage.
-At runtime, collection derives this temporary descriptor from the typed working
-buffer; it is not stored on `PipelineState` or sent as worker geometry.
-This work is temporary segment scratch, not a `managed_artifacts` producer or
-prefix-cache output. Allocation reports are derived from the allocated buffers
+the extent of the dispatched axis. The declaration input exposes the scoped
+shape, dtype and layout, with references to the canonical window, dataset
+and scan. Allocation declarations may depend only on initial artifacts in
+`input_spec.artifacts` because preflight cannot see artifacts produced by
+earlier Stages during execution.
+Use `self._input(state)` when resolving a declaration at runtime. For scratch,
+the segment scopes the input to the Stage's work before calling
+`collect_bounded_work`. Temporary keys are removed before prefix publication.
+Allocation reports are derived from the allocated buffers
 in `state.artifacts["bounded_work_allocations"]`.
 
 Set `per_worker=True` when the work is one unit that each worker reuses for
@@ -122,12 +124,21 @@ several blocks at once.
 
 A read-only array that every worker reads and that depends only on the scan
 and the Stage's parameters, such as a Fourier kernel or a calibration plane,
-is a persistent artifact. Declare its name in `managed_artifacts` (and
-`produces_artifacts`) and create it in `prepare` or `prepare_projections`
-with `run_artifact(state, key, signature, shape, dtype, build)`. `build` fills
-the array only when `signature` changes. The windowed runner keeps it across
-the windows of a segment, and the prefix cache snapshots it; a declared
-artifact the Stage did not create is skipped.
+is a persistent artifact. Return an `ArtifactRequest(artifact_key, buffer_spec,
+role, signature)` from `artifact_requests(input_spec)`. Include everything
+that changes the array in its signature. Preflight and execution both compare
+signatures by equality unless the request supplies `matches(previous, current)`.
+For example, the slope filter compares the FFT window's shape and padding.
+Pass the request to `run_artifact(state, request, build)` during preparation.
+The runner reuses a matching artifact across windows and the prefix cache
+snapshots it if created.
+Declare dependencies used for structural validation in `produces_artifacts`.
+
+For a handoff, return `OutputRequest(buffer_spec=..., role=...)` from
+`output_request(input_spec)`. Supply `allocation_spec` if publishing a view
+of a larger allocation. Put reuse roles, alias proof and any retirement
+override in `reuse_from`, `alias_input` and `retire_input_as`. The parallel
+fill path calls the Stage's `_fill_output` with the allocated buffer.
 
 Declare layouts and numerical domains separately: `ProjOrder` and `SinoOrder`
 describe memory axes; `RAW`, `TRANSMISSION`, `ATTENUATION`, and `RECON` describe

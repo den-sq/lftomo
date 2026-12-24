@@ -6,13 +6,10 @@ The registered `read.hdf5_dxchange` Stage reads the paths declared by
 - `exchange/data` (or configured `data_path`) is mandatory and must be a
   `(Theta, Y, X)` dataset. A missing or incorrectly shaped dataset is a clear
   configuration error.
-- `exchange/data_white` and `exchange/data_dark` are optional by default. When
-  both exist, bounded copies are exposed as `white_fields` and `dark_fields`
-  artifacts. If either is absent, neither artifact is emitted; downstream
-  configuration may provide separate flat/dark files.
-- `calibration_policy="required"` makes either missing calibration dataset an
-  error. `calibration_policy="ignore"` skips calibration reads even when the
-  datasets exist.
+- `exchange/data_white` and `exchange/data_dark` are optional by default.
+  `calibration_policy="required"` checks that both datasets exist.
+  `calibration_policy="ignore"` skips this check. The reader publishes
+  neither field. Normalization uses the resolved calibration.
 
 Projection-order reads fill manager-issued working storage with
 `Dataset.read_direct` when the source is contiguous. Sinogram-order reads use a
@@ -56,10 +53,9 @@ buffer uses the canonical window's working dtype, normally float32. Source
 metadata retains the on-disk dtype.
 
 The noise path always requires a non-empty dark dataset with the source detector
-shape. `calibration_policy` continues to control which calibration artifacts are
-published: if that policy would omit the fields, the noise path reads and retires
-its own managed dark input without publishing it downstream. No white dataset
-is required solely for noise addition.
+shape. Under every calibration policy the read Stage loads dark frames into
+managed window scratch and retires them after noise addition. Noise alone
+requires no white dataset.
 
 Each full detector row uses NumPy PCG64 initialized from a SeedSequence containing
 `[seed, acquisition_slot, source_row]`. Acquisition slots come from the canonical
@@ -71,9 +67,8 @@ can differ through finite-sample variation while using the same variance model.
 
 The existing generic bounded-work lifecycle allocates and retires three float64
 detector-row vectors. The median calculation also uses NumPy's private
-`dark_frame_count × detector_width` temporary for each row, preserving the loaded
-dark input for ordinary normalization. Noise generation is serial within the
-read Stage and does not create a worker pool.
+`dark_frame_count × detector_width` temporary for each row. Noise generation
+is serial within the read Stage and does not create a worker pool.
 
 Finish both pipelines with the ordinary registered volume writer:
 

@@ -8,7 +8,10 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d, spline_filter
 
 from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
-from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, PipelineState, StageContract, StageParams, run_artifact
+from lftomo.pipeline.core import (
+	ArtifactRequest, BoundedWorkRequest, BufferSpec, PipelineState, StageContract, StageParams,
+	run_artifact,
+)
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
@@ -86,11 +89,37 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		# Calibration planes, persistent across windows; the residual exists
 		# only when the bundle has one.
 		produces_artifacts=_PLANES,
-		managed_artifacts=_PLANES,
 	)
 
 	class Params(StageParams):
 		schedule_component: str = "beam_schedule"
+
+	def _geometry(self, input_spec):
+		plane = input_spec.dataset.physical_shape.extract(Proj)
+		window = TomoWindow(plane, plane.make_with(0), plane.make_with(0), plane.make_with(1), np.float32)
+		ref = input_spec.artifacts.get("calibration_bundle")
+		if not isinstance(ref, CalibrationBundleRef):
+			# Structural validation accepts artifact names without their values.
+			return window, None, None
+		bundle = CalibrationBundle.open(ref.manifest_path)
+		model = bundle.component(self.params.schedule_component).band_shift
+		if model is None:
+			raise ValueError("beam schedule requires a typed band_shift model")
+		return window, bundle, model
+
+	def artifact_requests(self, input_spec):
+		window, bundle, model = input_spec._geometry
+		signature = None if model is None else (
+			"beam_band_shift", str(bundle.ref.manifest_path), self.params.schedule_component,
+			model.white_component, model.dark_component, model.residual_component,
+			float(model.sigma_x), window.shape.as_tuple(),
+		)
+		plane = BufferSpec(window.shape, np.float32)
+		spline = BufferSpec(window.with_output_padding(Proj(12, 0)).shape, np.float64)
+		return tuple(
+			ArtifactRequest(key, spline if key == "beam_band_shift_spline" else plane, key, signature)
+			for key in _PLANES
+		)
 
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
 		# Each projection is warped and applied in row blocks, so a worker needs
@@ -107,32 +136,20 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 	def prepare(self, state: PipelineState) -> None:
 		if state.backend.name != "numpy":
 			raise TypeError(f"{self.name} requires the NumPy backend")
-		ref = state.artifacts.get("calibration_bundle")
-		if not isinstance(ref, CalibrationBundleRef):
+		input_spec = self._input(state)
+		window, bundle, model = input_spec._geometry
+		if bundle is None:
 			raise ValueError(f"{self.name} requires a selected calibration bundle")
-		bundle = CalibrationBundle.open(ref.manifest_path)
-		descriptor = bundle.component(self.params.schedule_component)
-		model = descriptor.band_shift
-		if model is None:
-			raise ValueError("beam schedule requires a typed band_shift model")
-		plane = state.dataset.physical_shape.extract(Proj)
-		window = TomoWindow(plane, plane.make_with(0), plane.make_with(0), plane.make_with(1), np.float32)
+		requests = {item.artifact_key: item for item in self.artifact_requests(input_spec)}
+		plane = window.shape
 		# scipy.ndimage prefilters nearest-mode cubic interpolation after a
 		# twelve-sample edge extension. Prepare the same coefficients once.
 		spline_window = window.with_output_padding(Proj(12, 12))
 		state.artifacts[_PREPARED] = _Prepared(bundle, spline_window)
-		# Every plane depends only on the calibration and the detector plane, so
-		# a windowed run builds them once and later windows reuse them.
-		signature = (
-			"beam_band_shift", str(ref.manifest_path), self.params.schedule_component,
-			model.white_component, model.dark_component, model.residual_component,
-			float(model.sigma_x), plane.as_tuple(),
-		)
 		try:
-			def publish(key, build, geometry=window, dtype=np.float32):
-				return run_artifact(
-					state, f"beam_band_shift_{key}", signature, geometry.shape, dtype, build,
-				)
+			def publish(key, build):
+				request = requests[f"beam_band_shift_{key}"]
+				return run_artifact(state, request, build)
 
 			def read_map(name, kind, target):
 				component = bundle.component(name)
@@ -192,7 +209,7 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 
 			# Rows keep the spline window's edge extension; columns are already
 			# evaluated at the detector's integer columns.
-			publish("spline", build_spline, window.with_output_padding(Proj(12, 0)), np.float64)
+			publish("spline", build_spline)
 			if model.residual_component is not None:
 				publish("residual", lambda out: read_map(model.residual_component, "beam_residual", out))
 		except BaseException:

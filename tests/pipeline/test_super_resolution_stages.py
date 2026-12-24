@@ -130,6 +130,42 @@ def test_drht_reanchors_patch_grid_and_reuses_managed_scratch(monkeypatch, helic
 		)
 
 
+def _ldm_stage(monkeypatch, tmp_path, restore):
+	monkeypatch.setitem(sys.modules, "test_ldm_engine", SimpleNamespace(restore_sinograms=restore))
+	config = tmp_path / "config.yaml"
+	checkpoint = tmp_path / "checkpoint.pt"
+	config.touch()
+	checkpoint.touch()
+	return LDMStage(
+		repo_path=tmp_path, config_path=config, checkpoint_path=checkpoint,
+		module="test_ldm_engine", device="cpu",
+	)
+
+
+def test_ldm_stores_array_like_results_in_sinogram_order(monkeypatch, tmp_path):
+	working = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+	state = _state(working, StageConfig(kind="super_resolve", algorithm="ldm"), [True] * 3)
+	stage = _ldm_stage(monkeypatch, tmp_path, lambda volume, **kwargs: (volume + 1).tolist())
+
+	result = stage.run(state)
+
+	assert result.working_array.dtype == np.float32
+	np.testing.assert_array_equal(np.asarray(result.working_array), working + 1)
+
+
+@pytest.mark.parametrize("angles", [1, 4])
+def test_ldm_rejects_changed_angle_count_before_allocation(monkeypatch, tmp_path, angles):
+	working = np.ones((2, 3, 4), dtype=np.float32)
+	state = _state(working, StageConfig(kind="super_resolve", algorithm="ldm"), [True] * 3)
+	stage = _ldm_stage(monkeypatch, tmp_path, lambda **kwargs: np.zeros((angles, 2, 4)))
+
+	with PipelineRunContext(max_workers=1) as context:
+		state.storage = context.storage
+		with pytest.raises(ValueError, match=rf"super_resolve.ldm.*\({angles}, 2, 4\).*expected.*\(3, 2, 4\)"):
+			stage.run(state)
+		assert not context.storage.allocation_events
+
+
 def test_ldm_requires_restored_external_assets_without_fallback():
 	config = StageConfig(kind="super_resolve", algorithm="ldm")
 	working = np.ones((1, 3, 2), dtype=np.float32)

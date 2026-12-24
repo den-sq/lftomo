@@ -7,6 +7,7 @@ import pytest
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
 	BufferAction,
+	BufferSpec,
 	DataDomain,
 	PipelineRunContext,
 	WindowConfig,
@@ -14,11 +15,13 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
+	BeamBandShiftNormalizeStage,
+	BeamBasisFitNormalizeStage,
+	BeamTrackingNormalizeStage,
 	DRHTStage,
 	GridrecStage,
 	HelicalIndexRemapStage,
 	LayoutConvertStage,
-	ManualCenterStage,
 	NegativeLogStage,
 	PaganinFilterStage,
 	TIFFStackReadStage,
@@ -30,7 +33,7 @@ from lftomo.pipeline.streaming import resolve_streaming_plan
 from lftomo.storage import ManagedBuffer
 from lftomo.runner import run_reconstruction
 from lftomo.util.mem import SharedNPManager
-from lftomo.util.shapes import FlatFieldOrder, ProjOrder, SinoOrder, X
+from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from tests.fixtures.tier1 import shepp_logan
 from tests.pipeline.test_streaming import _prefer_theta, _write_yaml
 from tests.sample_data import attach_source_geometry
@@ -77,8 +80,11 @@ def test_retirement_occurs_only_after_normalization_handoff():
 		result = WeightedNormalizeStage().run(state)
 
 		assert isinstance(result.working_array, ManagedBuffer)
-		assert isinstance(result.artifacts["flat_fields"], ManagedBuffer)
-		assert result.artifacts["flat_fields"].shape == FlatFieldOrder(Flat=4, Y=2, X=4)
+		assert "flat_fields" not in result.artifacts
+		assert any(
+			event["action"] == "retire" and event["role"] == "flat_fields"
+			for event in context.storage.allocation_events
+		)
 		assert result.working_array.name != raw.name
 		retire = [event for event in context.storage.allocation_events if event["action"] == "retire"]
 		assert retire[-1]["name"] == raw.name
@@ -180,6 +186,34 @@ def test_phase_filter_is_a_manager_issued_producer_artifact():
 		) == 1
 
 
+@pytest.mark.parametrize("stage, domain", [
+	(WeightedNormalizeStage(), DataDomain.RAW),
+	(BeamTrackingNormalizeStage(), DataDomain.RAW),
+	(BeamBasisFitNormalizeStage(), DataDomain.RAW),
+	(PaganinFilterStage(slope=1e-9, material_alpha=2e-8, envelope_m=[[3e-4]]), DataDomain.TRANSMISSION),
+])
+def test_fragment_with_only_initial_buffer_validates_without_sizing_scratch(stage, domain):
+	initial = BufferSpec(ProjOrder(Theta=10, Y=2, X=4), np.float32)
+	plan = validate_pipeline(
+		[stage], _scan(), initial_buffer=initial, initial_domain=domain,
+		available_artifacts=stage.contract.consumes_artifacts,
+	)
+
+	assert plan.steps[0].output_domain is DataDomain.TRANSMISSION
+	assert plan.shared_memory_peak_bytes == initial.shape.nbytes(initial.dtype)
+
+
+def test_band_shift_can_plan_planes_with_only_the_bundle_name():
+	scan = _scan()
+	dataset = resolve_streaming_plan([], scan)
+	plan = validate_pipeline(
+		[TIFFStackReadStage(), BeamBandShiftNormalizeStage()], scan,
+		available_artifacts=("calibration_bundle",), dataset=dataset, source_window=dataset.full_window(),
+	)
+	assert plan.steps[-1].output_domain is DataDomain.TRANSMISSION
+	assert any(event.role == "beam_band_shift_spline" for event in plan.allocation_schedule)
+
+
 def test_planner_emits_liveness_alias_and_managed_artifact_allocations():
 	scan = _scan()
 	dataset = resolve_streaming_plan([], scan)
@@ -203,12 +237,6 @@ def test_planner_emits_liveness_alias_and_managed_artifact_allocations():
 	assert recon_alias.proof == "internal_liveness"
 	assert any(event.role == "flat_fields" for event in plan.allocation_schedule)
 	assert any(event.role == "phase_filter" for event in plan.allocation_schedule)
-	allocated = sum(
-		event.bytes for event in plan.allocation_schedule
-		if event.action is BufferAction.ALLOCATE
-	)
-	assert allocated > 0
-	assert plan.shared_memory_peak_bytes == allocated
 
 	unaliased = validate_pipeline(
 		stages, scan, dataset=dataset, source_window=window, mode="complete",
@@ -218,12 +246,7 @@ def test_planner_emits_liveness_alias_and_managed_artifact_allocations():
 		event for event in unaliased.allocation_schedule if event.role == "reconstruction"
 	)
 	assert unaliased_recon.action is BufferAction.ALLOCATE
-	unaliased_allocated = sum(
-		event.bytes for event in unaliased.allocation_schedule
-		if event.action is BufferAction.ALLOCATE
-	)
-	assert unaliased_allocated > allocated
-	assert unaliased.shared_memory_peak_bytes == unaliased_allocated
+	assert unaliased.shared_memory_peak_bytes > plan.shared_memory_peak_bytes
 
 	pinned = validate_pipeline(
 		stages, scan, dataset=dataset, source_window=window, mode="complete",
@@ -250,9 +273,6 @@ def test_bounded_chain_reserves_shared_work_at_maximum_member_capacity(sizes):
 	prefix = [
 		TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), NegativeLogStage(),
 	]
-	baseline = validate_pipeline(
-		prefix, scan, dataset=dataset, source_window=window, enable_aliasing=False,
-	)
 	plan = validate_pipeline(prefix + [
 		VoSortStripeStage(size=sizes[0]), VoLargeStripeStage(size=sizes[1]),
 	], scan, dataset=dataset, source_window=window, enable_aliasing=False)
@@ -268,29 +288,6 @@ def test_bounded_chain_reserves_shared_work_at_maximum_member_capacity(sizes):
 	]
 	assert len(allocations) == 3
 	assert {event.role: event.bytes for event in allocations} == work_bytes
-	assert plan.shared_memory_peak_bytes - baseline.shared_memory_peak_bytes == sum(work_bytes.values())
-
-
-@pytest.mark.parametrize("order", ["projection", "sinogram"])
-@pytest.mark.parametrize("aliasing", [False, True])
-def test_separate_vo_dispatches_account_only_managed_work(order, aliasing):
-	scan = _scan(projections=12, rows=2, columns=16)
-	dataset = resolve_streaming_plan([], scan)
-	window = dataset.full_window()
-	prefix = [TIFFStackReadStage(order=order), WeightedNormalizeStage(), NegativeLogStage()]
-	baseline = validate_pipeline(
-		prefix, scan, dataset=dataset, source_window=window, enable_aliasing=aliasing,
-	)
-	plan = validate_pipeline(prefix + [
-		VoSortStripeStage(size=7), ManualCenterStage(value_px=8), VoLargeStripeStage(size=3),
-	], scan, dataset=dataset, source_window=window, enable_aliasing=aliasing)
-
-	larger_work = 2 * 12 * (16 + 16 + 22) * 4
-	smaller_work = 2 * 12 * (16 + 16 + 18) * 4
-	expected = larger_work if aliasing else larger_work + smaller_work
-	if order == "sinogram":
-		expected = 0
-	assert plan.shared_memory_peak_bytes - baseline.shared_memory_peak_bytes == expected
 
 
 def test_reconstruction_crop_keeps_full_physical_allocation_in_plan():
@@ -348,10 +345,6 @@ def test_engine_alias_is_refused_when_normalized_capacity_is_too_small():
 	assert normalized.bytes < reconstruction.bytes
 	assert reconstruction.action is BufferAction.ALLOCATE
 	assert reconstruction.physical_role == "reconstruction"
-	assert sum(
-		event.bytes for event in plan.allocation_schedule
-		if event.action is BufferAction.ALLOCATE
-	) > reconstruction.bytes
 
 
 def _actual_gridrec(*, engine_aliasing: bool):

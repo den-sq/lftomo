@@ -12,7 +12,7 @@ import numpy as np
 from scipy.ndimage import shift
 
 from lftomo.pipeline.core import (
-	PadRequirement, PipelineState, Stage, StageContract, StageParams,
+	BufferSpec, OutputRequest, PadRequirement, PipelineState, Stage, StageContract, StageParams,
 	allocate_output, commit_output,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
@@ -325,13 +325,24 @@ class AffineSkewMovementStage(Stage):
 		expanded = source_shape + X(self.params.pad_x) + X(self.params.pad_x)
 		return expanded.to(self.target_layout)
 
+	def output_request(self, input_spec):
+		if self.target_layout is None:
+			return None
+		if input_spec.layout not in (ProjOrder, SinoOrder):
+			raise ValueError("fused affine transition requires a known tomography layout")
+		if input_spec.layout is self.target_layout:
+			raise ValueError("fused affine transition must change layout")
+		return OutputRequest(
+			buffer_spec=BufferSpec(self.output_shape(input_spec.shape), input_spec.dtype), role="fused_geometry",
+		)
+
 	def _transition(self, state):
 		return {"fused_layout_transition": {
 			"from": state.layout.__name__, "to": self.target_layout.__name__,
 			"pad_x": self.params.pad_x, "skew_degrees": self.params.skew_degrees,
 		}}
 
-	def _fill_output(self, state, output, executor):
+	def _fill_output(self, state, output, executor, input_spec):
 		from lftomo.pipeline.execution import _payload, _work_ranges, run_affine_fill_kernel
 
 		executor.submit_all(run_affine_fill_kernel, (
@@ -361,24 +372,15 @@ class AffineSkewMovementStage(Stage):
 		if data.ndim != 3:
 			raise ValueError("geometry.affine_skew_movement expects a three-dimensional array")
 		input_layout = state.layout
-		if input_layout not in (ProjOrder, SinoOrder):
-			raise ValueError("fused affine transition requires a known tomography layout")
-		if input_layout is self.target_layout:
-			raise ValueError("fused affine transition must change layout")
-		source_shape = state.working_array.shape
-		shape = self.output_shape(source_shape)
-		output_buffer, output = allocate_output(
-			state, shape, data.dtype, role="fused_geometry",
-		)
+		request = self.output_request(self._input(state))
+		output_buffer, output = allocate_output(state, request)
 		for projection in state.work_indices("Theta"):
 			image = data[input_layout.point_index(Theta=projection)]
 			transform_affine_projection(
 				self, image, state, projection,
 				target=output[self.target_layout.point_index(Theta=projection)],
 			)
-		result = commit_output(
-			state, output_buffer, retire_as=None,
-		)
+		result = commit_output(state, output_buffer, request)
 		result.source_window = self.output_window(state.source_window)
 		result.artifacts.update(self._transition(state))
 		return result

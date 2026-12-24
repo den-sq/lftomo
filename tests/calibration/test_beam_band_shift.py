@@ -60,7 +60,7 @@ def _fixture(tmp_path, *, stretch=True, residual=True, acquisition_indices=None,
 def _assert_only_calibration_run_artifacts(artifacts):
 	"""Band shift leaves only the bundle and its declared calibration planes with their signatures."""
 
-	planes = [key for key in BeamBandShiftNormalizeStage.contract.managed_artifacts if key in artifacts]
+	planes = [key for key in BeamBandShiftNormalizeStage.contract.produces_artifacts if key in artifacts]
 	assert planes
 	assert set(artifacts) == {"calibration_bundle", *planes, *(f"{key}_signature" for key in planes)}
 

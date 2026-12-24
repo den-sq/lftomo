@@ -15,10 +15,11 @@ import sys
 from types import SimpleNamespace
 
 import numpy as np
+from numpy.typing import ArrayLike
 from pydantic import Field
 
 from lftomo.pipeline.core import (
-	PipelineState,
+	BoundedWorkRequest, BufferSpec, OutputRequest, PipelineState,
 	RuntimeRequirement,
 	Stage,
 	StageContract,
@@ -94,19 +95,29 @@ def interpolate_missing_angles(volume: np.ndarray, mask: np.ndarray, theta: np.n
 	return out.reshape(dense.shape)
 
 
-def _store_result(state: PipelineState, volume: np.ndarray, metadata: dict) -> PipelineState:
-	values = np.asarray(volume, dtype=np.float32)
-	shape = ProjOrder(*values.shape)
-	output, target = allocate_output(state, shape.to(SinoOrder), np.float32, role="super_resolution")
-	target[...] = shape.transposed_view(values, SinoOrder)
-	result = commit_output(
-		state, output, retire_as=None,
-	)
-	result.artifacts["super_resolution"] = metadata
-	return result
+class _SuperResolutionStage(Stage):
+	def output_request(self, input_spec):
+		return OutputRequest(
+			buffer_spec=BufferSpec(input_spec.shape.to(SinoOrder), np.float32), role="super_resolution",
+		)
+
+	def _store_result(self, state: PipelineState, volume: ArrayLike, metadata: dict) -> PipelineState:
+		request = self.output_request(self._input(state))
+		spec = request.buffer_spec
+		values = np.asarray(volume, dtype=spec.dtype)
+		expected = spec.shape.to(ProjOrder)
+		if values.shape != expected.as_tuple():
+			raise ValueError(
+				f"{self.name} returned shape {values.shape}, expected {expected.as_tuple()} (Theta, Y, X)"
+			)
+		output, target = allocate_output(state, request)
+		target[...] = expected.transposed_view(values, spec.layout)
+		result = commit_output(state, output, request)
+		result.artifacts["super_resolution"] = metadata
+		return result
 
 
-class DRHTStage(Stage):
+class DRHTStage(_SuperResolutionStage):
 	"""Dense residual hierarchical transformer sinogram restoration.
 
 	``repo_path`` is imported as Python code and ``checkpoint_path`` is loaded
@@ -135,6 +146,18 @@ class DRHTStage(Stage):
 		if self.params.checkpoint_path is None or not self.params.checkpoint_path.exists():
 			issues.append("DRHT checkpoint path is not set or does not exist")
 		return issues
+
+	def bounded_work_requests(self, input_spec):
+		if self._issues():
+			return ()
+		shape = input_spec.shape.extract(YSlice)
+		return tuple(
+			BoundedWorkRequest(
+				f"_drht_{name}", BufferSpec(shape, np.float32), f"drht_{name}_scratch",
+				required_for_fallback=True,
+			)
+			for name in _DRHT_SCRATCH_NAMES
+		)
 
 	def _load_model(self, torch, device):
 		repo = str(self.params.repo_path.resolve())
@@ -216,7 +239,7 @@ class DRHTStage(Stage):
 		if issues:
 			if not self.params.allow_bicubic_fallback:
 				raise RuntimeError("; ".join(issues))
-			return _store_result(state, seed, {"method": "drht", "fallback": "interpolation", "issues": issues})
+			return self._store_result(state, seed, {"method": "drht", "fallback": "interpolation", "issues": issues})
 
 		import torch
 
@@ -224,19 +247,11 @@ class DRHTStage(Stage):
 		model = self._load_model(torch, device)
 		restored = np.empty_like(seed)
 		attention_volumes = {name: np.empty_like(seed) for name in ("l1", "kl_row", "kl_col")}
-		scratch_shape = YSlice(Theta=seed.shape[0], X=seed.shape[2])
-		scratch_handles = []
-		scratch = {}
+		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
+
+		requests = _prepare_bounded_work(state, (self,))
 		try:
-			for name in _DRHT_SCRATCH_NAMES:
-				if state.storage is None:
-					scratch[name] = np.empty(scratch_shape.as_tuple(), dtype=np.float32)
-				else:
-					handle = state.storage.allocate(
-						scratch_shape, np.float32, role=f"drht_{name}_scratch",
-					)
-					scratch_handles.append(handle)
-					scratch[name] = handle.array()
+			scratch = {name: state.artifacts[f"_drht_{name}"].array() for name in _DRHT_SCRATCH_NAMES}
 			for index in range(seed.shape[1]):
 				restored[:, index], maps = self._infer(
 					model, seed[:, index], torch, device, scratch,
@@ -244,16 +259,17 @@ class DRHTStage(Stage):
 				for name, values in maps.items():
 					attention_volumes[name][:, index] = values
 		finally:
-			if state.storage is not None:
-				for handle in scratch_handles:
-					state.storage.retire(handle)
-		result = _store_result(state, restored, {"method": "drht", "device": str(device)})
+			_release_bounded_work(state, requests)
+		result = self._store_result(state, restored, {"method": "drht", "device": str(device)})
 		result.artifacts["drht_attention"] = attention_volumes
 		return result
 
 
-class LDMStage(Stage):
+class LDMStage(_SuperResolutionStage):
 	"""Adapter for the separately restored physics-guided LDM repository.
+
+	The configured callable must return an array-like result convertible to
+	float32 with the same (Theta, Y, X) shape as its ``volume`` argument.
 
 	The configured repository module is arbitrary Python code. Its repository,
 	configuration, and checkpoint must be treated as trusted executable inputs;
@@ -287,7 +303,7 @@ class LDMStage(Stage):
 			if not self.params.allow_interpolation_fallback:
 				raise RuntimeError("; ".join(issues))
 			seed = interpolate_missing_angles(volume, mask, theta)
-			return _store_result(state, seed, {"method": "ldm", "fallback": "interpolation", "issues": issues})
+			return self._store_result(state, seed, {"method": "ldm", "fallback": "interpolation", "issues": issues})
 		old_path = list(sys.path)
 		try:
 			sys.path.insert(0, str(self.params.repo_path.resolve()))
@@ -303,7 +319,7 @@ class LDMStage(Stage):
 			)
 		finally:
 			sys.path[:] = old_path
-		return _store_result(state, restored, {"method": "ldm", "device": self.params.device})
+		return self._store_result(state, restored, {"method": "ldm", "device": self.params.device})
 
 
 def normalize01(image: np.ndarray) -> tuple[np.ndarray, float, float]:

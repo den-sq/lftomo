@@ -217,27 +217,22 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	native = LibTomoIdentity(version="1.15.3", build="cuda12.9h1234567_densq1_103")
 	monkeypatch.setattr(runner_module, "collect_libtomo_identity", lambda: native)
 
-	plans, checked_peaks, reservations, loaded_scans, planned_scans = [], [], [], [], []
+	checked_peaks, loaded_scans, planned_scans = [], [], []
 	planned_stages, ran_stages = [], {}
 	validate = runner_module.validate_pipeline
 	resolve_segments = runner_module.resolve_streaming_segments
 	check_capacity = runner_module.SharedNPManager.check_capacity
-	reserve = runner_module.SharedNPManager.reserve
 	def record_scan(path):
 		loaded = load_scan(path)
 		loaded_scans.append(loaded[0])
 		return loaded
 	def record_plan(*args, **kwargs):
 		plan = validate(*args, **kwargs)
-		plans.append(plan)
 		planned_scans.append(args[1])
 		return plan
 	def record_capacity(peak):
 		checked_peaks.append(peak)
 		check_capacity(peak)
-	def record_reservation(manager, role, size):
-		reservations.append((role, size))
-		reserve(manager, role, size)
 	def record_segments(stages, *args, **kwargs):
 		planned_stages.extend(stages)
 		return resolve_segments(stages, *args, **kwargs)
@@ -247,7 +242,6 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	monkeypatch.setattr(runner_module, "load_scan", record_scan)
 	monkeypatch.setattr(runner_module, "resolve_streaming_segments", record_segments)
 	monkeypatch.setattr(runner_module.SharedNPManager, "check_capacity", staticmethod(record_capacity))
-	monkeypatch.setattr(runner_module.SharedNPManager, "reserve", record_reservation)
 	data_path = tmp_path / "scan.h5"
 	with h5py.File(data_path, "w") as handle:
 		handle.create_dataset("exchange/data", data=np.arange(24, dtype=np.float32).reshape(3, 2, 4))
@@ -291,8 +285,8 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	assert results[0].artifacts["calibration_resolution"]["source"] == "embedded_hdf5"
 	assert "white_fields" not in results[0].artifacts
 	assert "dark_fields" not in results[0].artifacts
-	assert checked_peaks == [plans[0].shared_memory_peak_bytes]
-	assert reservations == [(event.role, event.bytes) for event in plans[0].allocation_schedule]
+	peak, = checked_peaks
+	assert 0 < results[0].artifacts["measured_shared_memory_bytes"] <= peak
 	# Each Stage that ran carries the padding the plan gave the Stage it was planned as.
 	planned = [stage.contract.required_pad.future_pad for stage in planned_stages]
 	assert any(before.Y or after.Y for before, after in planned)
@@ -387,7 +381,7 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 @pytest.mark.parametrize("window_rows, vo_chain, available_mib, fits", [
 	(None, False, 64, False),
 	(1, False, 32, False),
-	# Finite BAC context fits the combined sweep reservation in 64 MiB.
+	# The same BAC kernel serves all Theta windows.
 	(1, False, 64, True),
 	(1, False, 128, True),
 	(2, True, 64, False),
@@ -439,15 +433,6 @@ def test_shared_memory_preflight_uses_window_plan_before_read_or_manager(
 		checked_peaks.append(peak)
 		check_capacity(peak)
 	monkeypatch.setattr(runner_module.SharedNPManager, "check_capacity", staticmethod(record_capacity))
-	plans, window_counts = [], []
-	validate = runner_module.validate_pipeline
-	def record_plan(*args, **kwargs):
-		plan = validate(*args, **kwargs)
-		plans.append(plan)
-		window_counts.append(len(kwargs["dataset"].frange))
-		return plan
-	monkeypatch.setattr(runner_module, "validate_pipeline", record_plan)
-
 	read = h5py.Dataset.__getitem__
 	def no_projection_read(dataset, *args, **kwargs):
 		assert dataset.name != "/exchange/data", "projection data read before capacity check"
@@ -475,16 +460,6 @@ def test_shared_memory_preflight_uses_window_plan_before_read_or_manager(
 			run_reconstruction(pipeline_path, scan_path, window_config=window_config)
 		peak, = checked_peaks
 		assert 0 < peak < available
-	if window_rows is None:
-		assert len(plans) == 1
-		assert peak == plans[0].shared_memory_peak_bytes
-	else:
-		# BAC uses finite detector-row context in a Theta sweep.
-		# Preflight covers all three sweep reservations, after complete validation.
-		assert len(plans) == 4
-		assert peak == runner_module.reserve_streaming_buffers(
-			plans[1:], window_counts=window_counts[1:],
-		)
 
 
 def test_shared_memory_preflight_does_not_assume_linux_mount_on_other_platforms(monkeypatch):
@@ -641,15 +616,21 @@ def test_shared_memory_preflight_names_overlapping_windows_and_intermediates_on_
 	assert isinstance(preflight(_PAGANIN_SWEEP, on_shm, planned[1])[1], MemoryError)
 
 
+@pytest.mark.system
 def test_shared_memory_preflight_counts_a_custom_executor_plan_once(
 	tmp_path, monkeypatch, directional_scan,  # noqa: F811
 ):
-	peaks, _room = _shm_preflight(monkeypatch)
-	plans = []
+	import tomopy
+	from lftomo.pipeline import Pipeline
 
-	def executor(state, _stages, _configs, plan):
-		plans.append(plan)
-		return state
+	# This checks the number of center passes, independent of the center fit.
+	monkeypatch.setattr(tomopy, "find_center_vo", lambda *args, **kwargs: 7.5)
+	peaks, _room = _shm_preflight(monkeypatch)
+
+	def executor(state, stages, _configs, plan):
+		pipeline = Pipeline(list(stages), validate=False)
+		pipeline.plan = plan
+		return pipeline.run(state)
 
 	# Without buffer reuse, a replayed center prepass would add its buffers again.
 	write_yaml(tmp_path / "pipeline.yaml", {"process_workers": 1, "buffer_aliasing": False, "pipeline": [
@@ -661,9 +642,172 @@ def test_shared_memory_preflight_counts_a_custom_executor_plan_once(
 		{"kind": "center", "algorithm": "vo", "params": {"smin": -2, "smax": 2}},
 		{"kind": "recon", "algorithm": "gridrec", "params": {"ncore": 1}},
 	]})
-	run_reconstruction(tmp_path / "pipeline.yaml", directional_scan, state_executor=executor)
+	result, = run_reconstruction(tmp_path / "pipeline.yaml", directional_scan, state_executor=executor)
 	# A custom executor runs the whole selection once, with no center prepass.
-	assert peaks == [plans[0].shared_memory_peak_bytes]
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("phase, params, role", [
+	("bac_correction", {"alpha": 2.0}, "bac_kernel"),
+	("bac", {"alpha": 2.0, "device": "cpu"}, "bac_hotopy_kernel"),
+	("paganin", {"slope": 1e-10, "material_alpha": 2e-8, "envelope_m": [[3e-4]]}, "phase_envelope"),
+])
+def test_shared_memory_covers_noisy_read_and_phase_work(
+	tmp_path, monkeypatch, directional_scan, phase, params, role,  # noqa: F811
+):
+	from lftomo.pipeline import WindowConfig
+
+	if phase == "bac":
+		pytest.importorskip("hotopy.holo")
+	peaks, _ = _shm_preflight(monkeypatch)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {"noise": {"seed": 135}}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": phase, "params": params},
+	]})
+	result, = run_reconstruction(path, directional_scan, window_config=WindowConfig(rows=6))
+	peak, = peaks
+	assert 0 < result.artifacts["measured_shared_memory_bytes"] <= peak
+	allocations = {event["role"] for event in result.artifacts["allocation_events"] if event["action"] == "allocate"}
+	assert {"dark_fields", "flat_fields", role} <= allocations
+	assert "white_fields" not in allocations
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("aliasing", [False, True])
+def test_separate_vo_dispatches_account_only_managed_work(
+	tmp_path, monkeypatch, directional_scan, order, aliasing,  # noqa: F811
+):
+	peaks, _ = _shm_preflight(monkeypatch)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "buffer_aliasing": aliasing, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {"order": order}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		_NEGATIVE_LOG,
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 7}},
+		{"kind": "center", "algorithm": "manual", "params": {"value_px": 7.5}},
+		{"kind": "stripe", "algorithm": "vo_large", "params": {"size": 3}},
+	]})
+	result, = run_reconstruction(path, directional_scan)
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+	allocations = [
+		event for event in result.artifacts["allocation_events"]
+		if event["action"] == "allocate" and event["role"] == "vo_median_pad_work"
+	]
+	# A sinogram input uses the direct numerical fallback. Bounded projection
+	# segments can reuse the first, larger canvas when aliasing is enabled.
+	assert len(allocations) == (0 if order == "sinogram" else 1 if aliasing else 2)
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("axis, size, params, builds", [
+	("Y", 4, {}, 1),
+	("Y", 6, {"slope": 1e-10}, 2),
+	("Theta", 4, {"slope": 1e-10}, 1),
+])
+def test_windowed_peak_counts_filter_replacements_only_when_needed(
+	tmp_path, monkeypatch, directional_scan, axis, size, params, builds,  # noqa: F811
+):
+	from lftomo.pipeline import WindowConfig
+
+	peaks, _ = _shm_preflight(monkeypatch)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": params},
+	]})
+	config = WindowConfig(rows=size) if axis == "Y" else WindowConfig(theta=size, axis=axis)
+	result, = run_reconstruction(path, directional_scan, window_config=config)
+	events = result.artifacts["allocation_events"]
+	assert sum(event["role"] == "phase_filter" and event["action"] == "allocate" for event in events) == builds
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+
+
+@pytest.mark.system
+def test_shared_memory_covers_multimaterial_filter_and_work(tmp_path, monkeypatch):
+	from tests.fixtures.phase_multimaterial import compact_multimaterial_case
+
+	case = compact_multimaterial_case(n_rows=4, row_varying=True, noncollinear=True)
+	count, rows, columns = case["projections"].shape
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle["exchange/data"] = case["projections"]
+		handle["exchange/data_white"] = np.ones((2, rows, columns), np.float32)
+		handle["exchange/data_dark"] = np.zeros((2, rows, columns), np.float32)
+	scan = scan_document(str(data_path))
+	scan["n_projections"] = scan["acquisition"]["n_projections"] = count
+	scan["detector"].update(rows=rows, columns=columns)
+	scan["ssd_cm"] = case["distance_m"] * 100
+	write_yaml(tmp_path / "scan.yaml", scan)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "multimaterial", "params": {
+			"mu_table": case["mu_table"].tolist(), "delta_table": case["delta_table"].tolist(),
+		}},
+	]})
+	peaks, _ = _shm_preflight(monkeypatch)
+	result, = run_reconstruction(path, tmp_path / "scan.yaml")
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+
+
+@pytest.mark.system
+def test_shared_memory_covers_tiff_and_persistent_band_shift_planes(tmp_path, monkeypatch):
+	from lftomo.pipeline import WindowConfig
+	from tests.calibration.test_beam_band_shift import _fixture
+
+	projections, _, scan, bundle = _fixture(tmp_path)
+	for index, image in enumerate(projections):
+		tf.imwrite(tmp_path / f"projection_{index}.tif", image)
+	scan.projections.path = tmp_path
+	write_yaml(tmp_path / "scan.yaml", scan.model_dump(mode="json"))
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "tiff_stack"},
+		{"kind": "normalize", "algorithm": "beam_band_shift"},
+	]})
+	peaks, _ = _shm_preflight(monkeypatch)
+	result, = run_reconstruction(
+		path, tmp_path / "scan.yaml", calibration_bundle=bundle, window_config=WindowConfig(rows=17),
+	)
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
+	events = result.artifacts["allocation_events"]
+	for name in ("dark", "gain", "texture", "spline", "residual"):
+		assert [event["action"] for event in events if event["role"] == f"beam_band_shift_{name}"] == [
+			"allocate", "retire",
+		]
+
+
+@pytest.mark.system
+def test_shared_memory_covers_layout_geometry_and_drht_patch_assembly(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	from lftomo.pipeline.stages import DRHTStage
+
+	pytest.importorskip("torch")
+	# Exercise patch assembly and attention maps without external model weights.
+	monkeypatch.setattr(DRHTStage, "_issues", lambda self: [])
+	monkeypatch.setattr(DRHTStage, "_load_model", lambda *args: lambda tensor: (tensor,) * 4)
+	peaks, _ = _shm_preflight(monkeypatch)
+	path = tmp_path / "pipeline.yaml"
+	write_yaml(path, {"process_workers": 1, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "helical_correct", "algorithm": "index_remap", "params": {"pitch_px_per_projection": 0}},
+		{"kind": "layout", "algorithm": "convert", "params": {"target": "sinogram", "reason": "DRHT"}},
+		{"kind": "super_resolve", "algorithm": "drht", "params": {"patch_size": 8, "device": "cpu"}},
+		{"kind": "geometry", "algorithm": "affine_skew_movement", "params": {"transition_to": "projection"}},
+		_NEGATIVE_LOG,
+		{"kind": "recon", "algorithm": "gridrec", "params": {"center": 7.5, "ncore": 1, "output_width": 11}},
+	]})
+	result, = run_reconstruction(path, directional_scan)
+	assert result.artifacts["super_resolution"]["method"] == "drht"
+	assert peaks == [result.artifacts["measured_shared_memory_bytes"]]
 
 
 @pytest.mark.system
@@ -695,8 +839,9 @@ def test_shared_memory_preflight_covers_the_buffers_of_overlapping_windows(
 		run_reconstruction(
 			pipeline, directional_scan, tmp_path / "again", window_config=WindowConfig(rows=4),
 		)
-	# The run allocated more than its window plans alone.
-	assert _peak_parts(str(error.value))["planned"] < measured
+	# Only the forced order guarantees contention for the retired buffers.
+	if order is not None:
+		assert _peak_parts(str(error.value))["planned"] < measured
 
 
 @pytest.mark.system

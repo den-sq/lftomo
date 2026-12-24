@@ -8,7 +8,7 @@ import numpy as np
 from pydantic import model_validator
 
 from lftomo.pipeline.core import (
-	PipelineState, Stage, StageContract, StageParams,
+	BufferSpec, OutputRequest, PipelineState, Stage, StageContract, StageParams,
 	allocate_output, commit_output,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
@@ -94,10 +94,19 @@ class HelicalIndexRemapStage(Stage):
 		shape = type(source_shape)(**{**source_shape.as_dict(), "Y": stop - start})
 		return shape, shifts, start, stop
 
-	def _fill_output(self, state, output, executor, geometry):
+	def _geometry(self, input_spec):
+		return self.output_geometry(input_spec.shape, self._pitch(input_spec), input_spec.source_window)
+
+	def output_request(self, input_spec):
+		if not self.params.enabled:
+			return None
+		shape, *_ = input_spec._geometry
+		return OutputRequest(buffer_spec=BufferSpec(shape, input_spec.dtype), role="helical_remap")
+
+	def _fill_output(self, state, output, executor, input_spec):
 		from lftomo.pipeline.execution import run_helical_fill_kernel
 
-		_, shifts, start, stop = geometry
+		_, shifts, start, stop = input_spec._geometry
 		if not self.params.crop_valid:
 			output.array().fill(self.params.fill_value)
 		columns = self._window(state).internal.axis_slice("X")
@@ -121,11 +130,12 @@ class HelicalIndexRemapStage(Stage):
 			raise TypeError("HelicalIndexRemapStage currently requires the NumPy backend")
 		if np.asarray(state.working_array).ndim != 3:
 			raise ValueError("helical_correct.index_remap expects a (Y, Theta, X) sinogram array")
-		if not self.params.enabled:
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		if request is None:
 			return state
-		geometry = self.output_geometry(state.working_array.shape, self._pitch(state), state.source_window)
-		output, _ = allocate_output(state, geometry[0], state.working_array.dtype, role="helical_remap")
-		artifacts = self._fill_output(state, output, None, geometry)
-		result = commit_output(state, output, retire_as=None)
+		output, _ = allocate_output(state, request)
+		artifacts = self._fill_output(state, output, None, input_spec)
+		result = commit_output(state, output, request)
 		result.artifacts.update(artifacts)
 		return result

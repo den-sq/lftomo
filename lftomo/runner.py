@@ -55,11 +55,14 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
+from lftomo.pipeline.core import _StageInput, allocate_output
 from lftomo.pipeline.planning import (
-	PipelinePlan, _overlapped_streaming_peak, reserve_streaming_buffers, stage_output_spec,
+	PipelinePlan, _artifact_keys, _intermediate_request, _overlapped_streaming_peak,
+	_replay_sweeps, _window_runs, reserve_streaming_buffers,
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
+from lftomo.pipeline.validation import _declarations
 from lftomo.storage import FileBackedNPArray, ManagedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
@@ -586,7 +589,7 @@ def _run_streaming_pipeline(
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
 	pending = None
-	declared = tuple(dict.fromkeys(name for stage in stages for name in stage.contract.managed_artifacts))
+	declared = _artifact_keys(buffer_plan.steps)
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
 
@@ -597,7 +600,7 @@ def _run_streaming_pipeline(
 		for key in declared:
 			value = carried.get(key)
 			if run_context.storage is not None and isinstance(value, ManagedBuffer):
-				run_context.storage.retire(value, role=key)
+				run_context.storage.retire(value, role=getattr(value, "role", None))
 		carried.clear()
 
 	def finish_window(state, window, center_artifacts):
@@ -648,10 +651,9 @@ def _run_streaming_pipeline(
 				layout = type(incoming.shape)
 				exist = _read_window(state)
 				index = incoming_window.packed_index(exist, layout)
-				working = run_context.storage.allocate(
-					window.internal.with_pad().shape.to(layout), incoming.dtype, role="raw_staging",
-					reuse_from=("raw_staging", "normalized", "reconstruction"),
-				)
+				working, _ = allocate_output(state, _intermediate_request(BufferSpec(
+					window.internal.with_pad().shape.to(layout), incoming.dtype,
+				)))
 				# Each intermediate region is read once.
 				advise_runs(incoming.path, distribute_npy_read(
 					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
@@ -938,10 +940,28 @@ def _plan_intermediate_storage(
 	return result
 
 
+def _window_artifacts(plan, stages, dataset, scan, initial_artifacts):
+	"""Resolve only the handoffs through the last persistent buffer producer."""
+
+	stop = max(step.index for step in plan.steps if step.artifact_requests) + 1
+	initial = plan.steps[0].input_buffer
+	for window in dataset:
+		buffer = None if initial is None else BufferSpec(
+			window.internal.with_pad().shape.to(initial.layout), initial.dtype,
+		)
+		declarations = _declarations(
+			stages[:stop], scan, dataset, window, initial_artifacts, buffer,
+		)
+		yield {
+			(index, request.artifact_key): request
+			for index, (_, _, _, persistent) in enumerate(declarations) for request in persistent
+		}
+
+
 def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
-	whole_selection: bool, retained_bytes: int,
+	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
 ) -> int:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
@@ -953,18 +973,19 @@ def _check_shared_memory(
 	intermediate bytes retained on it after this run.
 	"""
 
-	window_counts = tuple(len(segment.dataset.frange) for segment in segments)
-	prepass_stops = tuple(
-		None if whole_selection else _center_prepass_stop(stages[segment.start:segment.stop])
-		for segment in segments
-	)
-	planned = reserve_streaming_buffers(
-		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
-	)
+	sweeps = []
+	for segment, plan in zip(segments, buffer_plans, strict=True):
+		pipeline = stages[segment.start:segment.stop]
+		stop = None if whole_selection else _center_prepass_stop(pipeline)
+		count = len(segment.dataset.frange)
+		declarations = None
+		if (count > 1 or stop is not None) and _artifact_keys(plan.steps):
+			declarations = _window_artifacts(plan, pipeline, segment.dataset, scan, initial_artifacts)
+		sweeps.append(_window_runs(plan, count, stop, declarations))
+	planned = _replay_sweeps(buffer_plans, sweeps)
 	_writer_start, phase_start = _window_phases(stages[segments[-1].start:segments[-1].stop])
 	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
-		buffer_plans, window_counts=window_counts, prepass_stops=prepass_stops,
-		phase=phase_start,
+		buffer_plans, sweeps, phase=phase_start,
 	) - planned)
 	intermediate = 0
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
@@ -1137,10 +1158,13 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				full_output = None if input_buffer is None else BufferSpec(
 					full_window.with_pad().frange.length.to(input_buffer.layout), input_buffer.dtype,
 				)
+				role = _intermediate_request(full_output).role if full_output is not None else None
 				for stage in stages[segment.start:segment.stop]:
-					full_output = stage_output_spec(
-						stage, full_output, run_scan, dataset=dataset, source_window=full_window,
-					)
+					request = stage.output_request(_StageInput(
+						full_output, role, run_scan, dataset, full_window, initial_artifacts, stage,
+					))
+					if request is not None:
+						full_output, role = request.buffer_spec, request.role
 					full_window = stage.output_window(full_window)
 				published = dataset.full_window().with_pad().frange.length.to(full_output.layout)
 				if full_output.shape != published:
@@ -1153,6 +1177,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		retained = _check_shared_memory(
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
+			scan=run_scan, initial_artifacts=initial_artifacts,
 		)
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,
