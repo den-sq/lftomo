@@ -203,9 +203,7 @@ def _slope_filtered(stage: Stage, state: PipelineState, image: np.ndarray) -> np
 		image, state.scan.pixel_size_um * 1e-6, state.scan.ssd_cm * 1e-2,
 		stage.params.slope, material_alpha=stage.params.material_alpha,
 		envelope=_material_envelope(state), pad=stage.params.fft_pad,
-		denominator=_resolved_slope_filter(
-			state, image.shape, slope=stage.params.slope, pad=stage.params.fft_pad,
-		), workers=1,
+		denominator=buffer_view(state.artifacts["phase_filter"]), workers=1,
 	)
 
 
@@ -399,7 +397,7 @@ class PaganinFilterStage(ProjectionStage):
 			return None
 		if self.params.slope is not None:
 			return _slope_filtered(self, state, image)
-		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
+		transfer = buffer_view(state.artifacts["phase_filter"])
 		return _paganin_filter(image, transfer)
 
 
@@ -541,7 +539,7 @@ class PaganinPhaseAbsorptionStage(ProjectionStage):
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		wavelength = _wavelength_cm(state.scan.energy_keV)
 		beta_scale = 4 * np.pi / wavelength
-		transfer = _resolved_phase_filter(state, image.shape, self.params.alpha)
+		transfer = buffer_view(state.artifacts["phase_filter"])
 		# Corrected-paper branch from dan_scripts/prep/phase.py:22-144.
 		transmission = _paganin_filter(image, transfer)
 		absorption = _negative_log(

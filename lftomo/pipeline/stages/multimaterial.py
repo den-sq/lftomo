@@ -12,7 +12,7 @@ from lftomo.pipeline.core import (
 	BoundedWorkRequest, BufferSpec, PipelineState, Stage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.pipeline.stages.phase import PaganinPadRequirement, slope_filter_shape
+from lftomo.pipeline.stages.phase import PaganinPadRequirement, _resolved_slope_filter, slope_filter_shape
 from lftomo.prep.materials import fbp, fit_material_line, forward_project, predict_filter_error, segment_materials
 from lftomo.prep.phase import retrieve_single, wavelength_m
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
@@ -104,6 +104,14 @@ class MultimaterialStage(Stage):
 		from lftomo.pipeline.execution import run_multimaterial_stage
 
 		return run_multimaterial_stage(self, state)
+
+	def _prepare_filter(self, state):
+		reads = self._window(state, read=True)
+		_resolved_slope_filter(
+			state, (reads.internal.shape.Y, reads.internal.shape.X),
+			slope=self.params.line_fit["slope"], pad=self.params.pad,
+		)
+		return state.artifacts["phase_filter"]
 
 	def phase_filter_shape(self, shape):
 		return slope_filter_shape(shape, self.params.pad)

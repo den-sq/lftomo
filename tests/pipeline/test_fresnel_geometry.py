@@ -4,9 +4,8 @@ import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, ConeGeometry, Detector, Helical, Recon, Scan, TIFFStackProjections
-from lftomo.pipeline import BufferSpec, WindowConfig, resolve_streaming_plan
+from lftomo.pipeline import BufferSpec, WindowConfig, resolve_streaming_plan, validate_pipeline
 from lftomo.storage import LocalArray
-from lftomo.pipeline.planning import stage_output_spec
 from lftomo.pipeline.stages import HelicalIndexRemapStage, PaganinFilterStage
 from lftomo.pipeline.stages import phase
 from lftomo.pipeline.stages.filter import ZingerFilterStage
@@ -133,23 +132,14 @@ def test_native_geometry_change_invalidates_the_prepared_phase_filter():
 	))
 
 
-def test_helical_planning_and_execution_use_effective_sample_pitch(monkeypatch):
+def test_helical_planning_and_execution_use_effective_sample_pitch():
 	state = _state()
 	stage = HelicalIndexRemapStage()
-	calls = []
-	output_geometry = stage.output_geometry
-
-	def record_geometry(source_shape, pitch, source_window):
-		calls.append((pitch, source_window))
-		return output_geometry(source_shape, pitch, source_window)
-
-	monkeypatch.setattr(stage, "output_geometry", record_geometry)
-	planned = stage_output_spec(
-		stage, BufferSpec.from_buffer(state.working_array), state.scan,
+	planned = validate_pipeline(
+		[stage], state.scan, initial_buffer=BufferSpec.from_buffer(state.working_array),
 		dataset=state.dataset, source_window=state.source_window,
-	)
-	source_window = state.source_window
+	).steps[0].output_buffer
 	result = stage.run(state)
-	assert calls == [(1.0, source_window), (1.0, source_window)]
+	assert planned.shape == ProjOrder(Theta=3, Y=6, X=8)
 	assert BufferSpec.from_buffer(result.working_array) == planned
 	np.testing.assert_array_equal(result.artifacts["helical_row_shifts"], [0, 1, 2])
