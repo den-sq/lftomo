@@ -807,6 +807,8 @@ def run_cuda_projection_segment(
 			# The planner admits only point operations without a kernel.
 			result = kernel(planes) if kernel is not None else stage.run_projection(planes, state)
 			planes[selected] = result[selected]
+			if hasattr(kernel, "observe"):
+				kernel.observe(planes[selected])
 
 		def process(raw, block, projections):
 			"""Fill a ``(K, Y, X)`` block of the source's planes and apply the bound members to it."""
@@ -826,6 +828,10 @@ def run_cuda_projection_segment(
 			)
 		if finish is not None:
 			state = finish()
+		# Summarize device results before passing the rows to the next span.
+		for stage, kernel, _, _ in bound:
+			if hasattr(kernel, "finish"):
+				kernel.finish(state)
 		if kept is not None:
 			state.artifacts[_RESIDENT_ROWS] = _ResidentProjectionRows(kept, returns.internal)
 		if transfer_observer is not None:

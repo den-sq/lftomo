@@ -5,7 +5,7 @@ import sys
 from types import ModuleType
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import LocalArray, DataDomain, PRESERVE, Pipeline
+from lftomo.pipeline import Backend, LocalArray, DataDomain, PRESERVE, Pipeline
 from lftomo.pipeline.stages import (
 	BronnikovAidedCorrectionFilterStage, BronnikovAidedCorrectionStage,
 	STAGE_REGISTRY, create_stage,
@@ -223,3 +223,53 @@ def test_bac_success_records_finite_projection_counts(hotopy_holo, clip_input):
 	assert np.isnan(values[:, 0]).all()
 	np.testing.assert_array_equal(values[:, 1], np.float32(1.1))
 	assert [item["nonfinite_count"] for item in state.artifacts["bac_qc"]["projections"]] == [0, 0, 0]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_projection_bac_matches_individual_hotopy_and_reports_thinned_qc(layout, monkeypatch):
+	cupy = pytest.importorskip("cupy")
+	holo = pytest.importorskip("hotopy.holo")
+	from lftomo.pipeline import execution
+
+	config = StageConfig(kind="phase", algorithm="bac", params={
+		"alpha": 1.6, "gamma": 1.2, "device": "cuda", "invert": True, "clip_input": True,
+	})
+	# Two uploads with a short final batch and one clipped projection.
+	monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 5 * 12 * 16 * execution._CUDA_SAMPLE_BYTES)
+	images = np.broadcast_to(np.linspace(.65, .95, 7, dtype=np.float32)[:, None, None], (7, 12, 16)).copy()
+	images[1, 3:8, 4:9] = .57
+	images[-1] = 3
+	operator = holo.BronnikovAidedCorrection((12, 16), alpha=1.6, gamma=1.2, device="cuda")
+	expected = np.stack([-operator(np.where(image >= 2, np.float32(1), image)) for image in images])
+	data = images if layout is ProjOrder else images.transpose(1, 0, 2).copy()
+	state = _state(data, config, layout, theta_start=1, theta_stride=2, physical_theta=15,
+		domain=DataDomain.TRANSMISSION)
+	zinger = create_stage(StageConfig(kind="filter", algorithm="zinger", params={"device": "cuda"}))
+	with cupy.cuda.Stream(non_blocking=True):
+		result = Pipeline([zinger, create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.TRANSMISSION).run(state)
+	np.testing.assert_array_equal(np.moveaxis(np.asarray(result.working_array), layout.axis_of("Theta"), 0),
+		expected.astype(np.float32))
+	assert result.domain is DataDomain.ATTENUATION
+	assert result.artifacts["bac_qc"]["projections"] == [
+		{"projection_index": i, "acquisition_index": i, "nonfinite_count": 0} for i in range(1, 15, 2)
+	]
+
+
+@pytest.mark.integration
+def test_cuda_bac_failure_includes_early_and_late_batches(monkeypatch):
+	pytest.importorskip("cupy")
+	pytest.importorskip("hotopy.holo")
+	from lftomo.pipeline import execution
+
+	monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 2 * 8 * 8 * execution._CUDA_SAMPLE_BYTES)
+	config = StageConfig(kind="phase", algorithm="bac", params={"alpha": 1.6, "device": "cuda"})
+	images = np.ones((3, 8, 8), dtype=np.float32)
+	images[::2] = 0
+	state = _state(images, config, ProjOrder, domain=DataDomain.TRANSMISSION)
+	zinger = create_stage(StageConfig(kind="filter", algorithm="zinger", params={"device": "cuda"}))
+	with pytest.raises(BACNonFiniteError) as caught:
+		Pipeline([zinger, create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION).run(state)
+	assert [p["nonfinite_count"] for p in caught.value.qc["projections"]] == [64, 0, 64]

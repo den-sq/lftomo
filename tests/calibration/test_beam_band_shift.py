@@ -254,6 +254,33 @@ def test_cuda_band_shift_batches_query_each_plane_s_acquisition_slot(tmp_path, m
 		np.broadcast_to(transmission[19:27], data[1:7:2, 19:27].shape), rtol=2e-6, atol=2e-7)
 
 
+@pytest.mark.integration
+def test_cuda_band_shift_hdf5_schedule_restores_acquisition_order_and_requires_exact_times(tmp_path):
+	pytest.importorskip("cupy")
+	import h5py
+
+	slots = np.array([0, 2, 3, 6, 7, 9, 12])
+	data, transmission, scan, ref = _fixture(tmp_path, acquisition_indices=slots.tolist(), height=72)
+	bundle = CalibrationBundle.open(ref.manifest_path)
+	document = bundle.manifest.model_dump(mode="json")
+	payload = document["components"]["beam_schedule"]["payload"]
+	path = ref.root / "schedule.h5"
+	with h5py.File(path, "w") as handle:
+		handle["measured"] = np.load(ref.root / payload["path"])
+	payload.update(path=path.name, dataset="measured", format="hdf5", sha256=stream_sha256(path))
+	ref.manifest_path.write_text(CalibrationManifest.model_validate(document).to_yaml())
+	order = [6, 3, 3, 1, 0, 4, 2]
+	state = _state(data[order], scan, ref, backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset = replace(state.dataset, acquisition_indices=slots[order])
+	stage = BeamBandShiftNormalizeStage(device="cuda")
+	result = stage.run(state)
+	np.testing.assert_allclose(np.asarray(result.working_array),
+		np.broadcast_to(transmission, data.shape), rtol=2e-6, atol=2e-7)
+	state.dataset = replace(state.dataset, acquisition_indices=np.array([0, 1, 3, 6, 7, 9, 12]))
+	with pytest.raises(ValueError, match="no measurement for projection 1"):
+		stage.run(state)
+
+
 @pytest.mark.system
 def test_process_dispatch_matches_serial(tmp_path):
 	data, _transmission, scan, ref = _fixture(tmp_path)

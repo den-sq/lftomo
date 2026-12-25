@@ -76,8 +76,12 @@ class MutationForkError(PipelineValidationError):
 	"""Raised when a fork assumes a shared prefix after upstream mutation."""
 
 
-def _cuda_projection_kernel(stage: Stage) -> bool:
-	return stage.contract.resources.requires_gpu and callable(getattr(stage, "cuda_kernel", None))
+def _cuda_projection_kernel(stage: Stage, *, in_span: bool = False) -> bool:
+	# A Torch CUDA stage can consume an existing CuPy span without making
+	# CuPy or a GPU backend a new requirement for standalone HoToPy calls.
+	return callable(getattr(stage, "cuda_kernel", None)) and (
+		stage.contract.resources.requires_gpu or (in_span and getattr(stage.params, "device", None) == "cuda")
+	)
 
 
 def _cuda_projection_source(stage: Stage) -> bool:
@@ -425,10 +429,12 @@ def validate_pipeline(
 		following = _executed(stages, index + 1)
 		if (_cuda_projection_kernel(stage) or (
 			_cuda_projection_source(stage)
-			and following < len(stages) and _cuda_projection_kernel(stages[following])
+			and following < len(stages) and _cuda_projection_kernel(stages[following], in_span=True)
 		)):
 			stop = index + 1
-			while (following := _executed(stages, stop)) < len(stages) and _cuda_projection_kernel(stages[following]):
+			while (following := _executed(stages, stop)) < len(stages) and _cuda_projection_kernel(
+				stages[following], in_span=True,
+			):
 				stop = following + 1
 			following = _executed(stages, stop)
 			if following < len(stages) and type(stages[following]) is NegativeLogStage:

@@ -131,6 +131,7 @@ Portable GPU checks can run on either worker's configured CUDA environment:
 ```bash
 LFTOMO_RUN_INTEGRATION=1 python -m pytest --run-integration -q \
   tests/calibration/test_beam_band_shift.py \
+  tests/pipeline/test_bac_stage.py \
   tests/pipeline/test_geometry_stages.py \
   tests/pipeline/test_normalize_stage.py \
   tests/pipeline/test_phase_chains.py -k cuda
@@ -285,11 +286,9 @@ artifact stays the run-managed host calibration, and its selected maps are
 uploaded once per window. Without a following CUDA kernel, the Stage runs as a
 span of its own, which downloads the normalizer's whole write window. The
 span's upload counts the raw projections and its download counts the
-work-dtype output. Calibration upload is a separate cost. CUDA beam-band
-normalization takes the same path: its kernel casts each raw batch to the
-working dtype on the device and normalizes each plane in row blocks.
+work-dtype output. Calibration upload is a separate cost.
 
-The device path calls the CPU function through CuPy, on a batch and the window
+Weighted normalization calls the CPU function through CuPy, on a batch and the window
 over its projections. Each projection's position in the physical Theta range
 is computed on the device from that window, as the same float64 division of
 integers the host makes. The blended maps, subtraction and division are
@@ -303,6 +302,31 @@ gain map is all zero is reported once the window's batches are done. The
 float64 maps and intermediates of a batch are CuPy allocations, additional to
 managed storage. `timing_source` is accepted, but neither path uses it: the
 weights come from the projection's index in the physical Theta range.
+
+### Beam-band normalization and BAC
+
+CUDA beam-band normalization casts a raw batch to the working dtype on the
+device. The bundle reads the measured shift and magnification for the batch
+in one selection, using the dataset's acquisition indices. Missing slots
+still fail. The same spline code computes the weights on the host for a
+single CPU plane or an entire CUDA batch. The GPU leases two float64
+accumulators and two float32 fields per plane for up to 64 rows at a time.
+Calibration planes remain run artifacts. Generated edges use the same
+physical window as the reader.
+
+An enabled `phase.bac` with `device: cuda` can consume a CUDA projection
+span. The span binds HoToPy's operator once to the window's published
+`bac_hotopy_kernel`. Torch borrows the planes via DLPack and runs HoToPy on
+the same CUDA stream in groups of up to four planes. Torch owns its complex
+FFT intermediates and allocator cache separately from the CuPy pool. The
+span counts nonfinite values on the device after writing each batch. Only
+the counts return for the usual per-projection QC and failure checks.
+Standalone HoToPy execution keeps its existing device and worker behavior.
+
+In a streaming reconstruction that hands the projection span directly to a
+fused CUDA stripe and Gridrec span, the corrected projections stay on the
+device. The span telemetry then shows zero projection download bytes and zero
+sinogram upload bytes. Other consumers receive the usual host output.
 
 ### Reading the next window
 

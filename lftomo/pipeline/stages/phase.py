@@ -735,10 +735,8 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			return state
 		data = np.asarray(state.working_array)
 		writes = self._window(state)
-		projections = []
-		held = state.source_window.with_pad().int_iter("Theta")
+		counts = []
 		for local_index in state.work_indices("Theta"):
-			source_index = held[local_index]
 			image = data[state.layout.point_index(
 				Theta=local_index, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 			)]
@@ -748,10 +746,19 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
 				for start in Y.drange(0, writes.internal.shape.Y, _QC_ROWS).get_iter(IntIter)
 			)
+			counts.append(writes.internal.shape.Y * writes.internal.shape.X - finite)
+		self._publish_qc(state, counts)
+		return state
+
+	def _publish_qc(self, state, counts):
+		held = state.source_window.with_pad().int_iter("Theta")
+		projections = []
+		for local_index, count in zip(state.work_indices("Theta"), counts, strict=True):
+			source_index = held[local_index]
 			projections.append({
 				"projection_index": source_index,
 				"acquisition_index": int(state.dataset.acquisition_indices[source_index]),
-				"nonfinite_count": int(writes.internal.shape.Y * writes.internal.shape.X - finite),
+				"nonfinite_count": int(count),
 			})
 		qc = {
 			"stage": self.name, "projections": projections,
@@ -760,7 +767,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		state.artifacts["bac_qc"] = qc
 		if any(item["nonfinite_count"] for item in projections):
 			raise BACNonFiniteError(self.name, qc)
-		return state
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
@@ -785,12 +791,15 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
 		if not self.params.enabled:
 			return None
+		return self._correct(self._clipped(image, np), state)
+
+	def _clipped(self, image, xp):
 		if self.params.clip_input:
 			image = image.copy()
-			image[~np.isfinite(image)] = self.params.clip_minimum
+			image[~xp.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
-		return self._correct(image, state)
+		return image
 
 
 class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
@@ -843,7 +852,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			("bac_hotopy", (shape.Y, shape.X), float(self.params.alpha)),
 		),)
 
-	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
+	def _operator(self, state: PipelineState):
 		try:
 			from hotopy.holo import BronnikovAidedCorrection
 		except ImportError as error:
@@ -854,10 +863,58 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 
 		# Wrap the run's published kernel instead of calling the constructor,
 		# which would rebuild it. On CPU the kernel setter's torch.as_tensor
-		# shares the mapped array; a device run uploads it per call.
+		# shares the mapped array. A CUDA span binds it once for the window.
 		operator = BronnikovAidedCorrection.__new__(BronnikovAidedCorrection)
 		operator.gamma = self.params.gamma
 		operator.device = self.params.device
 		operator.kernel = buffer_view(state.artifacts["bac_hotopy_kernel"])
-		corrected = np.asarray(operator(image), dtype=np.float32)
+		return operator
+
+	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
+		corrected = np.asarray(self._operator(state)(image), dtype=np.float32)
 		return -corrected if self.params.invert else corrected
+
+	def cuda_kernel(self, state: PipelineState):
+		self.prepare_projections(state)
+		return _CudaBAC(self, state)
+
+
+class _CudaBAC:
+	"""Run HoToPy on the projection span's device planes, keeping only its QC counts."""
+
+	def __init__(self, stage, state):
+		self.stage = stage
+		self.operator = stage._operator(state)
+		self.counts = []
+
+	def __call__(self, planes):
+		import cupy
+		import torch
+
+		# DLPack borrows strided views. Keep Torch allocations, the FFTs and
+		# their consumers on the span's stream, including on a non-default stream.
+		ptr = cupy.cuda.get_current_stream().ptr
+		stream = torch.cuda.ExternalStream(ptr) if ptr else torch.cuda.default_stream()
+		result = cupy.empty(planes.shape, dtype=cupy.float32)
+		with torch.cuda.stream(stream):
+			source = torch.from_dlpack(self.stage._clipped(planes, cupy))
+			target = torch.from_dlpack(result)
+			# Bound Torch's complex FFT temporaries independently of the raw upload.
+			for start in range(0, len(planes), _CUDA_FFT_PLANES):
+				block = slice(start, start + _CUDA_FFT_PLANES)
+				target[block].copy_(self.operator(source[block]))
+		if self.stage.params.invert:
+			cupy.negative(result, out=result)
+		return result
+
+	def observe(self, written):
+		"""Count only the samples the span actually wrote, after the working-dtype cast."""
+		import cupy
+
+		self.counts.append(cupy.count_nonzero(~cupy.isfinite(written), axis=(1, 2)))
+
+	def finish(self, state):
+		import cupy
+
+		counts = cupy.concatenate(self.counts).get() if self.counts else ()
+		self.stage._publish_qc(state, counts)

@@ -15,14 +15,19 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import buffer_view
+from lftomo.storage import StorageBackend, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _NormalizeStage
-from .read import _read_window
+from .read import _fill_generated_edges, _read_window
 
 
 _ROW_BLOCK = 64
+
+
+def _work_shape(shape: ProjOrder) -> ProjOrder:
+	"""Two float64 accumulators and a third block holding two float32 fields."""
+	return replace(shape, Y=3 * min(_ROW_BLOCK, shape.Y))
 
 
 class _RowSpline:
@@ -34,13 +39,13 @@ class _RowSpline:
 	accumulated in the caller's ``acc`` and ``tap`` work.
 	"""
 
-	def __init__(self, columns: np.ndarray, scale: float, offset: float, rows: int,
+	def __init__(self, columns: np.ndarray, scale: np.ndarray, offset: np.ndarray, rows: int,
 			acc: np.ndarray, tap: np.ndarray, *, array_namespace=np):
 		self.columns = columns
 		self.xp = array_namespace
 		# Keep the existing float64 coordinate/weight arithmetic on the host;
 		# a device receives those exact coefficients, not another model evaluation.
-		y = np.arange(rows) * scale + offset
+		y = np.arange(rows) * scale[:, None] + offset[:, None]
 		base = np.floor(y)
 		t = y - base
 		self.start = base.astype(np.intp) - 1
@@ -58,11 +63,11 @@ class _RowSpline:
 
 		rows = self.columns.shape[0]
 		xp = self.xp
-		a, b = self.acc[:hi - lo], self.tap[:hi - lo]
+		a, b = self.acc[:, :hi - lo], self.tap[:, :hi - lo]
 		for j, weight in enumerate(self.weights):
 			target = a if j == 0 else b
-			xp.take(self.columns, xp.clip(self.start[lo:hi] + j, 0, rows - 1), axis=0, out=target)
-			target *= weight[lo:hi, None]
+			xp.take(self.columns, xp.clip(self.start[:, lo:hi] + j, 0, rows - 1), axis=0, out=target)
+			target *= weight[:, lo:hi, None]
 			if j:
 				a += b
 		out[...] = a
@@ -168,8 +173,7 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		# one block, not a detector-sized warp plane per projection. One float64
 		# request holds the two spline accumulators and, as float32, the warp and
 		# line blocks.
-		shape = input_spec.shape.to(ProjOrder)
-		block = replace(shape, Theta=1, Y=3 * min(_ROW_BLOCK, shape.Y))
+		block = _work_shape(replace(input_spec.shape.to(ProjOrder), Theta=1))
 		return (BoundedWorkRequest(
 			_WORK, BufferSpec(block, np.float64), "beam_band_shift_work",
 			required_for_fallback=True, per_worker=True,
@@ -302,11 +306,8 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 			# outside the window keeps the host copy of the raw input.
 			if writes.shape != writes.with_pad().shape:
 				working[...] = np.asarray(state.working_array)
-			rows = min(_ROW_BLOCK, writes.shape.Y)
-			# A call-local device block, selected map adapters and the full spline
-			# adapter; the span owns the projection planes. Host calibration
-			# artifacts remain authoritative and reusable.
-			normalize = self._bind(state, cupy, cupy.empty((3 * rows, writes.shape.X), dtype=cupy.float64))
+			normalize = self._bind(state, cupy)
+			allocator = state.storage if state.storage is not None else StorageBackend
 		except BaseException:
 			if owned_preparation:
 				self.finish(state)
@@ -315,8 +316,10 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		def kernel(raw, planes, projections):
 			if planes is not raw:
 				planes[...] = raw
-			for image, source_index in zip(planes, projections.int_iter("Theta")):
-				normalize(image, source_index)
+			# Same row blocks as a CPU worker, for the span's batch of projections.
+			shape = projections.internal.shape.extract(ProjOrder)
+			with allocator.cuda_workspace(_work_shape(shape), np.float64) as work:
+				normalize(planes, tuple(projections.int_iter("Theta")), work.array())
 
 		def finish():
 			if owned_preparation:
@@ -330,17 +333,17 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		writes = self._window(state)
 		data = data[state.layout.point_index(Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"))]
 		# The executor hands each worker its own per-worker blocks.
-		normalize = self._bind(state, np, buffer_view(state.artifacts[_WORK])[0])
+		normalize = self._bind(state, np)
+		work = buffer_view(state.artifacts[_WORK])[:1]
 		held = state.source_window.with_pad().int_iter("Theta")
 		for index in state.work_indices("Theta"):
-			normalize(data[state.layout.point_index(Theta=index)], held[index])
+			normalize(data[state.layout.point_index(Theta=index)][None], (held[index],), work)
 		return state
 
-	def _bind(self, state: PipelineState, xp, work):
-		"""Return ``normalize(image, source_index)`` for a plane of the write window, on ``xp`` arrays.
+	def _bind(self, state: PipelineState, xp):
+		"""Bind the window's maps once for batches of one or more projection planes.
 
-		``image`` holds the raw counts of projection ``source_index`` of the scan
-		and receives its transmission in place. ``work`` holds the two float64
+		Each plane receives its transmission in place. ``work`` holds the two float64
 		spline accumulators and, as float32, the warp and line blocks.
 		"""
 
@@ -348,9 +351,6 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		model = prepared.bundle.component(self.params.schedule_component).band_shift
 		writes = self._window(state)
 		source = _read_window(state, writes)
-		rows = min(_ROW_BLOCK, writes.shape.Y)
-		acc, tap = work[:rows, :source.shape.X], work[rows:2 * rows, :source.shape.X]
-		warped, lines = work[2 * rows:].view(np.float32).reshape(2, rows, writes.shape.X)[:, :, :source.shape.X]
 		selection = source.axis_slice("Y"), source.axis_slice("X")
 
 		def plane(key):
@@ -370,20 +370,26 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 			post_log_gain = xp.log(post_gain)
 		kept = source.internal.rescope(pos=source.internal.pos - writes.internal.pos)
 
-		def normalize(image, source_index):
-			projection = int(state.dataset.acquisition_indices[source_index])
-			bracket = prepared.bundle.read_time_bracket(self.params.schedule_component, projection)
-			if bracket.before_time != projection and bracket.after_time != projection:
-				raise ValueError(f"beam schedule has no measurement for projection {projection}")
-			dy, magnification = bracket.before if bracket.before_time == projection else bracket.after
-			if not np.isfinite((dy, magnification)).all() or magnification <= 0:
-				raise ValueError(f"invalid beam shift/stretch for projection {projection}")
+		def normalize(images, indices, work):
+			indices = np.asarray(indices)
+			projections = state.dataset.acquisition_indices[indices]
+			dy, magnification = prepared.bundle._read_band_shift(self.params.schedule_component, projections).T
+			invalid = ~np.isfinite(dy) | ~np.isfinite(magnification) | (magnification <= 0)
+			if invalid.any():
+				raise ValueError(f"invalid beam shift/stretch for projection {projections[invalid][0]}")
+			height = min(_ROW_BLOCK, writes.shape.Y)
+			acc = work[:, :height, :source.shape.X]
+			tap = work[:, height:2 * height, :source.shape.X]
+			scratch = work[:, 2 * height:3 * height].view(np.float32)
+			warped = scratch[:, :, :source.shape.X]
+			lines = scratch[:, :, source.shape.X:2 * source.shape.X]
 			spline = _RowSpline(
 				columns, 1 / magnification,
 				model.source_y(source.pos.Y, dy, magnification) - prepared.spline_window.pos.Y,
 				source.shape.Y, acc, tap, array_namespace=xp,
 			)
-			scale = None if residual is None else float(np.clip(dy / model.dy_end, 0, model.s_max))
+			if residual is not None:
+				scale = xp.asarray(np.clip(dy / model.dy_end, 0, model.s_max), dtype=np.float32)[:, None, None]
 			if model.post is not None:
 				# Compose current -> pre-reference -> measured post-flat pose.
 				post_spline = _RowSpline(
@@ -396,27 +402,30 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 				# Motion is measured independently at every acquisition slot.
 				# Only unexplained amplitude/static drift and dark offset use
 				# chronological endpoint blending, with no air-pixel fit.
-				fraction = source_index / max(state.dataset.physical_shape.Theta - 1, 1)
+				t = indices / max(state.dataset.physical_shape.Theta - 1, 1)
+				fraction = xp.asarray(t, dtype=np.float32)[:, None, None]
+				before = xp.asarray(1 - t, dtype=np.float32)[:, None, None]
+			physical = images[:, kept.axis_slice("Y"), kept.axis_slice("X")]
 			for lo in range(0, source.shape.Y, _ROW_BLOCK):
 				hi = min(source.shape.Y, lo + _ROW_BLOCK)
-				block = warped[:hi - lo]
+				block = warped[:, :hi - lo]
 				spline(lo, hi, block)
 				xp.subtract(block, texture[lo:hi], out=block)
 				xp.exp(block, out=block)
 				if residual is not None:
-					line = lines[:hi - lo]
+					line = lines[:, :hi - lo]
 					xp.multiply(residual[lo:hi], scale, out=line)
 					xp.exp(line, out=line)
 					xp.multiply(block, line, out=block)
 				xp.multiply(block, gain[lo:hi], out=block)
-				rows = image[kept.axis_slice("Y"), kept.axis_slice("X")][lo:hi]
+				rows = physical[:, lo:hi]
 				if model.post is not None:
-					line = lines[:hi - lo]
+					line = lines[:, :hi - lo]
 					post_spline(lo, hi, line)
 					line -= post_texture[lo:hi]
 					line += post_log_gain[lo:hi]
 					xp.log(block, out=block)
-					block *= 1 - fraction
+					block *= before
 					line *= fraction
 					block += line
 					xp.exp(block, out=block)
@@ -427,11 +436,6 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 				else:
 					xp.subtract(rows, dark[lo:hi], out=rows)
 				xp.divide(rows, block, out=rows)
-			rows = kept.axis_slice("Y")
-			image[:rows.start] = image[rows.start]
-			image[rows.stop:] = image[rows.stop - 1]
-			kept_columns = kept.axis_slice("X")
-			image[:, :kept_columns.start] = image[:, kept_columns.start:kept_columns.start + 1]
-			image[:, kept_columns.stop:] = image[:, kept_columns.stop - 1:kept_columns.stop]
+			_fill_generated_edges(images, kept, ProjOrder)
 
 		return normalize
