@@ -670,6 +670,8 @@ def _run_streaming_pipeline(
 ) -> dict[str, Any]:
 	"""Execute one whole-volume or multi-window run through the same driver."""
 
+	from lftomo.pipeline.stages.read import HDF5DxchangeReadStage
+
 	aggregated = dict(initial_artifacts)
 	aggregated["streaming_dataset"] = CONVERTER.unstructure(dataset)
 	window_records = []
@@ -682,6 +684,11 @@ def _run_streaming_pipeline(
 	# still writing and one reconstructing.
 	pending = []
 	reads = None
+	# Keep the next window and any file advice local to this sweep. The
+	# reader can be reused by another run, including one with another axis.
+	row_reader = None
+	if incoming is None and stages and isinstance(stages[0], HDF5DxchangeReadStage):
+		row_reader = copy(stages[0])
 	if incoming is None and _reads_ahead(stages, buffer_plan, len(dataset.frange)):
 		reads = _ReadAhead(stages[0], PipelineState(
 			np.empty((0,), dtype=np.float32), run_scan, concrete,
@@ -815,6 +822,9 @@ def _run_streaming_pipeline(
 		window_stages = list(stages)
 		if reads is not None:
 			window_stages[0] = reads.take(window, following)
+		elif row_reader is not None:
+			row_reader._following = following
+			window_stages[0] = row_reader
 		window_initial = {**initial_artifacts, **carried}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
@@ -959,6 +969,8 @@ def _run_streaming_pipeline(
 			reads.abandon()
 		raise
 	finally:
+		if row_reader is not None:
+			row_reader._wait_for_prefetch()
 		retire_carried()
 		release_kept_rows()
 	aggregated["window_results"] = window_records

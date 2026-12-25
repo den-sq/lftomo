@@ -291,14 +291,14 @@ def distribute_npy_write(
 	return runs
 
 
-def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) -> None:
+def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) -> threading.Thread | None:
 	"""Pass ``posix_fadvise`` advice ("willneed" or "dontneed") for file runs.
 
 	"willneed" starts reading runs into the page cache; "dontneed" starts
 	writeback of dirty runs and drops clean ones, so a large file does not
 	accumulate in the run's memory cgroup. Advice allocates no process memory.
 	It blocks while the device queue is busy, so ``background`` issues it from
-	a thread.
+	a thread. Return that thread so a sweep can drain its outstanding advice.
 	"""
 
 	flag = getattr(os, f"POSIX_FADV_{advice.upper()}", None)
@@ -314,9 +314,10 @@ def advise_runs(path: PathLike, runs, advice: str, *, background: bool = False) 
 			os.close(descriptor)
 
 	if background:
-		threading.Thread(target=advise, name="lftomo-advice", daemon=True).start()
-	else:
-		advise()
+		thread = threading.Thread(target=advise, name="lftomo-advice", daemon=True)
+		thread.start()
+		return thread
+	advise()
 
 
 def _tiff_read_sources(

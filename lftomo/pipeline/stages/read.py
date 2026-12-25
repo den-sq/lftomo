@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+import mmap
+import os
 from pathlib import Path
+from threading import Thread
 from typing import Literal
 
 import numpy as np
@@ -32,7 +35,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain
 from lftomo.storage import ManagedBuffer, _RETENTION_PIN
-from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, Theta, X
+from lftomo.util.shapes import DataShape, GenericOrder, Proj, ProjOrder, SinoOrder, Theta, X
 from lftomo.util.window import TomoDataSet, TomoWindow
 
 
@@ -252,6 +255,70 @@ def _read_window(state: PipelineState, window: TomoWindow | None = None) -> Tomo
 	)
 
 
+def _strip_bytes(window: TomoWindow, dataset: TomoDataSet) -> int:
+	"""One projection's physical strip, excluding generated detector edges."""
+
+	return window.shape.extract(Proj).nbytes(dataset.dtype)
+
+
+def _advise_rows(
+	state: PipelineState, data, window: TomoWindow, rows: TomoWindow,
+	following: TomoWindow | None, retain: bool,
+) -> Thread | None:
+	"""Release consumed pages and fetch the next Y window's fresh strip.
+
+	HDF5 can read a whole sieve past the start of the fresh rows even
+	when the retained overlap shortened the selection. Leave that tail
+	and the page straddling the next selection in cache.
+	"""
+
+	from lftomo.util.io import advise_runs, selection_runs
+
+	offset = data.id.get_offset()
+	if offset is None or not hasattr(os, "posix_fadvise"):
+		return None
+	dataset = state.dataset
+
+	def runs(selection):
+		return selection_runs(
+			selection.index, shape=dataset.physical_shape, dtype=data.dtype, offset=offset,
+		)
+
+	used = runs(rows)
+	if not used:
+		return None
+	ahead = []
+	end = offset + data.id.get_storage_size()
+	if following is not None:
+		next_read = _read_window(state, following.with_pad())
+		shared = _shared_rows(window, next_read) if retain else None
+		fresh = next_read if shared is None else shared[2]
+		if fresh is not None:
+			size = _strip_bytes(next_read, dataset)
+			ahead = [(start, min(size, end - start)) for start, _ in runs(fresh)]
+
+	# Linux ignores partial pages for DONTNEED. Keep the first page of the
+	# next read, including when the next window must reread its overlap.
+	page = mmap.PAGESIZE
+	sieve = data.file.id.get_access_plist().get_sieve_buf_size()
+	drop = []
+	for i, (address, length) in enumerate(used):
+		start = address // page * page
+		stop = (min(address + max(length, sieve), end) + page - 1) // page * page
+		if ahead:
+			future, size = ahead[i]
+			# The current sieve can extend beyond a short final strip.
+			tail = (future + size + page - 1) // page * page
+			if tail < stop:
+				drop.append((tail, stop - tail))
+			stop = min(stop, future // page * page)
+		if stop > start:
+			drop.append((start, stop - start))
+	path = state.scan.projections.path
+	advise_runs(path, drop, "dontneed")
+	return advise_runs(path, ahead, "willneed", background=True)
+
+
 def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[DataShape]) -> None:
 	"""Copy detector edges into generated rows, then columns and corners.
 
@@ -442,6 +509,13 @@ class HDF5DxchangeReadStage(_ReadStage):
 	"""Read projections and optional calibration fields from dxchange HDF5."""
 
 	name = "read.hdf5_dxchange"
+	_following: TomoWindow | None = None
+	_prefetch: Thread | None = None
+
+	def _wait_for_prefetch(self):
+		if self._prefetch is not None:
+			self._prefetch.join()
+			self._prefetch = None
 
 	contract = _output_contract(
 		"projection", required_metadata=("projections.path", "projections.data_path"),
@@ -544,7 +618,20 @@ class HDF5DxchangeReadStage(_ReadStage):
 		dataset = state.dataset
 		layout = self.contract.produces
 
-		with h5py.File(source.path, "r") as handle:
+		self._wait_for_prefetch()
+		by_row = (
+			layout is ProjOrder and dataset.step.names == ("Y",) and len(dataset.frange) > 1
+			and read_window.shape.X == dataset.physical_shape.X
+		)
+		if by_row:
+			# The padded destination splits a strip into many short runs.
+			# Give HDF5 enough space to gather them with one read per angle.
+			access = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
+			access.set_sieve_buf_size(_strip_bytes(read_window, dataset))
+			handle = h5py.File(h5py.h5f.open(os.fsencode(source.path), h5py.h5f.ACC_RDONLY, fapl=access))
+		else:
+			handle = h5py.File(source.path, "r")
+		with handle:
 			if source.data_path not in handle:
 				raise ValueError(
 					f"dxchange projection dataset {source.data_path!r} is missing from {source.path}"
@@ -564,7 +651,12 @@ class HDF5DxchangeReadStage(_ReadStage):
 			read_strategy = "direct" if direct else "bounded_scratch"
 			if rows is not None and direct:
 				data.read_direct(target, source_sel=rows.index, dest_sel=rows.internal.index)
-				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
+				if by_row:
+					self._prefetch = _advise_rows(
+						state, data, read_window, rows, self._following, request.alias_retained is not None,
+					)
+				else:
+					_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
 			elif rows is not None:
 				selected_count = read_window.internal.shape.Theta
 				chunk = min(32, selected_count)

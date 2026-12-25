@@ -208,6 +208,17 @@ process Stages use the pool after the next window's read shares, so with
 `worker_timeout_seconds` a task's deadline includes that wait, as it includes
 the wait behind its own Stage's earlier tasks.
 
+For full-width projection-order Y sweeps, the HDF5 reader sizes its data
+sieve from the physical strip in one projection. Generated detector edges
+do not contribute. On contiguous, uncompressed input with file-range advice,
+the reader releases consumed pages and asks the filesystem to cache the next
+window's strip during processing. It uses the next planned window, skips rows
+that will be reused in shared memory, and includes the forward bytes HDF5
+can read into its sieve. A short final window can require a full fresh strip.
+The sweep joins the advice thread before reading again and on exit. This
+uses reclaimable filesystem cache without allocating another raw window.
+Theta sweeps retain their frame-based advice.
+
 `TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All
@@ -267,7 +278,7 @@ Manual centers remain ordinary metadata Stages and need no pre-pass.
 
 A Stage may declare `requires_full_axes=("Y", ...)`. The planner chooses a
 compatible direction or fails before allocation with the Stage and axis named.
-Whole-volume mode remains valid. Prefetch remains separate work in #181.
+Whole-volume mode remains valid.
 
 FFT-extent-sensitive Stages warn only when the plan partitions a declared
 sensitive axis. Phase stages in Y windows use fixed window and padding parity: first
