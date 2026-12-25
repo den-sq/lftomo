@@ -348,33 +348,7 @@ def _fw_theta_mirror_window(shape: DataShape) -> TomoWindow:
 	)
 
 
-def _remove_stripe_fw_array(sino: np.ndarray, level: int, wname: str = "db5",
-							sigma: float = 2.0, zero_pad: bool = False,
-							theta_mirror: bool = False, *, mirror_work: np.ndarray | None = None) -> None:
-	"""Apply Fourier-wavelet stripe suppression to one ``(Theta, X)`` sinogram.
-
-	Mirror extension makes drifting columns continuous at the FFT seam. Sigma
-	is measured in FFT bins, so it scales with the extended Theta length. The
-	caller may supply managed mirror work; direct array calls allocate locally.
-	PyWavelets coefficients/reconstruction and NumPy FFT results remain
-	unavoidable external-library temporaries in both modes.
-	"""
-	if theta_mirror:
-		window = _fw_theta_mirror_window(YSlice(*sino.shape))
-		canvas = window.with_pad()
-		if mirror_work is None:
-			mirror_work = np.empty(canvas.shape.as_tuple(), dtype=sino.dtype)
-		elif mirror_work.shape != canvas.shape.as_tuple() or mirror_work.dtype != sino.dtype:
-			raise ValueError("FW mirror work must match the extended sinogram shape and dtype")
-		mirror_work[window.internal.index] = sino
-		reflection = canvas.with_crop(Theta(window.shape.Theta), Theta(0))
-		mirror_work[reflection.index] = sino[::-1]
-		_remove_stripe_fw_array(
-			mirror_work, level, wname,
-			sigma * canvas.shape.Theta / window.shape.Theta, zero_pad,
-		)
-		sino[:, :] = mirror_work[window.internal.index]
-		return
+def _fw_filter(sino, level, wname, sigma, zero_pad):
 	extension_mode = "zero" if zero_pad else "symmetric"
 	sino_indexing = np.s_[0:sino.shape[0], 0:sino.shape[1]]
 	sli = sino[:, :]
@@ -395,3 +369,30 @@ def _remove_stripe_fw_array(sino: np.ndarray, level: int, wname: str = "db5",
 		)
 
 	sino[:, :] = pywt.waverec2([sli] + wavelets, wname, mode=extension_mode)[sino_indexing]
+
+
+def _remove_stripe_fw_array(sino: np.ndarray, level: int, wname: str = "db5",
+							sigma: float = 2.0, zero_pad: bool = False,
+							theta_mirror: bool = False, *, mirror_work: np.ndarray | None = None,
+							kernel=_fw_filter) -> None:
+	"""Apply Fourier-wavelet stripe suppression to one ``(Theta, X)`` sinogram.
+
+	Mirror extension makes drifting columns continuous at the FFT seam. Sigma
+	is measured in FFT bins, so it scales with the extended Theta length. The
+	caller may supply managed mirror work; direct array calls allocate locally.
+	The numerical library owns wavelet coefficients and FFT temporaries.
+	"""
+	if theta_mirror:
+		window = _fw_theta_mirror_window(YSlice(*sino.shape))
+		canvas = window.with_pad()
+		if mirror_work is None:
+			mirror_work = np.empty(canvas.shape.as_tuple(), dtype=sino.dtype)
+		elif mirror_work.shape != canvas.shape.as_tuple() or mirror_work.dtype != sino.dtype:
+			raise ValueError("FW mirror work must match the extended sinogram shape and dtype")
+		mirror_work[window.internal.index] = sino
+		reflection = canvas.with_crop(Theta(window.shape.Theta), Theta(0))
+		mirror_work[reflection.index] = sino[::-1]
+		kernel(mirror_work, level, wname, sigma * canvas.shape.Theta / window.shape.Theta, zero_pad)
+		sino[:, :] = mirror_work[window.internal.index]
+	else:
+		kernel(sino, level, wname, sigma, zero_pad)

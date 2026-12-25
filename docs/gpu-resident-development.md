@@ -329,8 +329,8 @@ run).
 
 ## Managed sinogram execution
 
-The Vo dead, large, sorting and ordered-family stages accept `device: cuda`.
-Adjacent enabled CUDA Vo stages use a `CUDA_SINOGRAM` span; only
+The Vo dead, large, sorting and ordered-family stages and `stripe.fw` accept
+`device: cuda`. Adjacent enabled CUDA stripe stages use a `CUDA_SINOGRAM` span; only
 [stages that change nothing](api-pipeline.md#stages-that-change-nothing) may
 stand between them. The coordinator
 uploads each assigned detector row once, applies the authored sequence on
@@ -342,6 +342,15 @@ The span reports sinogram transfer bytes. GPU and CPU sorting may assign tied
 ranks differently, and their floating-point reductions can differ. Validate
 numerical and reconstructed image effects on the intended data.
 
+`stripe.fw` defaults to CPU. Its CUDA path uses `gridrec_gpu.prep.fw` on
+float32 rows with symmetric wavelet extension (`zero_pad: false`). The Stage
+chooses the decomposition level from the original row. With `theta_mirror: true`
+it reuses a single leased device canvas, reflects the angles, scales sigma by
+the extended length ratio and keeps the original half, as on CPU. The engine's
+own angle padding is disabled. Its wavelet coefficients and FFTs are temporary
+device allocations. CUDA and PyWavelets use different floating-point operations,
+so compare reconstruction differences on the intended scan.
+
 The rows live in device row blocks leased from the storage backend. Two
 blocks of two rows (one Gridrec slice pair) alternate, and a block is refilled
 once its last row is finished; a window of one or two rows takes one block.
@@ -349,14 +358,15 @@ The blocks do not grow with the window, so a budget measured while the other
 runner thread uses the device cannot hand the span a whole window. The budget
 is the free device memory, counting CuPy's cached blocks and capped by CuPy's
 pool limit (`CUPY_GPU_MEMORY_LIMIT`, in bytes or a percentage such as `40%`;
-see below), less one row of margin and the larger of the Vo
-temporaries (12 rows) and, with a fused Gridrec, its pair's Fourier arrays
-and the cuFFT work area its plan does not hold yet (below). The two run in
+see below), less one row of margin and the largest temporary allocation
+estimate among the stages in the span. Vo uses up to 12 rows, Fourier-wavelet
+filtering estimates four times the size of its working row (including the
+mirror extension if selected), and fused Gridrec counts the pair's Fourier
+arrays and the cuFFT work area its plan does not hold yet (below). They run in
 turn on the compute stream, so the pool returns one's temporaries before the
 other allocates; the leases are already taken when the budget is read. When
 it cannot hold the two blocks, blocks of one row hold what a kernel reads at
-once: one row for
-Vo alone, as the per-row loop did, and two rows for a fused Gridrec pair.
+once: one row for stripe filtering alone, and two rows for a fused Gridrec pair.
 
 Set the pool limit for CUDA runs under WSL, not only on a shared GPU. There
 an allocation beyond the card does not fail: the driver moves device memory
@@ -385,12 +395,12 @@ events and the shared-memory capacity check: about 2 GB for a Vo span and 3 GB
 for a fused span at 10,494 x 11,632. Each span logs its block plan and
 page-locked bytes at `INFO`.
 
-When `recon.gridrec_cuda` follows the CUDA Vo stages, the planner extends the
+When `recon.gridrec_cuda` follows the CUDA stripe stages, the planner extends the
 span through it; `center.manual` Stages between them only supply the center
 artifact and run first, so they do not break it. The span reconstructs each
 slice pair from the device rows: a device copy fills Gridrec's `(Theta, 2, X)`
 band with the pair's input columns, and only the reconstructed planes return
-to the host. Any other Stage between them, or a CPU Vo Stage, ends the span as
+to the host. Any other Stage between them, or a CPU stripe Stage, ends the span as
 before; a Stage that changes nothing does not, so the span and its fused
 reconstruction are the same as without it. The runner starts a window's
 reconstruction phase (its background recon-and-write thread) at the first

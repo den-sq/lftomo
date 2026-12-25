@@ -467,9 +467,9 @@ def run_cuda_sinogram_segment(
 	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
 	failure_observer=None, transfer_observer=None, timing_observer=None,
 ) -> PipelineState:
-	"""Run a CUDA Vo chain on device-resident row blocks.
+	"""Run a CUDA stripe chain on device-resident row blocks.
 
-	Rows are uploaded once, ahead of their kernels, and each Vo Stage runs on
+	Rows are uploaded once, ahead of their kernels, and each stripe Stage runs on
 	the device row. Without a reconstruction the corrected rows return to the
 	host. A planned ``recon.gridrec_cuda`` at the end reconstructs each slice
 	pair from the device rows instead, so only reconstructed planes return;
@@ -480,7 +480,6 @@ def run_cuda_sinogram_segment(
 	import cupy
 
 	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage, _PairReconstruction
-	from lftomo.prep.stripe_cuda import _row_transients
 
 	stage = stages[0]
 	allocator = state.storage if state.storage is not None else StorageBackend
@@ -509,21 +508,22 @@ def run_cuda_sinogram_segment(
 			uploads, worker = _staging_worker(), _staging_worker()
 			leases.callback(uploads.shutdown)
 			leases.callback(worker.shutdown)
-			reserved = _row_transients(row.Theta, row.X) * row.nbytes(row_spec.dtype)
+			# Kernels share the compute stream and reuse one another's temporaries.
+			reserved = max(kernel._cuda_transient_bytes(row_spec, planes) for kernel in kernels)
 			if reconstruction is not None:
 				for stage in stages[len(kernels):-1]:
 					state = stage.run(state)
 				stage = reconstruction
 				pairs = _PairReconstruction(reconstruction, state, leases, transfers, worker)
 				reserved = max(reserved, pairs.device_bytes())
-				# Gridrec's input window within the Vo rows, located as the projection span locates its planes.
+				# Gridrec's input window within the corrected rows, located as the projection span locates its planes.
 				inputs = reconstruction._input_window(state.source_window)
 				held = inputs.rescope(pos=inputs.pos - corrected.pos)
 				if inputs.interval("Y") != corrected.interval("Y") or len(rows) != corrected.shape.Y:
-					raise ValueError("fused CUDA Gridrec requires the Vo rows to be its input rows")
+					raise ValueError("fused CUDA Gridrec requires the corrected rows to be its input rows")
 				input_x = held.axis_slice("X")
 				if input_x.start < 0 or input_x.stop > corrected.shape.X:
-					raise ValueError("fused CUDA Gridrec requires its input columns within the Vo rows")
+					raise ValueError("fused CUDA Gridrec requires its input columns within the corrected rows")
 				stage = stages[0]
 			block_rows, blocks = _device_block_rows(
 				_device_budget(), row.nbytes(row_spec.dtype), max(1, len(rows)), reserved,

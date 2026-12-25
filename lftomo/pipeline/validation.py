@@ -97,27 +97,28 @@ def _executed_names(stages: Sequence[Stage], start: int, stop: int) -> tuple[str
 	return tuple(stage.name for stage in stages[start:stop] if not stage.contract.no_op)
 
 
+def _cuda_sinogram_kernel(stage: Stage) -> bool:
+	from lftomo.pipeline.stages.stripe import _DeviceStripeStage
+
+	return isinstance(stage, _DeviceStripeStage) and stage.contract.resources.requires_gpu
+
+
 def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
 	"""Exclusive stop of the ``CUDA_SINOGRAM`` span starting at ``index``, if one starts there.
 
-	Consecutive CUDA Vo Stages form the span. A following ``recon.gridrec_cuda``
+	Consecutive CUDA stripe Stages form the span. A following ``recon.gridrec_cuda``
 	joins it and reconstructs from the device rows; manual centers between them
 	only supply the center artifact, and no-op Stages do not run, so neither
 	breaks it.
 	"""
 	from lftomo.pipeline.stages.center import ManualCenterStage
 	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
-	from lftomo.pipeline.stages.stripe import _VoStage
 
-	def cuda_vo(position):
-		return (position < len(stages) and isinstance(stages[position], _VoStage)
-			and stages[position].params.device == "cuda")
-
-	if not cuda_vo(index):
+	if not _cuda_sinogram_kernel(stages[index]):
 		return None
 	stop = index + 1
-	while cuda_vo(_executed(stages, stop)):
-		stop = _executed(stages, stop) + 1
+	while (following := _executed(stages, stop)) < len(stages) and _cuda_sinogram_kernel(stages[following]):
+		stop = following + 1
 	tail = _executed(stages, stop)
 	while tail < len(stages) and type(stages[tail]) is ManualCenterStage:
 		tail = _executed(stages, tail + 1)
@@ -406,7 +407,6 @@ def validate_pipeline(
 			)
 
 	from lftomo.pipeline.stages.phase import NegativeLogStage
-	from lftomo.pipeline.stages.stripe import _VoStage
 
 	segments: list[PlanSegment] = []
 	index = 0
@@ -466,7 +466,7 @@ def validate_pipeline(
 			next_step = steps[following]
 			next_contract = next_stage.contract
 			if not (
-				not (isinstance(next_stage, _VoStage) and next_stage.params.device == "cuda")
+				not _cuda_sinogram_kernel(next_stage)
 				and next_step.input_layout is ProjOrder
 				and ProjOrder in next_contract.bounded_views_from
 				and next_step.output_layout is next_step.input_layout
