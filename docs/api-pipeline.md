@@ -284,7 +284,12 @@ schedule. `StorageBackend.cuda_workspace` leases a device buffer for one
 bounded coordinator operation. `StorageBackend.cuda_host_workspace` leases
 page-locked host memory that stages asynchronous copies; the holder finishes
 its copies before the lease ends, and CuPy's pinned pool keeps the pages
-locked for later leases. `StorageBackend.cuda_artifact(key, signature, build)`
+locked for later leases. A CUDA normalizer can upload directly from a
+registered mapping of the shared raw window. The manager holds one such
+mapping for the coordinator and unregisters it when replaced or during
+`release_cuda_artifacts`. CUDA registration page-locks existing memory.
+The separate `pin` and `unpin` operations control eligibility for buffer
+reuse. `StorageBackend.cuda_artifact(key, signature, build)`
 keeps one coordinator-local device object per key, such as the
 `gridrec_plan` of `recon.gridrec_cuda` with its cuFFT plans and their work
 area, and builds a new one only when the signature changes.

@@ -176,11 +176,20 @@ reads them on the host. The storage backend leases two `(K, Y, X)` upload
 blocks in the source dtype, two blocks of the downloaded region in the working
 dtype and, for a normalizer, one working block. Kernels and their temporaries
 run on the current CuPy stream, so later spans and stages reuse the same pool
-arena. Each batch goes up from pinned staging on one non-blocking copy stream
-and its downloaded region comes down into pinned staging on another, while the
-next batch is computed; the host waits for a batch only to reuse its slots two
-batches later. CuPy's pinned pool keeps the four staging slots for the next
-window's span, and the run context frees them when the run ends.
+arena. The two non-blocking copy streams can upload and download batches
+while the next batch is computed. The host waits before reusing a slot.
+
+For a CUDA normalizer reading a complete, contiguous, native-endian
+projection-order raw buffer, the shared-memory manager registers one mapping
+of the existing pages with CUDA. Each upload uses a slice of that mapping.
+Reclaiming the same segment with the same shape and dtype reuses the
+registration. The manager unregisters before replacing the mapping and at
+run exit. This locks the whole raw window in host memory and eliminates the
+two host upload slots. It leaves the device upload and datatype conversion
+unchanged. Layout conversion, byte swapping, partial canvases and unavailable
+registration use the two pinned staging slots. Downloads still use pinned
+staging when the rows do not stay resident. The run context releases the
+cached staging pages on exit.
 
 Every member applies to a `(K, Y, X)` block with the result each plane would
 have alone: the zinger median is 1 x 3 x 3, distortion and skew remap each

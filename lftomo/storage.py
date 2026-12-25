@@ -321,6 +321,10 @@ def select_buffer_alias(
 class StorageBackend(ABC):
 	"""Allocator used by a pipeline run for owned working storage."""
 
+	def _cuda_upload_source(self, buffer: TypedBuffer) -> ManagedBuffer | None:
+		"""Return a registered mapping of the raw buffer, or use bounded staging."""
+		return None
+
 	@staticmethod
 	@contextmanager
 	def cuda_workspace(shape: DataShape, dtype: np.dtype):

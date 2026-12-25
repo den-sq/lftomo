@@ -661,8 +661,8 @@ def _stream_cuda_projections(
 
 	``source`` and ``target`` are host arrays in the state's layout; ``target``
 	may be ``source``. Each run of consecutive assigned projections uploads its
-	``reads`` planes once, in ``source``'s values in native byte order, through
-	pinned staging on a copy stream. ``process(raw, planes, projections)``
+	``reads`` planes once, in native byte order, from registered shared
+	pages or pinned staging on a copy stream. ``process(raw, planes, projections)``
 	fills planes in ``target``'s dtype on the current stream; ``projections``
 	is ``reads`` over the batch's projections, and ``planes`` is ``raw`` when
 	``target`` is ``source``. Only ``returns``, the rows the Stage after the
@@ -707,9 +707,18 @@ def _stream_cuda_projections(
 		# The resident rows outlive the span, so they come from the pool, not a lease.
 		kept = cupy.empty(target.shape, dtype) if resident else None
 		down = [] if resident else [leases.enter_context(allocator.cuda_workspace(written, dtype)).array() for _ in range(2)]
-		# Page-locked slots, leased as the sinogram span leases its staging; CuPy's
-		# pinned pool keeps them for the next window's span until the run ends.
-		staged = [leases.enter_context(allocator.cuda_host_workspace(planes, upload)).array() for _ in range(2)]
+		# Only the full native projection canvas can upload its shared bytes
+		# directly. Other windows still need packing or byte-order conversion.
+		registered = None
+		if (not in_place and state.storage is not None and state.layout is ProjOrder
+				and source.flags.c_contiguous and source.dtype.isnative
+				and source.shape == state.working_array.shape.as_tuple()):
+			registered = state.storage._cuda_upload_source(state.working_array)
+		if registered is not None:
+			source = registered.array()
+		staged = [] if registered is not None else [
+			leases.enter_context(allocator.cuda_host_workspace(planes, upload)).array() for _ in range(2)
+		]
 		fetched = [] if resident else [
 			leases.enter_context(allocator.cuda_host_workspace(written, dtype)).array() for _ in range(2)
 		]
@@ -730,9 +739,12 @@ def _stream_cuda_projections(
 					finish(slot)
 				if checkpoint is not None:
 					checkpoint()
-				np.copyto(staged[slot][:count], source[start:stop])
-				raw[slot][:count].set(staged[slot][:count], stream=upstream)
-				transferred[0] += staged[slot][:count].nbytes
+				batch = source[start:stop]
+				if staged:
+					np.copyto(staged[slot][:count], batch)
+					batch = staged[slot][:count]
+				raw[slot][:count].set(batch, stream=upstream)
+				transferred[0] += batch.nbytes
 				compute.wait_event(upstream.record())
 				with compute:
 					block = raw[slot][:count]

@@ -312,6 +312,59 @@ def _limit_batches(monkeypatch, projections):
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("registration", [True, False])
+def test_cuda_raw_upload_reuses_registered_pages_or_stages_when_unavailable(monkeypatch, registration):
+	runtime = pytest.importorskip("cupy").cuda.runtime
+	if not runtime.deviceGetAttribute(runtime.cudaDevAttrHostRegisterSupported, runtime.getDevice()):
+		pytest.skip("CUDA host registration unavailable")
+	from lftomo.storage import StorageBackend
+
+	shape = ProjOrder(5, 8, 6)
+	flats, counts = _detector_counts(np.random.default_rng(588), shape)
+	scan = _scan(flats, rows=shape.Y, columns=shape.X, projections=shape.Theta)
+	recon = Recon(pipeline=[StageConfig(kind="normalize")])
+	_limit_batches(monkeypatch, 2)
+	register, unregister = runtime.hostRegister, runtime.hostUnregister
+	workspace = StorageBackend.cuda_host_workspace
+	registered, released, slots = [], [], []
+
+	def capture(ptr, size, flags):
+		if not registration:
+			raise runtime.CUDARuntimeError(2)  # cudaErrorMemoryAllocation
+		register(ptr, size, flags)
+		registered.append((ptr, size))
+
+	def release(ptr):
+		unregister(ptr)
+		released.append(ptr)
+
+	def lease(planes, dtype):
+		if dtype == counts.dtype:
+			slots.append(planes)
+		return workspace(planes, dtype)
+
+	monkeypatch.setattr(runtime, "hostRegister", capture)
+	monkeypatch.setattr(runtime, "hostUnregister", release)
+	monkeypatch.setattr(StorageBackend, "cuda_host_workspace", staticmethod(lease))
+	with PipelineRunContext() as context:
+		for values in (counts, counts[::-1]):
+			raw = context.storage.allocate(shape, counts.dtype, role="raw_staging", reuse_from=("raw_staging",))
+			raw.array()[...] = values
+			cpu = attach_source_geometry(LocalArray(values.copy(), shape), scan, recon, domain=DataDomain.RAW)
+			gpu = attach_source_geometry(raw, scan, recon, domain=DataDomain.RAW,
+				storage=context.storage, backend=Backend(name="numpy", supports_gpu=True))
+			expected = WeightedNormalizeStage().run(cpu)
+			result = WeightedNormalizeStage(device="cuda").run(gpu)
+			np.testing.assert_allclose(result.working_array, expected.working_array, rtol=1e-6, atol=0)
+			assert not released
+	if registration:
+		(ptr, size), = registered
+		assert size == counts.nbytes and released == [ptr] and not slots
+	else:
+		assert not registered and not released and len(slots) == 4
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_weighted_normalization_rejects_an_all_zero_gain_map(device):
 	if device == "cuda":
