@@ -81,3 +81,21 @@ def test_ring_kernels_give_the_cupy_steps_values(shape, binning, samples, span, 
 	corrected = correct_angular_cuda(plane.copy(), params)
 	assert float(cp.abs(expected - plane).max()) > 0.01
 	assert cp.array_equal(corrected.view(cp.uint32), expected.view(cp.uint32))
+
+
+@pytest.mark.parametrize("binning", [1, 2])
+def test_float32_ring_field_stays_within_rounding_of_the_float64_field(binning):
+	cp = pytest.importorskip("cupy")
+	from lftomo.pipeline.stages.gridrec_cuda import AngularRingParams
+	from lftomo.prep.angular_ring import correct_angular_cuda
+
+	params = AngularRingParams(binning=binning, radial_sigma=3, angular_span_deg=60)
+	shape = (600, 600)
+	yy, xx = np.mgrid[:shape[0], :shape[1]]
+	rings = np.sin(np.hypot(yy - 300, xx - 300) / 3)
+	plane = cp.asarray((rings + np.random.default_rng(0).normal(size=shape)).astype(np.float32))
+	expected = correct_angular_cuda(plane.copy(), params)
+	corrected = correct_angular_cuda(plane.copy(), params.model_copy(update={"precision": "float32"}))
+	field = float(cp.abs(expected - plane).max())
+	difference = float(cp.abs(corrected - expected).max())
+	assert 0 < difference < 1e-4 * field

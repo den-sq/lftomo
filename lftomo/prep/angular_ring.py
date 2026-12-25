@@ -70,27 +70,62 @@ __device__ __forceinline__ float sample(const float* __restrict__ estimate, cons
     return out;
 }
 
-// The tapered field at each coarse pixel, stored, or at binning 1 subtracted from the plane. Rows y and h-1-y share
-// the float64 radius and angle: their row offsets from the center are exact negatives and atan2 is odd in them. The
-// angle in samples is d - floor(d / samples) * samples, which for |d| <= samples / 2 is d + samples below zero.
-extern "C" __global__ void lftomo_ring_field(const float* __restrict__ estimate, const int angles, const int radii,
-        float* __restrict__ out, const int h, const int w, const double c0, const double c1, const double samples,
-        const float last, const float stop, const float span, const float pi, const int subtract) {
-    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, ym = h - 1 - y;
-    if (x >= w || y > ym) return;
-    const double dy = (double)y - c0, dx = (double)x - c1;
-    const float rr = (float)__dsqrt_rn(__dadd_rn(__dmul_rn(dy, dy), __dmul_rn(dx, dx)));
-    const double d = __ddiv_rn(__dmul_rn(atan2(dy, dx), samples), 2 * 3.141592653589793);
+// Each pixel's angle in samples before wrapping, atan2(dy, dx) * samples / (2 pi) as CuPy computes it in float64,
+// for rows y <= h-1-y: row h-1-y has the exact negative, as its row offset is the exact negative and atan2 is odd.
+extern "C" __global__ void lftomo_ring_angles(double* __restrict__ angles, const int h, const int w, const double c0,
+        const double c1, const double samples) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
+    if (x >= w || y > h - 1 - y) return;
+    angles[(long long)y * w + x] = __ddiv_rn(__dmul_rn(atan2((double)y - c0, (double)x - c1), samples),
+        2 * 3.141592653589793);
+}
+
+__device__ __forceinline__ float taper_at(const float rr, const float stop, const float span, const float pi) {
     float t = __fdiv_rn(__fsub_rn(stop, rr), span);
     t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
-    t = __fsub_rn(.5f, __fmul_rn(.5f, cosf(__fmul_rn(pi, t))));
-    const double c_1 = (double)fminf(rr, last);
+    return __fsub_rn(.5f, __fmul_rn(.5f, cosf(__fmul_rn(pi, t))));
+}
+
+// The tapered field at each coarse pixel, stored, or at binning 1 subtracted from the plane, with CuPy's float64
+// radius and the angles above. The angle in samples is d - floor(d / samples) * samples, which for
+// |d| <= samples / 2 is d + samples below zero.
+extern "C" __global__ void lftomo_ring_field(const float* __restrict__ estimate, const double* __restrict__ angles,
+        const int samples_i, const int radii, float* __restrict__ out, const int h, const int w, const double c0,
+        const double c1, const float last, const float stop, const float span, const float pi, const int subtract) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y, ym = h - 1 - y;
+    if (x >= w || y > ym) return;
+    const double dy = (double)y - c0, dx = (double)x - c1, samples = (double)samples_i;
+    const float rr = (float)__dsqrt_rn(__dadd_rn(__dmul_rn(dy, dy), __dmul_rn(dx, dx)));
+    const double d = angles[(long long)y * w + x], c_1 = (double)fminf(rr, last);
+    const float t = taper_at(rr, stop, span, pi);
     for (int k = 0; k < (ym == y ? 1 : 2); k++) {
         const double e = k ? -d : d, c_0 = e < 0. ? __dsub_rn(e, -samples) : e;
-        const float field = __fmul_rn(sample(estimate, angles, radii, c_0, c_1), t);
+        const float field = __fmul_rn(sample(estimate, samples_i, radii, c_0, c_1), t);
         const long long o = (long long)(k ? ym : y) * w + x;
         out[o] = subtract ? __fsub_rn(out[o], field) : field;
     }
+}
+
+// The same field with every coordinate and weight in float32: radius and angle from the float32 offsets, the
+// bilinear weights from the float32 coordinates, no angles held.
+extern "C" __global__ void lftomo_ring_field_float32(const float* __restrict__ estimate, const int samples,
+        const int radii, float* __restrict__ out, const int w, const float c0, const float c1, const float last,
+        const float stop, const float span, const float pi, const int subtract) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y;
+    if (x >= w) return;
+    const float dy = (float)y - c0, dx = (float)x - c1, rr = sqrtf(dy * dy + dx * dx);
+    float a = atan2f(dy, dx) * ((float)samples / (2.f * pi));
+    if (a < 0.f) a += (float)samples;
+    const float r = fminf(rr, last);
+    const int a0 = (int)floorf(a), r0 = (int)floorf(r);
+    const float u = a - (float)a0, v = r - (float)r0;
+    const int ia0 = wrapped(a0, samples) * radii, ia1 = wrapped(a0 + 1, samples) * radii;
+    const int ir0 = wrapped(r0, radii), ir1 = wrapped(r0 + 1, radii);
+    const float value = (1.f - u) * ((1.f - v) * estimate[ia0 + ir0] + v * estimate[ia0 + ir1])
+        + u * ((1.f - v) * estimate[ia1 + ir0] + v * estimate[ia1 + ir1]);
+    const float field = value * taper_at(rr, stop, span, pi);
+    const long long o = (long long)y * w + x;
+    out[o] = subtract ? out[o] - field : field;
 }
 
 // Each column's median of its k wrapped neighbours along the angles: the column sorted once in shared memory, then
@@ -161,7 +196,8 @@ def _kernel(name):
 
     if not _kernels:
         module = cp.RawModule(code=_SOURCE)
-        for kernel in ('lftomo_ring_bin', 'lftomo_ring_field', 'lftomo_ring_angular_median'):
+        for kernel in ('lftomo_ring_bin', 'lftomo_ring_angles', 'lftomo_ring_field', 'lftomo_ring_field_float32',
+                'lftomo_ring_angular_median'):
             _kernels[kernel] = module.get_function(kernel)
         _kernels['subtract'] = cp.ElementwiseKernel(
             'raw float32 field, int32 h, int32 w, int32 binning, float32 value', 'float32 result',
@@ -201,8 +237,25 @@ def _binned(plane, factor):
     return coarse
 
 
-def correct_angular_cuda(plane, params):
-    """Subtract the angular-median field on a native CUDA reconstruction."""
+def _ring_angles(shape, params):
+    """The float64 angles ``correct_angular_cuda`` samples for planes of ``shape`` at ``params``' binning: one per
+    coarse pixel of the upper half rows, the lower half's being their negatives. A run keeps them on the device."""
+    import cupy as cp
+
+    h, w = shape[0]//params.binning, shape[1]//params.binning
+    center = (np.asarray((h, w))-1)/2
+    angles = cp.empty(((h+1)//2, w), cp.float64)
+    _kernel('lftomo_ring_angles')(((w+255)//256, (h+1)//2), (256,), (angles, np.int32(h), np.int32(w),
+        np.float64(center[0]), np.float64(center[1]), np.float64(params.angular_samples)))
+    return angles
+
+
+def correct_angular_cuda(plane, params, angles=None):
+    """Subtract the angular-median field on a native CUDA reconstruction.
+
+    At ``precision: float64`` the field samples the estimate with CuPy's float64 coordinates, from ``angles``
+    (``_ring_angles`` for this plane shape and binning), built here when not given. At ``float32`` it needs none.
+    """
     import cupy as cp
     from cupyx.scipy import ndimage as ndi
 
@@ -218,10 +271,18 @@ def correct_angular_cuda(plane, params):
     center = (np.asarray(coarse.shape)-1)/2
     last = np.float32(min(coarse.shape)//2-1)
     start, stop = params.edge_taper_start*last, params.edge_taper_stop*last
-    _kernel('lftomo_ring_field')(((w+255)//256, (h+1)//2), (256,), (estimate, np.int32(estimate.shape[0]),
-        np.int32(estimate.shape[1]), coarse, np.int32(h), np.int32(w), np.float64(center[0]), np.float64(center[1]),
-        np.float64(params.angular_samples), last, np.float32(stop), np.float32(stop-start), np.float32(np.pi),
-        np.int32(factor == 1)))
+    taper = (last, np.float32(stop), np.float32(stop-start), np.float32(np.pi), np.int32(factor == 1))
+    if params.precision == 'float32':
+        _kernel('lftomo_ring_field_float32')(((w+255)//256, h), (256,), (estimate, np.int32(estimate.shape[0]),
+            np.int32(estimate.shape[1]), coarse, np.int32(w), np.float32(center[0]), np.float32(center[1]), *taper))
+    else:
+        if angles is None:
+            angles = _ring_angles(plane.shape, params)
+        if angles.shape != ((h+1)//2, w) or angles.dtype != cp.float64:
+            raise ValueError('angular correction angles do not match the plane and binning')
+        _kernel('lftomo_ring_field')(((w+255)//256, (h+1)//2), (256,), (estimate, angles,
+            np.int32(estimate.shape[0]), np.int32(estimate.shape[1]), coarse, np.int32(h), np.int32(w),
+            np.float64(center[0]), np.float64(center[1]), *taper))
     if factor > 1:
         # OpenCV's half-pixel linear resize, subtracting straight into the original plane.
         _kernel('subtract')(coarse,*coarse.shape,factor,plane,plane)

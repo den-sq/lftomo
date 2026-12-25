@@ -439,7 +439,7 @@ angular-median radial corrections before host transfer:
     lateral_pad: 512
     angular_ring:
       - {binning: 4, radial_sigma: 30, angular_span_deg: 60}
-      - {binning: 2, radial_sigma: 5, angular_span_deg: 60}
+      - {binning: 2, radial_sigma: 5, angular_span_deg: 60, precision: float32}
 ```
 
 Outside a fused span, the coordinator gathers each slice pair's input rows
@@ -473,7 +473,15 @@ not read-only: it builds its tile lists and keeps its last grid on first use.
 Nothing evicts it between windows, so its tile lists (about 1 GB at a 16,384
 grid, 2 GB at 32,768) and its cuFFT work area stay allocated, and later spans
 see them only as device memory in use. Reusing a plan does not change the
-output bits. Each window logs its plan at `INFO` on standard error, which
+output bits. Angular corrections at `precision: float64`, the default, sample
+their field with CuPy's float64 coordinates and weights. The run keeps each
+coarse pixel's float64 angle for half the plane rows as the device artifact
+`angular_ring_angles`, built when the stage sets up, before a fused span
+measures its budget. That is 8 bytes per coarse pixel of half the rows, about
+720 MB for an 11,632-column plane at binnings 8, 4, 2 and 1. It is rebuilt
+when the plane shape, binnings, angular samples or precisions change.
+`precision: float32` computes coordinates and weights in float32 and holds
+nothing; on AAA588 the field moves by at most 2e-9. Each window logs its plan at `INFO` on standard error, which
 keeps the runner's `--json-output` parseable: slices, columns, lateral pad,
 views, the Fourier grid size (`pdim`), gridding mode, inverse FFT, gain and
 whether the plan was

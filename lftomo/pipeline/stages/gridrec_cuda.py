@@ -21,6 +21,9 @@ class AngularRingParams(StageParams):
 	angular_samples: int = Field(default=720, ge=4)
 	edge_taper_start: float = Field(default=.88, ge=0, lt=1)
 	edge_taper_stop: float = Field(default=.93, gt=0, le=1)
+	precision: Literal["float32", "float64"] = "float64"
+	"""float64 samples the field with CuPy's float64 coordinates and weights; the run holds each plane pixel's
+	angle on the device (8 bytes per coarse pixel of half the rows). float32 computes them in float32 and holds none."""
 
 	@model_validator(mode="after")
 	def validate_taper(self):
@@ -81,6 +84,8 @@ class _PairReconstruction:
 		self.leased = leases.enter_context(storage.cuda_workspace(self.pair, np.float32)).array()
 		planes = replace(allocation, Y=self.pair.Y)
 		self.planes = [leases.enter_context(storage.cuda_workspace(planes, np.float32)).array() for _ in range(2)]
+		# Built before the span measures its device budget, so they count as memory in use.
+		self.ring_angles = stage._ring_angles(state, self.planes[0].shape[1:])
 		self.read = [None, None]
 		self.downloads = _PinnedDownloads([
 			leases.enter_context(storage.cuda_host_workspace(planes, np.float32)).array() for _ in range(2)
@@ -130,8 +135,8 @@ class _PairReconstruction:
 		for plane in planes[:rows]:
 			if params.circle_mask:
 				_circle_mask(plane, params.circle_mask_ratio, params.circle_mask_value)
-			for correction in params.angular_ring:
-				correct_angular_cuda(plane, correction)
+			for correction, angles in zip(params.angular_ring, self.ring_angles):
+				correct_angular_cuda(plane, correction, angles)
 			if params.circle_mask and params.angular_ring:
 				_circle_mask(plane, params.circle_mask_ratio, params.circle_mask_value)
 		self.read[index] = self.downloads.put(planes[:rows], self.target[start:start + rows])
@@ -202,6 +207,25 @@ class GridrecCudaStage(GridrecStage):
 			params.legacy_gain, params.mode, params.ifft,
 		)
 		return state.storage.cuda_artifact("gridrec_plan", signature, build), bool(built)
+
+	def _ring_angles(self, state, shape):
+		"""Each float64 angular correction's pixel angles for planes of ``shape`` (None for float32).
+
+		A run's storage keeps them as the device artifact ``angular_ring_angles``
+		across windows, as it keeps the plan; a change in plane shape, binning,
+		angular samples or precision builds new ones.
+		"""
+		from lftomo.prep.angular_ring import _ring_angles
+
+		corrections = self.params.angular_ring
+
+		def build():
+			return [_ring_angles(shape, c) if c.precision == "float64" else None for c in corrections]
+
+		if state.storage is None:
+			return build()
+		signature = (tuple(shape), tuple((c.binning, c.angular_samples, c.precision) for c in corrections))
+		return state.storage.cuda_artifact("angular_ring_angles", signature, build)
 
 	def run(self, state):
 		if state.backend.name != "numpy" or not state.backend.supports_gpu:
