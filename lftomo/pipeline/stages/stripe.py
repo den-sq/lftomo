@@ -1,4 +1,4 @@
-"""Vo-family stripe-removal stages."""
+"""Sinogram-local stripe-removal stages."""
 
 from __future__ import annotations
 
@@ -103,7 +103,16 @@ def _contract(runtime_requirements: tuple[RuntimeRequirement, ...] = ()) -> Stag
 	)
 
 
-class _VoStage(SinogramStage):
+_CUPY = RuntimeRequirement(
+	capability="cupy-cuda", package="cupy", module="cupy",
+	probe_attributes=("asarray",),
+	corrective_action="install CuPy for the local CUDA runtime",
+)
+
+
+class _DeviceStripeStage(SinogramStage):
+	"""Stripe kernels sharing the CPU worker path and the CUDA row executor."""
+
 	class Params(StageParams):
 		device: Literal["cpu", "cuda"] = "cpu"
 
@@ -112,11 +121,7 @@ class _VoStage(SinogramStage):
 		if params.device == "cpu":
 			return cls.contract
 		return replace(cls.contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
-			runtime_requirements=(RuntimeRequirement(
-				capability="cupy-cuda", package="cupy", module="cupy",
-				probe_attributes=("asarray", "argsort"),
-				corrective_action="install CuPy for the local CUDA runtime",
-			),))
+			runtime_requirements=cls._cuda_requirements)
 
 	def __init__(self, **params):
 		super().__init__(**params)
@@ -131,17 +136,26 @@ class _VoStage(SinogramStage):
 			from lftomo.prep import stripe as kernels
 		return kernels
 
-	def bounded_work_requests(self, input_spec):
-		# CuPy's median uses a boundary mode directly, without a padded line plane.
-		width = 0 if self.params.device == "cuda" else self.vo_line_median_half_width
-		return _vo_work_requests(input_spec, width)
-
 	def run(self, state):
 		if self.params.device == "cpu":
 			return super().run(state)
 		from lftomo.pipeline.execution import run_cuda_sinogram_segment
 
 		return run_cuda_sinogram_segment(state, (self,))
+
+
+class _VoStage(_DeviceStripeStage):
+	_cuda_requirements = (replace(_CUPY, probe_attributes=("asarray", "argsort")),)
+
+	def _cuda_transient_bytes(self, row, planes):
+		from lftomo.prep.stripe_cuda import _row_transients
+
+		return _row_transients(row.shape.Theta, row.shape.X) * row.shape.nbytes(row.dtype)
+
+	def bounded_work_requests(self, input_spec):
+		# CuPy's median uses a boundary mode directly, without a padded line plane.
+		width = 0 if self.params.device == "cuda" else self.vo_line_median_half_width
+		return _vo_work_requests(input_spec, width)
 
 
 class VoSortStripeStage(_VoStage):
@@ -265,17 +279,28 @@ class VoFamilyStripeStage(_VoStage):
 				)
 
 
-class FourierWaveletStripeStage(SinogramStage):
+class FourierWaveletStripeStage(_DeviceStripeStage):
 	name = "stripe.fw"
 	contract = _contract()
+	_cuda_requirements = (_CUPY, RuntimeRequirement(
+		capability="gridrec_gpu.prep", package="gridrec_gpu", module="gridrec_gpu.prep",
+		probe_attributes=("fw",),
+		corrective_action="install gridrec_gpu with CUDA Fourier-wavelet support",
+	),)
 
-	class Params(StageParams):
+	class Params(_DeviceStripeStage.Params):
 		level: int | None = Field(default=None, ge=1)
 		wname: str = "db5"
 		sigma: float = Field(default=2.0, gt=0)
 		zero_pad: bool = False
 		theta_mirror: bool = False
 		ncore: int | None = None
+
+		@model_validator(mode="after")
+		def validate_extension(self):
+			if self.device == "cuda" and self.zero_pad:
+				raise ValueError("stripe.fw on CUDA requires symmetric wavelet extension (zero_pad=False)")
+			return self
 
 		@model_validator(mode="before")
 		@classmethod
@@ -287,18 +312,25 @@ class FourierWaveletStripeStage(SinogramStage):
 					values["wname"] = wavelet
 			return values
 
+	def _cuda_transient_bytes(self, row, planes):
+		# Wavelet coefficients, reconstruction, complex FFTs and CuPy plan work.
+		# Estimate from the actual canvas, which is already leased when we budget.
+		canvas = planes[FW_THETA_MIRROR_WORK_ARTIFACT] if self.params.theta_mirror else row
+		return 4 * canvas.shape.nbytes(canvas.dtype)
+
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if self.params.device == "cuda" and input_spec.dtype != np.float32:
+			raise TypeError("stripe.fw on CUDA requires float32 input")
 		if not self.params.theta_mirror:
 			return ()
 		from lftomo.prep.stripe import _fw_theta_mirror_window
 
-		# The mirror canvas is one row's work, so each worker reuses one canvas
-		# for its rows instead of the window holding one per row.
+		# Each CPU worker or the CUDA coordinator reuses one mirror canvas.
 		window = _fw_theta_mirror_window(replace(input_spec.shape.to(SinoOrder), Y=1))
 		return (BoundedWorkRequest(
 			FW_THETA_MIRROR_WORK_ARTIFACT,
 			BufferSpec(window.with_pad().shape, input_spec.dtype), "fw_theta_mirror_work",
-			per_worker=True,
+			per_worker=self.params.device == "cpu",
 		),)
 
 	def run_sinogram(self, sinogram: np.ndarray, state: PipelineState) -> None:
@@ -308,13 +340,13 @@ class FourierWaveletStripeStage(SinogramStage):
 		if self.params.theta_mirror and state is not None:
 			buffer = state.artifacts.get(FW_THETA_MIRROR_WORK_ARTIFACT)
 			if buffer is not None:
-				# The executor hands each worker its own per-worker canvas.
 				mirror_work = buffer.array()[0]
 		level = self.params.level or int(np.ceil(np.log2(max(sinogram.shape))))
 		_remove_stripe_fw_array(
 			sinogram, level=level, wname=self.params.wname,
 			sigma=self.params.sigma, zero_pad=self.params.zero_pad,
 			theta_mirror=self.params.theta_mirror, mirror_work=mirror_work,
+			kernel=self._kernels()._fw_filter,
 		)
 
 

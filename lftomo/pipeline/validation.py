@@ -102,9 +102,9 @@ def _executed_names(stages: Sequence[Stage], start: int, stop: int) -> tuple[str
 
 
 def _cuda_sinogram_kernel(stage: Stage) -> bool:
-	from lftomo.pipeline.stages.stripe import _VoStage
+	from lftomo.pipeline.stages.stripe import _DeviceStripeStage
 
-	return isinstance(stage, _VoStage) and stage.contract.resources.requires_gpu
+	return isinstance(stage, _DeviceStripeStage) and stage.contract.resources.requires_gpu
 
 
 def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
