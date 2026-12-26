@@ -205,6 +205,11 @@ span counts nonfinite values on the device after writing each batch. Only
 the counts return for the usual per-projection QC and failure checks.
 Standalone HoToPy execution keeps its existing device and worker behavior.
 
+In a streaming reconstruction that hands the projection span directly to a
+fused CUDA stripe and Gridrec span, the corrected projections stay on the
+device. The span telemetry then shows zero projection download bytes and zero
+sinogram upload bytes. Other consumers receive the usual host output.
+
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages accept
