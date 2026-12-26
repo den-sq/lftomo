@@ -482,6 +482,29 @@ def test_process_workers_keep_dataset_provenance_after_a_tiff_stack_read(tmp_pat
 		)
 
 
+def _padded_windows(scan, config, window):
+	"""Plan windows whose reads carry Y context from Paganin and X context from distortion."""
+
+	return resolve_streaming_plan([
+		create_stage(config),
+		create_stage(StageConfig(kind="geometry", algorithm="detector_distortion", params={
+			"center_px": 4.0, "coefficients": [0.0, 0.2, 0.05],
+		})),
+		create_stage(StageConfig(kind="phase", algorithm="paganin_filter", params={"alpha": 0.5})),
+	], scan, window)
+
+
+def _expected_window(stack, source_window):
+	"""The window's projections with every row and column outside the detector copied from its edge."""
+
+	pad = 32
+	padded = np.pad(stack, ((0, 0), (pad, pad), (pad, pad)), mode="edge")
+	held = source_window.with_pad()
+	rows = slice(held.pos.Y + pad, held.pos.Y + held.shape.Y + pad)
+	columns = slice(held.pos.X + pad, held.pos.X + held.shape.X + pad)
+	return padded[source_window.index[0], rows, columns]
+
+
 def _read_without_executor(scan, config, dataset):
 	"""Read every window on a storage backend that has no run executor."""
 
@@ -497,6 +520,43 @@ def _read_without_executor(scan, config, dataset):
 			data = np.asarray(result.working_array).copy()
 			results.append((source_window, data if result.layout is ProjOrder else data.transpose(1, 0, 2)))
 	return results
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("window", [WindowConfig(rows=3), WindowConfig(axis="Theta", theta=3)], ids=["Y", "Theta"])
+@pytest.mark.parametrize("executor", ["workers", "none", "none_without_preadv"])
+def test_tiff_stack_reads_padded_windows_of_mixed_strip_layouts(tmp_path, monkeypatch, order, window, executor):
+	"""Files of different strip layouts and header lengths give each padded window the same values.
+
+	The run's workers read shares of the files; without a run executor, the
+	Stage reads them in order, with ``preadv`` or, where it is missing, ``readinto``.
+	"""
+
+	count, rows, columns = 7, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 7
+	projection_dir = tmp_path / "projections"
+	projection_dir.mkdir()
+	for index, image in enumerate(stack, start=1):
+		tf.imwrite(
+			projection_dir / f"projection_{index}.tif", image, rowsperstrip=(1, 3, rows)[index % 3],
+			**({"description": "x" * (50 * index)} if index % 2 else {}),
+		)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "workers": 2})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, window)
+	assert any(source_window.pad_before.X for source_window in dataset)
+	assert any(source_window.pad_before.Y for source_window in dataset)
+
+	if executor == "workers":
+		windows = _read_windows(scan, config, dataset)
+	else:
+		if executor == "none_without_preadv":
+			monkeypatch.delattr(os, "preadv", raising=False)
+		windows = _read_without_executor(scan, config, dataset)
+
+	assert len(windows) > 2
+	for source_window, data in windows:
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
 
 
 @pytest.mark.parametrize("executor", ["workers", "none", "none_without_preadv"])
@@ -523,6 +583,99 @@ def test_tiff_stack_read_rejects_a_file_that_ends_before_its_rows(tmp_path, monk
 			_read_without_executor(scan, config, dataset)
 
 
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+def test_tiff_stack_read_finishes_short_positioned_reads(tmp_path, monkeypatch, order):
+	"""Rows that the kernel returns in parts, and more rows than one positioned read takes, are read whole."""
+
+	import itertools
+
+	import lftomo.util.io as io
+
+	if not hasattr(os, "preadv"):
+		pytest.skip("the platform has no os.preadv")
+	count, rows, columns = 5, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 5
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack, rowsperstrip=3)
+	preadv = os.preadv
+	# Bytes returned per call: part of a row, a row and a byte, ... A row holds 12 bytes.
+	limits = itertools.cycle((1, 7, 2, 13, 30))
+	requested = []
+
+	def short_preadv(descriptor, buffers, offset):
+		requested.append(len(buffers))
+		limit, parts = next(limits), []
+		for buffer in buffers:
+			if limit <= 0:
+				break
+			parts.append(buffer[:limit])
+			limit -= len(parts[-1])
+		return preadv(descriptor, parts, offset)
+
+	monkeypatch.setattr(os, "preadv", short_preadv)
+	monkeypatch.setattr(io, "_IOV_MAX", 3)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, WindowConfig(axis="Theta", theta=2))
+	# Every row of a projection is its own run in the target, more of them than one call takes.
+	assert all(source_window.pad_before.X for source_window in dataset)
+	assert all(source_window.shape.Y > 3 for source_window in dataset)
+
+	for source_window, data in _read_without_executor(scan, config, dataset):
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
+	assert max(requested) == 3
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("dtype", [np.float32, np.uint16])
+@pytest.mark.parametrize("executor", ["workers", "none"])
+def test_tiff_stack_reads_files_of_the_other_byte_order(tmp_path, order, dtype, executor):
+	"""A stack in the other byte order gives the same values in every padded window, edges included.
+
+	Rows are copied as stored and swapped where they were read, before the
+	generated edges are made from them. The thread-pool reads kept for callers
+	outside a run refuse such a stack.
+	"""
+
+	import sys
+
+	from lftomo.pipeline.stages.read import _read_window
+	from lftomo.util.io import distribute_tiff_read
+
+	count, rows, columns = 7, 8, 6
+	stack = (np.arange(count * rows * columns).reshape(count, rows, columns) * 3 + 1).astype(dtype)
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack, byteorder=">" if sys.byteorder == "little" else "<")
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order, "workers": 2})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, WindowConfig(rows=3))
+	assert any(source_window.pad_before.X for source_window in dataset)
+
+	windows = _read_windows(scan, config, dataset) if executor == "workers" else _read_without_executor(
+		scan, config, dataset,
+	)
+	assert len(windows) > 2
+	for source_window, data in windows:
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
+
+	source_window = next(iter(dataset))
+	state = PipelineState(
+		working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config]), dataset=dataset,
+		source_window=source_window,
+	)
+	read_window = _read_window(state)
+	files = [projection_dir / f"projection_{index}.tif" for index in range(1, count + 1)]
+	target = SharedNPArray(
+		f"lftomo_other_order_{os.getpid()}_{order}_{np.dtype(dtype).name}_{executor}",
+		read_window.with_pad().frange.length.to(ProjOrder), dtype, allocate=True,
+	)
+	try:
+		with pytest.raises(ValueError, match="byte order"):
+			distribute_tiff_read(files, target, read_window, source_page_offset=dataset.source_page_offset)
+	finally:
+		target.shutdown()
+
+
 def test_a_direct_read_after_a_run_context_starts_no_workers(tmp_path):
 	"""A caller-owned backend that a run context used reads in this process once that context has ended."""
 
@@ -541,3 +694,47 @@ def test_a_direct_read_after_a_run_context_starts_no_workers(tmp_path):
 		result = create_stage(config).run(state)
 		np.testing.assert_array_equal(np.asarray(result.working_array), stack)
 		assert set(multiprocessing.active_children()) <= children
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+def test_thread_pool_tiff_reads_kept_for_callers_outside_a_run_fill_each_padded_window(tmp_path, order):
+	"""``distribute_tiff_read`` and ``distribute_tiff_sinogram_read`` still place every row the Stage reads.
+
+	With the generated edges filled as the Stage fills them, each window holds
+	the same values as the Stage's worker-process read.
+	"""
+
+	from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
+	from lftomo.util.io import distribute_tiff_read, distribute_tiff_sinogram_read
+
+	count, rows, columns = 7, 8, 6
+	stack = np.arange(count * rows * columns, dtype=np.uint16).reshape(count, rows, columns) * 7
+	projection_dir = tmp_path / "projections"
+	_write_stack(projection_dir, stack)
+	config = StageConfig(kind="read", algorithm="tiff_stack", params={"order": order})
+	scan = _stack_scan(projection_dir, count, rows, columns, ssd_cm=5.0)
+	dataset = _padded_windows(scan, config, WindowConfig(rows=3))
+	files = [projection_dir / f"projection_{index}.tif" for index in range(1, count + 1)]
+	read, layout = (
+		(distribute_tiff_read, ProjOrder) if order == "projection" else (distribute_tiff_sinogram_read, SinoOrder)
+	)
+
+	assert any(source_window.pad_before.X for source_window in dataset)
+	for number, source_window in enumerate(dataset):
+		state = PipelineState(
+			working_array=np.empty(0), scan=scan, recon=Recon(pipeline=[config]),
+			dataset=dataset, source_window=source_window,
+		)
+		read_window = _read_window(state)
+		target = SharedNPArray(
+			f"lftomo_kept_tiff_{os.getpid()}_{order}_{number}", read_window.with_pad().frange.length.to(layout),
+			stack.dtype, allocate=True,
+		)
+		try:
+			read(files, target, read_window, thread_max=2, source_page_offset=dataset.source_page_offset)
+			data = target.array()
+			_fill_generated_edges(data, read_window.internal, layout)
+			data = data.copy() if layout is ProjOrder else data.transpose(1, 0, 2).copy()
+		finally:
+			target.shutdown()
+		np.testing.assert_array_equal(data, _expected_window(stack, source_window))
