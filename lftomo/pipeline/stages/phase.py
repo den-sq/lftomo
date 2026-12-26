@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Callable
+from typing import Callable, Literal
 
 import numpy as np
 from pydantic import Field, model_validator
@@ -98,13 +98,30 @@ def _managed_phase_filter(
 	return run_artifact(state, request, build)
 
 
+def _phase_precision(params) -> str:
+	"""Fourier filter precision; Stages without the parameter keep float64."""
+
+	return getattr(params, "precision", "float64")
+
+
+def _paganin_filter_shape(shape, precision: str) -> ImgSlice:
+	"""Allocation of the alpha transfer for a read canvas.
+
+	float64 keeps the full complex spectrum of the original transform pair;
+	float32 holds the half spectrum of single-precision real transforms.
+	"""
+	return ImgSlice(shape.Y, shape.X if precision == "float64" else shape.X // 2 + 1)
+
+
 def _resolved_phase_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
-	_, shape, alpha, energy_kev, pixel_size_um, ssd_cm = request.signature
+	_, shape, alpha, energy_kev, pixel_size_um, ssd_cm, _precision = request.signature
+	columns = request.buffer_spec.shape.X
 	return _managed_phase_filter(
 		state, request,
+		# The float32 half spectrum is the float64 transfer rounded once.
 		lambda: _paganin_transfer(
 			shape, alpha=alpha, energy_kev=energy_kev, pixel_size_um=pixel_size_um, ssd_cm=ssd_cm,
-		),
+		)[:, :columns],
 	)
 
 
@@ -144,18 +161,18 @@ def _slope_matches(previous, signature):
 	)
 
 
-def _slope_filter_request(input_spec, slope):
+def _slope_filter_request(input_spec, slope, precision: str = "float64"):
 	window, shape = input_spec._geometry
 	scan = input_spec.scan
 	return ArtifactRequest(
-		"phase_filter", BufferSpec(shape, np.float64), "phase_filter",
-		("slope", window, scan.pixel_size_um * 1e-6, scan.ssd_cm * 1e-2, slope),
+		"phase_filter", BufferSpec(shape, np.dtype(precision)), "phase_filter",
+		("slope", window, scan.pixel_size_um * 1e-6, scan.ssd_cm * 1e-2, slope, precision),
 		matches=_slope_matches,
 	)
 
 
 def _resolved_slope_filter(state: PipelineState, request: ArtifactRequest) -> np.ndarray:
-	_, window, pixel_m, distance_m, slope = request.signature
+	_, window, pixel_m, distance_m, slope, _precision = request.signature
 	return _managed_phase_filter(
 		state, request, lambda: slope_denominator(window, pixel_m, distance_m, slope),
 	)
@@ -232,10 +249,26 @@ def _paganin_transfer(
 	return 1 / (1 + ssd_cm * alpha * wavelength * w2 / (4 * np.pi))
 
 
-def _paganin_filter(image: np.ndarray, transfer: np.ndarray) -> np.ndarray:
-	"""Return the transmission-like result of the Paganin Fourier filter."""
+def _paganin_filter(image, transfer, *, array_namespace=np):
+	"""Return the transmission-like result of the Paganin Fourier filter.
 
-	return np.real(np.fft.ifft2(np.fft.fft2(image) * transfer))
+	A float64 ``transfer`` is the full spectrum of one ``(Y, X)`` image: the
+	complex transform pair runs as it always has, so ``precision: float64``
+	reproduces earlier outputs. A float32 ``transfer`` is the half spectrum of
+	real transforms over the last two axes, which keep single precision for a
+	float32 image and accept a ``(K, Y, X)`` batch.
+	"""
+
+	xp = array_namespace
+	if transfer.dtype == np.float64:
+		return xp.real(xp.fft.ifft2(xp.fft.fft2(image) * transfer))
+	if xp is np:
+		import scipy.fft as fft
+	else:
+		import cupyx.scipy.fft as fft
+	spectrum = fft.rfft2(image)
+	spectrum *= transfer
+	return fft.irfft2(spectrum, s=image.shape[-2:], overwrite_x=True)
 
 
 def _bac_filter_kernel(shape: tuple[int, int], alpha: float) -> np.ndarray:
@@ -300,11 +333,12 @@ def _bac_corrected_transmission(
 	return corrected
 
 
-def _phase_filter_request(shape, scan, alpha):
+def _phase_filter_request(shape, scan, alpha, precision: str = "float64"):
+	"""The alpha transfer for a read canvas of ``shape``, at the filter's precision (``_paganin_filter_shape``)."""
 	return ArtifactRequest(
-		"phase_filter", BufferSpec(shape, np.float64), "phase_filter",
+		"phase_filter", BufferSpec(_paganin_filter_shape(shape, precision), np.dtype(precision)), "phase_filter",
 		("paganin", shape.as_tuple(), float(alpha), float(scan.energy_keV),
-			float(scan.pixel_size_um), float(scan.ssd_cm)),
+			float(scan.pixel_size_um), float(scan.ssd_cm), precision),
 	)
 
 
@@ -336,6 +370,7 @@ class PaganinFilterStage(ProjectionStage):
 		material_alpha: float = 0.0
 		envelope_m: float | list | None = None
 		fft_pad: bool = True
+		precision: Literal["float32", "float64"] = "float32"
 
 		@model_validator(mode="after")
 		def validate_material_line(self):
@@ -378,9 +413,9 @@ class PaganinFilterStage(ProjectionStage):
 		if not self.params.enabled:
 			return ()
 		if self.params.slope is not None:
-			return (_slope_filter_request(input_spec, self.params.slope),)
+			return (_slope_filter_request(input_spec, self.params.slope, self.params.precision),)
 		_, shape = input_spec._geometry
-		return (_phase_filter_request(shape, input_spec.scan, self.params.alpha),)
+		return (_phase_filter_request(shape, input_spec.scan, self.params.alpha, self.params.precision),)
 
 	def bounded_work_requests(self, input_spec):
 		if not (self.params.enabled and self.params.material_alpha and isinstance(self.params.envelope_m, list)):
@@ -391,6 +426,8 @@ class PaganinFilterStage(ProjectionStage):
 		),)
 
 	def phase_filter_shape(self, shape) -> ImgSlice:
+		if self.params.slope is None:
+			return _paganin_filter_shape(shape, self.params.precision)
 		return self._filter_geometry(shape)[1]
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
