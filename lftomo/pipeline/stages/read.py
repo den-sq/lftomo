@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import mmap
 import os
@@ -733,8 +734,18 @@ class TIFFStackReadStage(_ReadStage):
 			raise FileNotFoundError(f"no TIFF projections match {path / source.pattern}")
 		return files
 
+	# Set by the runner on a copy of the Stage when a sweep reads ahead: it
+	# starts the next window's read and returns this window's, started
+	# earlier, or the error starting it raised. The Stage then finishes that
+	# read instead of starting one.
+	_started: "Callable[[], _StartedRead | Exception] | None" = None
+
 	def run(self, state: PipelineState) -> PipelineState:
-		started = self._start_read(state)
+		started = self._start_read(state) if self._started is None else self._started()
+		if isinstance(started, Exception):
+			raise started
+		if started.window is not state.source_window:
+			raise AssertionError("a read started for another window")
 		if started.futures:
 			started.executor._collect(started.futures)
 		return _keep_rows(_bind_source_state(state, started.memory), started.request, started.read_window)
