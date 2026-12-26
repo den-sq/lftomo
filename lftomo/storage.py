@@ -467,6 +467,10 @@ class PipelineRunContext:
 				if self.executor is not None:
 					cleanup.callback(self.executor.close)
 		finally:
+			# A caller-owned backend outlives the run; its Stages must not find
+			# the closed executor, which would start a pool nobody closes.
+			if self.executor is not None and getattr(self.storage, "pipeline_executor", None) is self.executor:
+				setattr(self.storage, "pipeline_executor", None)
 			self.executor = None
 			self._entered = False
 			self._spent = True

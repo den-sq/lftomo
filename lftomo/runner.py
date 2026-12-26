@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from contextlib import contextmanager
-from copy import deepcopy
+from copy import copy, deepcopy
 import json
 import os
 from pathlib import Path
@@ -580,6 +580,8 @@ def _run_streaming_pipeline(
 ) -> dict[str, Any]:
 	"""Execute one whole-volume or multi-window run through the same driver."""
 
+	from lftomo.pipeline.stages.read import HDF5DxchangeReadStage
+
 	aggregated = dict(initial_artifacts)
 	aggregated["streaming_dataset"] = CONVERTER.unstructure(dataset)
 	window_records = []
@@ -589,6 +591,11 @@ def _run_streaming_pipeline(
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
 	pending = None
+	# Keep the next window and any file advice local to this sweep. The
+	# reader can be reused by another run, including one with another axis.
+	row_reader = None
+	if incoming is None and stages and isinstance(stages[0], HDF5DxchangeReadStage):
+		row_reader = copy(stages[0])
 	declared = _artifact_keys(buffer_plan.steps)
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
@@ -698,6 +705,9 @@ def _run_streaming_pipeline(
 			)
 
 		window_stages = list(stages)
+		if row_reader is not None:
+			row_reader._following = following
+			window_stages[0] = row_reader
 		window_initial = {**initial_artifacts, **carried}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
@@ -803,6 +813,8 @@ def _run_streaming_pipeline(
 			pending[0].join()
 		raise
 	finally:
+		if row_reader is not None:
+			row_reader._wait_for_prefetch()
 		retire_carried()
 		release_kept_rows()
 	aggregated["window_results"] = window_records

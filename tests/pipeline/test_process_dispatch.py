@@ -1,3 +1,4 @@
+import errno
 import os
 import sys
 import time
@@ -87,6 +88,10 @@ def _worker_torch_threads():
 
 def _raise_deterministic_error():
 	raise ValueError("deterministic kernel failure")
+
+
+def _raise_io_timeout():
+	raise TimeoutError(errno.ETIMEDOUT, "read timed out on a network mount")
 
 
 class _ObservedBACStage(BronnikovAidedCorrectionStage):
@@ -197,6 +202,22 @@ def test_completed_kernel_error_does_not_discard_healthy_pool():
 			executor.submit_all(_raise_deterministic_error, [()])
 		after = executor.submit_all(_worker_pid, [()])
 		assert after == before
+	finally:
+		executor.close()
+
+
+@pytest.mark.system
+def test_a_task_timeout_error_is_its_own_error_and_keeps_the_pool():
+	"""An I/O timeout raised in a worker is that task's error, not the worker deadline."""
+
+	executor = PipelineExecutor(1, timeout_seconds=30, context="spawn")
+	try:
+		before = executor.submit_all(_worker_pid, [()])
+		with pytest.raises(TimeoutError, match="network mount") as error:
+			executor.submit_all(_raise_io_timeout, [()])
+		assert not isinstance(error.value, WorkerTimeoutError)
+		assert error.value.errno == errno.ETIMEDOUT
+		assert executor.submit_all(_worker_pid, [()]) == before
 	finally:
 		executor.close()
 

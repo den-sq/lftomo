@@ -178,6 +178,17 @@ because the check covers the largest allowed overlap and reserves each role
 at its largest planned size. A run that would fit with a favorable thread
 order can therefore fail the capacity check.
 
+For full-width projection-order Y sweeps, the HDF5 reader sizes its data
+sieve from the physical strip in one projection. Generated detector edges
+do not contribute. On contiguous, uncompressed input with file-range advice,
+the reader releases consumed pages and asks the filesystem to cache the next
+window's strip during processing. It uses the next planned window, skips rows
+that will be reused in shared memory, and includes the forward bytes HDF5
+can read into its sieve. A short final window can require a full fresh strip.
+The sweep joins the advice thread before reading again and on exit. This
+uses reclaimable filesystem cache without allocating another raw window.
+Theta sweeps retain their frame-based advice.
+
 `TomoWindow.packed_index` translates global source
 coordinates into stored sample positions. Acquisition angles and indices stay
 on the canonical datasets, including strided or missing projections. All

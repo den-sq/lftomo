@@ -136,6 +136,28 @@ projections:
   pattern: "*.tif*"
 ```
 
+`path` is a directory of single-page TIFFs, one per projection, or one
+multi-page TIFF. When a run is planned, a directory of more than one TIFF is
+listed once, in natural sort order, and every window reads from that list, so
+files added to the directory during the run are not read. A directory that
+holds one TIFF, and a plan loaded back from a saved document, which does not
+keep the list, are listed again in every window.
+
+`read.tiff_stack` reads image bytes directly and needs uncompressed, contiguous
+pages, each with the first file's shape and dtype. When the run is planned,
+every file the same size as the first has its header checked once. If all of
+them have the first file's shape, dtype and image offset, windows read them at
+that offset without opening their headers; a file changed after planning is
+checked again only if its size stops matching the first file's or the first
+file's image offset moves. Otherwise, and for every file of another size, each
+window reads and checks the file's header. The coordinator does those checks;
+the run's worker processes read the image rows, at most `workers` of them per
+window (`read.tiff_stack` parameter; by default every worker). A file that
+ends before the rows a window reads is an error. A stack of multi-byte samples
+in the other byte order (a big-endian TIFF on x86, which ImageJ writes unless
+set to Intel byte order) is read as stored and swapped in place; every file of
+a stack must share one byte order.
+
 A relative `projections.path` (and a relative `hardware_timestamps` path) is
 resolved from the directory containing `scan.yaml`, not from the working
 directory.
