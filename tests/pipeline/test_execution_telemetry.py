@@ -279,3 +279,42 @@ def test_broken_operator_stream_neither_stops_the_run_nor_leaves_a_span_open(mon
 	assert [event.phase for event in events] == [
 		ExecutionSpanPhase.STARTED, ExecutionSpanPhase.COMPLETED,
 	] * 2
+
+
+@pytest.mark.integration
+def test_operator_log_has_one_time_line_per_cuda_span(capsys):
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import Backend
+	from lftomo.pipeline.stages import (
+		NegativeLogStage, PaganinFilterStage, VoDeadStripeStage, VoLargeStripeStage, VoSortStripeStage,
+	)
+
+	gpu = Backend(name="numpy", supports_gpu=True)
+	vo = [
+		VoDeadStripeStage(size=5, norm=False, device="cuda"), VoLargeStripeStage(size=5, device="cuda"),
+		VoSortStripeStage(size=5, device="cuda"),
+	]
+	attenuation = 1 + 0.02 * np.random.default_rng(588).standard_normal((32, 6, 32), dtype=np.float32)
+	Pipeline(vo, backend=gpu, initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION).run(
+		attach_source_geometry(
+			LocalArray(attenuation, ProjOrder(32, 6, 32)), _scan(theta=32, rows=6, columns=32), _recon(),
+			domain=DataDomain.ATTENUATION,
+		),
+	)
+	phase = [PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(epsilon=.4, maximum=.9, invert=True)]
+	# Every third projection of 9: projections 0, 3 and 6 of the scan, 3 in the buffer.
+	transmission = np.full((3, 16, 16), .8, dtype=np.float32)
+	Pipeline(phase, backend=gpu, initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION).run(
+		attach_source_geometry(
+			LocalArray(transmission, ProjOrder(3, 16, 16)), _scan(theta=9, rows=16, columns=16), _recon(),
+			theta_stride=3, domain=DataDomain.TRANSMISSION,
+		),
+	)
+
+	lines = _time_lines(capsys.readouterr().err)
+	assert [step for step, _statement in lines] == ["CUDA_SINOGRAM", "CUDA_PROJECTION"]
+	(_, sinogram), (_, projection) = lines
+	assert all(stage.name in sinogram for stage in vo) and "; 6 rows;" in sinogram
+	assert all(stage.name in projection for stage in phase) and "; 3 projections;" in projection
+	assert projection.startswith("Theta 0:7:3 Y 0:16 X 0:16 ")
+	assert all("host_to_device" in statement and "device_to_host" in statement for _step, statement in lines)

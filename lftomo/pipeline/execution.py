@@ -210,6 +210,137 @@ def run_sinogram_stage(stage: Stage, state: PipelineState) -> PipelineState:
 	return state
 
 
+def _staging_worker():
+	"""A thread a CUDA span uses to copy between pinned staging and host buffers.
+
+	NumPy releases the GIL while it copies, so the copies overlap the kernels the
+	coordinator launches and waits for. The thread only copies host memory,
+	queues transfers on the span's copy stream and waits for events of work
+	already queued, so its tasks always finish.
+	"""
+	from concurrent.futures import ThreadPoolExecutor
+
+	return ThreadPoolExecutor(max_workers=1, thread_name_prefix="lftomo-cuda-staging")
+
+
+def _finish_download(event, staged, host):
+	event.synchronize()
+	host[...] = staged
+
+
+class _PinnedDownloads:
+	"""Device-to-host copies through pinned slots on a copy stream.
+
+	A copy waits for the work queued on the launching stream; the staging
+	worker then moves it into its host view. The next copy into the same slot
+	waits for that.
+	"""
+
+	def __init__(self, staging, transfers, compute, worker):
+		self.staging = staging
+		self.transfers = transfers
+		self.compute = compute
+		self.worker = worker
+		self.pending = [None] * len(staging)
+		self.count = 0
+		self.nbytes = 0
+
+	def put(self, device, host):
+		"""Queue ``device`` for ``host`` after the queued work; return the device copy's event."""
+		slot = self.count % len(self.staging)
+		self.drain(slot)
+		staged = self.staging[slot][:len(device)]
+		self.transfers.wait_event(self.compute.record())
+		device.get(stream=self.transfers, out=staged, blocking=False)
+		event = self.transfers.record()
+		self.pending[slot] = self.worker.submit(_finish_download, event, staged, host)
+		self.count += 1
+		self.nbytes += device.nbytes
+		return event
+
+	def drain(self, slot=None):
+		"""Wait until the copy of ``slot``, or of every slot, is in its host view."""
+		for index in range(len(self.pending)) if slot is None else (slot,):
+			pending, self.pending[index] = self.pending[index], None
+			if pending is not None:
+				pending.result()
+
+
+class _DeviceRows:
+	"""Upload a window's sinogram rows into device row blocks ahead of their kernels.
+
+	The staging worker gathers each row into one of the pinned slots and queues
+	its copy on a non-blocking stream, so the next rows cross PCIe while the
+	current row computes on the launching stream. With two blocks, a block is
+	refilled after ``release`` of its last row.
+	"""
+
+	def __init__(self, hosts, blocks, staging, transfers, compute, worker):
+		self.hosts = hosts
+		self.blocks = blocks
+		self.staging = staging
+		self.transfers = transfers
+		self.compute = compute
+		self.worker = worker
+		self.block_rows = blocks[0].shape[0]
+		self.queued = 0
+		self.ready = {}
+		# Each slot's last upload event; only the staging worker reads and writes it.
+		self.slots = [None] * len(staging)
+		self.released = {}
+		self.nbytes = 0
+
+	def row(self, index):
+		return self.blocks[index // self.block_rows % len(self.blocks)][index % self.block_rows]
+
+	def _upload(self, index, refill):
+		if refill is not None:
+			self.transfers.wait_event(refill)
+		slot = index % len(self.staging)
+		if self.slots[slot] is not None:
+			self.slots[slot].synchronize()
+		np.copyto(self.staging[slot], self.hosts[index])
+		self.row(index).set(self.staging[slot], stream=self.transfers)
+		self.slots[slot] = self.transfers.record()
+		return self.slots[slot]
+
+	def prefetch(self, limit=1):
+		"""Queue up to ``limit`` further rows whose block is free."""
+		for _ in range(limit):
+			index = self.queued
+			if index == len(self.hosts):
+				return
+			reused = index // self.block_rows - len(self.blocks)
+			refill = None
+			if reused >= 0:
+				if reused not in self.released:
+					return
+				if index % self.block_rows == 0:
+					# The block's first new row waits for its last reader; the rest follow it on the stream.
+					refill = self.released[reused]
+			self.ready[index] = self.worker.submit(self._upload, index, refill)
+			self.nbytes += self.row(index).nbytes
+			self.queued += 1
+
+	def take(self, index):
+		"""Order the launching stream after row ``index``'s upload and return the device row."""
+		if self.queued <= index:
+			self.prefetch(index + 1 - self.queued)
+		if index not in self.ready:
+			raise RuntimeError(f"device row {index} was taken before its block was released")
+		self.compute.wait_event(self.ready.pop(index).result())
+		return self.row(index)
+
+	def release(self, index):
+		"""Row ``index`` has no further readers; its block may be refilled once queued work ends."""
+		if (index + 1) % self.block_rows == 0 or index + 1 == len(self.hosts):
+			self.released[index // self.block_rows] = self.compute.record()
+
+
+# Rows of one device block: a Gridrec pair, so one block uploads while the other computes.
+_BLOCK_ROWS = 2
+
+
 class _MemberTimes:
 	"""GPU time of each member of a CUDA span, from CUDA event pairs around its work on the launching stream.
 
@@ -271,6 +402,115 @@ def _device_budget() -> int:
 	if pool.get_limit():
 		free = min(free, pool.get_limit() - pool.used_bytes())
 	return free
+
+
+def _device_block_rows(budget: int, row_bytes: int, rows: int, reserved: int, *, together: int) -> tuple[int, int]:
+	"""Rows per device block and the number of blocks.
+
+	Two blocks of ``_BLOCK_ROWS`` rows alternate; a window of at most that many
+	rows takes one block. The blocks do not grow with the window, so a budget
+	measured while another runner thread uses the device cannot hand this span
+	the whole window. If ``budget`` cannot hold them with ``reserved`` and one row
+	of margin, blocks of one row hold the ``together`` rows a kernel reads at once.
+	"""
+	plan = (rows, 1) if rows <= _BLOCK_ROWS else (_BLOCK_ROWS, 2)
+	if (plan[0] * plan[1] + 1) * row_bytes + reserved <= budget:
+		return plan
+	return 1, min(together, rows)
+
+
+def run_cuda_sinogram_segment(
+	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
+	failure_observer=None, transfer_observer=None, timing_observer=None,
+) -> PipelineState:
+	"""Run a CUDA Vo chain on device-resident row blocks.
+
+	Each row is uploaded once. All Vo Stages run on that device row before download.
+	"""
+	if not state.backend.supports_gpu or state.backend.name != "numpy":
+		raise TypeError("CUDA sinogram execution requires a GPU-capable NumPy backend")
+	import cupy
+
+	from lftomo.prep.stripe_cuda import _row_transients
+
+	stage = stages[0]
+	allocator = state.storage if state.storage is not None else StorageBackend
+	kernels = tuple(member for member in stages if callable(getattr(member, "run_sinogram", None)))
+	positions = {id(member): position for position, member in enumerate(stages)}
+	timer = _MemberTimes(len(stages))
+	try:
+		corrected = stage._window(state)
+		writes = corrected.internal
+		row_spec = BufferSpec(replace(writes.shape.to(SinoOrder), Y=1), state.working_array.dtype)
+		row = row_spec.shape.extract(YSlice)
+		requests = collect_bounded_work(kernels, row_spec)
+		rows = list(_work_states(state, "Y", stage=stage))
+		with ExitStack() as leases:
+			leases.enter_context(timer)
+			planes = {item.artifact_key: leases.enter_context(allocator.cuda_workspace(
+				item.buffer_spec.shape, item.buffer_spec.dtype,
+			)) for item in requests}
+			transfers = cupy.cuda.Stream(non_blocking=True)
+			compute = cupy.cuda.get_current_stream()
+			# One staging thread for uploads and one for downloads, so neither waits behind the other.
+			uploads, worker = _staging_worker(), _staging_worker()
+			leases.callback(uploads.shutdown)
+			leases.callback(worker.shutdown)
+			reserved = _row_transients(row.Theta, row.X) * row.nbytes(row_spec.dtype)
+			block_rows, blocks = _device_block_rows(
+				_device_budget(), row.nbytes(row_spec.dtype), max(1, len(rows)), reserved,
+				together=1,
+			)
+			device_rows = _DeviceRows(
+				[host for host, _ in rows],
+				[leases.enter_context(allocator.cuda_workspace(
+					replace(row_spec.shape, Y=block_rows), row_spec.dtype,
+				)).array() for _ in range(blocks)],
+				[leases.enter_context(allocator.cuda_host_workspace(row, row_spec.dtype)).array() for _ in range(2)],
+				transfers, compute, uploads,
+			)
+			downloads = _PinnedDownloads([
+				leases.enter_context(allocator.cuda_host_workspace(row, row_spec.dtype)).array() for _ in range(2)
+			], transfers, compute, worker)
+			# Staging tasks, then pending copies, finish before their pinned and device leases end.
+			leases.callback(transfers.synchronize)
+			leases.callback(uploads.shutdown)
+			leases.callback(worker.shutdown)
+			# Page-locked staging is outside managed storage and its ledger, so the plan reports it.
+			pinned = sum(slot.nbytes for slot in (*device_rows.staging, *downloads.staging))
+			log.write(stage.name, f"CUDA sinogram span: {len(rows)} rows in {blocks} device block(s) of "
+				f"{block_rows} rows, {pinned / 2**30:.2f} GiB page-locked staging",
+				log_level=LOG.INFO)
+
+			def correct(index):
+				nonlocal stage
+				stage = stages[0]
+				if checkpoint is not None:
+					checkpoint()
+				device = device_rows.take(index)
+				row_state = rows[index][1]
+				row_state.artifacts = {**row_state.artifacts, **planes}
+				for stage in kernels:
+					timer.time(positions[id(stage)], stage.run_sinogram, device, row_state)
+				return device
+
+			device_rows.prefetch(2)
+			for index, (host, _row_state) in enumerate(rows):
+				downloads.put(correct(index), host)
+				device_rows.release(index)
+				device_rows.prefetch(2)
+			downloads.drain()
+			downloaded = downloads.nbytes
+			uploaded = device_rows.nbytes
+		if transfer_observer is not None:
+			transfer_observer(uploaded, downloaded)
+		if timing_observer is not None:
+			timing_observer(timer.samples(), timer.shared)
+	except BaseException as error:
+		if failure_observer is not None:
+			failure_observer(stage, error)
+		raise
+	return state
 
 
 # Device bytes for one batch of CUDA projection planes, at an estimated 64

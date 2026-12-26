@@ -29,6 +29,7 @@ class ExecutionKind(Enum):
 	SEQUENTIAL = auto()
 	BOUNDED_SINOGRAM = auto()
 	CUDA_PROJECTION = auto()
+	CUDA_SINOGRAM = auto()
 
 
 class BufferAction(Enum):
@@ -566,7 +567,7 @@ def build_allocation_schedule(
 
 	for segment in segments:
 		index, stop = segment.start, segment.stop
-		if segment.kind is ExecutionKind.CUDA_PROJECTION:
+		if segment.kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
 			device_span(index, stop)
 			continue
 		stage, step = stages[index], steps[index]
