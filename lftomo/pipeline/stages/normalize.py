@@ -22,12 +22,15 @@ from lftomo.calibration import (
 )
 from lftomo.pipeline.core import (
 	BoundedWorkRequest, BufferSpec, OutputRequest, PipelineState,
+	ResourceHints,
+	RuntimeRequirement,
 	Stage,
 	StageParams,
 	StageContract,
 	allocate_output,
 	commit_output,
 )
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import LocalArray, buffer_view
 from lftomo.util.shapes import FlatFieldOrder, Proj, ProjOrder, SinoOrder, Theta
@@ -152,13 +155,14 @@ class WeightedNormalizeStage(_FlatFieldNormalizeStage):
 		prefers=ProjOrder,
 		mutates_input=False,
 		cacheable_prefix=True,
-		window_axes=("Y",),
+		window_axes=("Y", "Theta"),
 		required_metadata=("metadata.flat_fields",),
 	)
 
 	class Params(StageParams):
 		pre_sub: bool = False
 		timing_source: str | None = None
+		device: Literal["cpu", "cuda"] = "cpu"
 
 		@model_validator(mode="before")
 		@classmethod
@@ -170,6 +174,95 @@ class WeightedNormalizeStage(_FlatFieldNormalizeStage):
 					value["pre_sub"] = alias
 			return value
 
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		if params.device == "cpu":
+			return cls.contract
+		return replace(
+			cls.contract,
+			resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(
+				capability="cupy-cuda", package="cupy", module="cupy",
+				probe_attributes=("asarray", "asnumpy", "average"),
+				corrective_action="install a CuPy build compatible with the CUDA runtime",
+			),),
+		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns the CUDA projection planes and calibration maps",
+			)
+
+	def run(self, state: PipelineState) -> PipelineState:
+		"""Normalize the assigned projections; on CUDA, as a projection span of its own."""
+
+		if state.backend.name != "numpy":
+			raise TypeError("WeightedNormalizeStage currently requires the NumPy backend")
+		if self.params.device == "cuda":
+			if not state.backend.supports_gpu:
+				raise TypeError("CUDA weighted normalization requires a GPU-capable backend")
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def _cuda_source(self, state: PipelineState):
+		"""Bind this window's normalization for the CUDA projection span that starts with it.
+
+		Returns the work-dtype host array the span downloads into, the kernel
+		``normalize(raw, planes, projections)`` that fills a batch's planes from
+		its raw upload, and ``finish()``, which checks the window once its
+		batches are done and returns the next state. The output and the
+		window's flat-field scratch are the ones ``output_request`` and
+		``bounded_work_requests`` declare; the scratch is released once its
+		maps are on the device.
+		"""
+		try:
+			import cupy
+		except ImportError as error:
+			raise RuntimeError("CUDA weighted normalization requires a compatible CuPy build") from error
+		from lftomo.pipeline.execution import _prepare_bounded_work, _release_bounded_work
+		from lftomo.prep.flat import _ZERO_GAIN_MESSAGE, _weighted_normalize_projection
+
+		layout = state.layout
+		writes = self._window(state)
+		request = self.output_request(self._input(state))
+		output, working = allocate_output(state, request)
+		# The span writes the rows the next Stage reads from the raw upload, and
+		# no later Stage reads the window's other rows. Only a held margin
+		# outside the window keeps the host copy of the raw input.
+		if writes.shape != writes.with_pad().shape:
+			working[...] = np.asarray(state.working_array)
+		requests = _prepare_bounded_work(state, (self,), "Theta")
+		try:
+			_prepare_flat_fields(state)
+			# The window's maps go up once.
+			flats = cupy.asarray(_flat_fields(state, working, layout)[FlatFieldOrder.point_index(
+				Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
+			)])
+		finally:
+			_release_bounded_work(state, requests)
+		scope = TomoWindow.from_bounds(
+			state.dataset.physical_shape, dtype=state.dataset.dtype,
+			work_dtype=state.dataset.work_dtype,
+		)
+		invalid = cupy.zeros((), dtype=bool)
+
+		def normalize(source, target, projections):
+			cupy.logical_or(invalid, _weighted_normalize_projection(
+				target, source, flats, projections, scope, self.params.pre_sub, array_namespace=cupy,
+			), out=invalid)
+
+		def finish():
+			# One check per window, after the batches have finished.
+			if invalid:
+				raise ValueError(_ZERO_GAIN_MESSAGE)
+			return commit_output(state, output, request)
+
+		return working, normalize, finish
 
 	def _normalize(self, state: PipelineState) -> PipelineState:
 		from lftomo.prep.flat import _weighted_normalize_projection

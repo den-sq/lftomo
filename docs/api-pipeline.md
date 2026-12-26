@@ -75,6 +75,24 @@ on a thinned read. Padding on a thinned axis is rejected. See rule 3 of
 [the window model](window-model.md). Row/image views at numerical boundaries do
 not create child windows or change the held window's identity.
 
+`normalize.beam_band_shift` accepts `device: cuda`; CPU process execution
+remains the default. CUDA requires a GPU-capable backend and CuPy, and executes
+in one coordinator as the head of a CUDA projection span, alone or with the
+CUDA projection kernels that follow it. The span uploads and downloads the
+projections. Full-detector calibration preparation and managed host artifacts
+are unchanged. Each window uploads derived map/spline views once, and the Stage
+normalizes each plane of the span's batches with row-block work. Float64
+spline weights are computed by the existing host formula; interpolation and
+float32 normalization share the CPU operation sequence. Device arrays are
+numerical-library allocations, additional to managed storage; they are not
+persistent calibration artifacts.
+
+`normalize.weighted` also accepts `device: cuda` with the same backend and CuPy
+requirements and one coordinator. It applies the CPU formula to the selected
+run-managed `flat_fields` maps, uploaded once per Stage call, and returns the
+same float32 output. A following CUDA projection kernel continues in the same
+device span. See [GPU-resident development](gpu-resident-development.md#weighted-normalization).
+
 ## Calibrated Paganin material lines
 
 `phase.paganin` and `phase.paganin_filter` accept an optional `slope` in metres
@@ -83,12 +101,29 @@ parameter remains the historical delta/beta filter coefficient; it is not the
 material-line intercept. Omitting `slope` preserves the existing arithmetic,
 FFT extent, and defaults exactly.
 
-Both `phase.paganin_filter` and `phase.paganin` accept `precision: float32`
-(the default) or `precision: float64`. The latter preserves the original
-full-spectrum Fourier transfer and double-precision complex transform pair.
-The default uses a half spectrum rounded once and single-precision real
-transforms. On the slope path the precision sets the denominator dtype.
-`phase.paganin_phase_absorption` retains float64.
+For the alpha filter, `phase.paganin_filter` accepts `device: cuda` with a
+GPU-capable backend and a compatible CuPy installation; `device: cpu` is the
+default. CUDA uses the same Fourier transfer and canonical read/write windows.
+One engine invocation owns its transient device arrays and uploads the managed
+host filter once per Stage call. CuPy owns FFT workspace and allocator caches;
+these are additional to managed host storage. CUDA does not support the
+slope/material path or the terminal `phase.paganin` variant.
+
+`phase.paganin_filter` and `phase.paganin` accept `precision: float32`, the
+default, or `precision: float64`; for `phase.paganin_filter` this holds on
+either device. It selects the dtype of the managed `phase_filter` and which
+transforms run.
+`float64` keeps the full-spectrum float64 transfer and the complex transform
+pair of earlier releases on each device, and reproduces their output bit for
+bit. On CPU that pair is double precision. On CUDA it is what it was before:
+CuPy transforms a float32 plane forward in single precision, and the product
+with the float64 transfer and the inverse transform are double precision.
+`float32` publishes the half spectrum of the same transfer, rounded once, and
+uses single-precision real transforms in both directions: SciPy on CPU, cuFFT
+through CuPy on CUDA. CPU and CUDA agree within float32 rounding when set the
+same way, and the two precisions differ by the rounding of single-precision
+transforms. On the slope path, `precision` selects the denominator's dtype, so
+the transforms follow it. `phase.paganin_phase_absorption` keeps float64.
 
 ```yaml
 - kind: phase
@@ -386,10 +421,26 @@ each such Stage of each run while it plans, with the run and the Stage's index
 in the authored pipeline.
 
 Segments are planned as if the Stage were absent, and a segment may cover its
-position. Execution skips the Stage on every backend. It gets no Stage observer
+position. On a GPU backend, `filter.zinger` (CUDA), a zero
+`geometry.detector_distortion`, `phase.paganin_filter` (CUDA) and
+`phase.negative_log` plan one `CUDA_PROJECTION` segment `[0, 4)`. Its
+`stage_names` list the three Stages that run, and it has one upload and one
+download. Execution skips the Stage on every backend. It gets no Stage observer
 events, no execution-span membership, no `TIME` line and no worker pass.
 Span members keep their authored indices, and `member_start` and `member_stop`
 bound the members that ran.
+
+Because the plan is the plan without the Stage, a GPU run gives the output of
+the pipeline without it. Where running the Stage would split a span, that
+differs from running it in two ways:
+
+- An enabled `phase.negative_log` separated from the last CUDA projection
+  kernel only by Stages that change nothing ends the `CUDA_PROJECTION`
+  segment, as it would directly after the kernel, so the logarithm runs on the
+  device instead of the CPU. Turning off the only Paganin filter in
+  `filter.zinger` (CUDA), `phase.paganin_filter` (CUDA), `phase.negative_log`
+  is an example: the zinger and the logarithm run in one segment. The two
+  float32 logarithms can differ in the last bit (5.96e-08 on the test data).
 
 `no_op` is a promise about `run()`: the same buffer, values, dtype, layout,
 domain and window, and no artifacts. `StageContract` rejects it together with

@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, spline_filter
 
 from lftomo.calibration import CalibrationBundle, CalibrationBundleRef
 from lftomo.pipeline.core import (
-	ArtifactRequest, BoundedWorkRequest, BufferSpec, PipelineState, StageContract, StageParams,
-	run_artifact,
+	ArtifactRequest, BoundedWorkRequest, BufferSpec, PipelineState, ResourceHints, RuntimeRequirement,
+	StageContract, StageParams, allocate_output, commit_output, run_artifact,
 )
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.storage import buffer_view
+from lftomo.storage import StorageBackend, buffer_view
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import TomoWindow
 from .normalize import _NormalizeStage
@@ -110,6 +112,29 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 
 	class Params(StageParams):
 		schedule_component: str = "beam_schedule"
+		device: Literal["cpu", "cuda"] = "cpu"
+
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		if params.device == "cpu":
+			return cls.contract
+		return replace(
+			cls.contract,
+			resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(
+				capability="cupy-cuda", package="cupy", module="cupy",
+				probe_attributes=("asarray", "asnumpy", "take", "exp"),
+				corrective_action="install a CuPy build compatible with the CUDA runtime",
+			),),
+		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns transient CUDA calibration and projection arrays",
+			)
 
 	def _geometry(self, input_spec):
 		plane = input_spec.dataset.physical_shape.extract(Proj)
@@ -141,6 +166,9 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 		)
 
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if self.params.device == "cuda":
+			# Device blocks are numerical-library temporaries, not CPU worker work.
+			return ()
 		# Each projection is warped and applied in row blocks, so a worker needs
 		# one block, not a detector-sized warp plane per projection. One float64
 		# request holds the two spline accumulators and, as float32, the warp and
@@ -242,6 +270,63 @@ class BeamBandShiftNormalizeStage(_NormalizeStage):
 	def finish(self, state: PipelineState) -> None:
 		# The prepared planes are run artifacts; their owner retires them.
 		state.artifacts.pop(_PREPARED, None)
+
+	def run(self, state: PipelineState) -> PipelineState:
+		"""Normalize each prepared plane; on CUDA, as a projection span of its own."""
+
+		if self.params.device == "cuda":
+			if not state.backend.supports_gpu:
+				raise TypeError("CUDA beam normalization requires a GPU-capable backend")
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def _cuda_source(self, state: PipelineState):
+		"""Bind this window's normalization for the CUDA projection span that starts with it.
+
+		Returns the work-dtype host array the span downloads into, the kernel
+		``normalize(raw, planes, projections)`` that fills a batch's planes from
+		its raw upload, and ``finish()``, which returns the next state once the
+		batches are done. The output is the one ``output_request`` declares.
+		"""
+		try:
+			import cupy
+		except ImportError as error:
+			raise RuntimeError("CUDA beam normalization requires a compatible CuPy build") from error
+		owned_preparation = _PREPARED not in state.artifacts
+		if owned_preparation:
+			self.prepare(state)
+		try:
+			writes = self._window(state)
+			request = self.output_request(self._input(state))
+			output, working = allocate_output(state, request)
+			# The span writes the rows the next Stage reads from the raw upload, and
+			# no later Stage reads the window's other rows. Only a held margin
+			# outside the window keeps the host copy of the raw input.
+			if writes.shape != writes.with_pad().shape:
+				working[...] = np.asarray(state.working_array)
+			normalize = self._bind(state, cupy)
+			allocator = state.storage if state.storage is not None else StorageBackend
+		except BaseException:
+			if owned_preparation:
+				self.finish(state)
+			raise
+
+		def kernel(raw, planes, projections):
+			if planes is not raw:
+				planes[...] = raw
+			# Same row blocks as a CPU worker, for the span's batch of projections.
+			shape = projections.internal.shape.extract(ProjOrder)
+			with allocator.cuda_workspace(_work_shape(shape), np.float64) as work:
+				normalize(planes, tuple(projections.int_iter("Theta")), work.array())
+
+		def finish():
+			if owned_preparation:
+				self.finish(state)
+			return commit_output(state, output, request)
+
+		return working, kernel, finish
 
 	def _normalize(self, state: PipelineState) -> PipelineState:
 		data = np.asarray(state.working_array)

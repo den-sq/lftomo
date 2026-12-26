@@ -47,7 +47,9 @@ _CHANGES_NOTHING = {
 	"zero-skew": ("geometry", "affine_skew", {"degrees": 0.0}),
 	"disabled-zinger": ("filter", "zinger", {"enabled": False}),
 	"disabled-bilateral": ("filter", "bilateral", {"enabled": False, "diameter": 5}),
+	"disabled-cuda-zinger": ("filter", "zinger", {"enabled": False, "device": "cuda"}),
 	"disabled-paganin-filter": ("phase", "paganin_filter", {"enabled": False, "alpha": 2}),
+	"disabled-cuda-paganin-filter": ("phase", "paganin_filter", {"enabled": False, "alpha": 2, "device": "cuda"}),
 	"disabled-paganin": ("phase", "paganin", {"enabled": False, "alpha": 2}),
 	"disabled-negative-log": ("phase", "negative_log", {"enabled": False}),
 	"disabled-beta-scale": ("phase", "beta_scale", {"enabled": False}),
@@ -330,6 +332,15 @@ def _disabled_beta_scale():
 
 
 _CHAINS = {
+	"cuda-projection": (lambda: [
+		ZingerFilterStage(device="cuda"), _stage("filter", "zinger", enabled=False, device="cuda"),
+		PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage(enabled=False), NegativeLogStage(),
+		_zero_movement(),
+	], DataDomain.TRANSMISSION),
+	"cuda-projection-leading": (lambda: [
+		_zero_movement(), ZingerFilterStage(device="cuda"), _stage("geometry", "affine_skew", degrees=0),
+		PaganinFilterStage(alpha=2, device="cuda"),
+	], DataDomain.TRANSMISSION),
 	"cpu-projection": (lambda: [
 		ZingerFilterStage(), _stage("filter", "zinger", enabled=False), PaganinFilterStage(alpha=2),
 		NegativeLogStage(enabled=False), NegativeLogStage(),
