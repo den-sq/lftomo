@@ -253,7 +253,10 @@ Each step's `materializations` list the full-volume copies the planner
 recognizes: layout conversions, TomoPy's copy of projection-order input and a
 Stage's padded sinograms for TomoPy. The last two are outside the schedule and
 carry their size in `bytes`. TomoPy's copy of a sinogram-order view that is not
-contiguous, such as columns trimmed by `edge_buffer_input`, is not listed.
+contiguous, such as columns trimmed by `edge_buffer_input`, is not listed. In a
+CUDA span, only a CUDA normalizer's output and its flat-field scratch, a final
+CUDA reconstruction and the members' persistent artifacts take shared memory;
+the other members work in place on device planes.
 
 Bounded segment and composite scratch is declared by `Stage.bounded_work_requests` and
 resolved by `collect_bounded_work` before allocation. Per-worker requests
@@ -282,12 +285,14 @@ bounded coordinator operation. `StorageBackend.cuda_host_workspace` leases
 page-locked host memory that stages asynchronous copies; the holder finishes
 its copies before the lease ends, and CuPy's pinned pool keeps the pages
 locked for later leases. `StorageBackend.cuda_artifact(key, signature, build)`
-keeps one coordinator-local device object per key and builds a new one only when the signature changes.
+keeps one coordinator-local device object per key, such as the
+`gridrec_plan` of `recon.gridrec_cuda` with its cuFFT plans and their work
+area, and builds a new one only when the signature changes.
 `StorageBackend.release_cuda_artifacts` drops those objects and unlocks the
 cached pinned pages; `PipelineRunContext` calls it on
 exit, also for a caller-owned backend. Neither the planned shared-memory peak
 nor the allocation events count device leases, page-locked staging or device
-artifacts.
+artifacts. See [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution).
 
 Before starting a run's manager or reading projection pixels, the runner checks
 the largest padded windows' planned shared-memory peak against available
@@ -441,6 +446,12 @@ differs from running it in two ways:
   `filter.zinger` (CUDA), `phase.paganin_filter` (CUDA), `phase.negative_log`
   is an example: the zinger and the logarithm run in one segment. The two
   float32 logarithms can differ in the last bit (5.96e-08 on the test data).
+- A Stage that changes nothing between CUDA Vo Stages, `center.manual` and
+  `recon.gridrec_cuda` does not split their `CUDA_SINOGRAM` segment, so the
+  runner fuses the reconstruction as it does without the Stage: it starts the
+  reconstruction phase at the segment's first Stage and keeps one more
+  reconstruction window in memory while it is written (see
+  [GPU-resident development](gpu-resident-development.md#managed-sinogram-execution)).
 
 `no_op` is a promise about `run()`: the same buffer, values, dtype, layout,
 domain and window, and no artifacts. `StageContract` rejects it together with

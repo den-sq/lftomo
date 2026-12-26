@@ -165,13 +165,21 @@ cgroup.
 In the final segment of a windowed run, a window's reconstruction and writers
 run in a thread while the next window gathers and filters its sinograms. The
 next reconstruction waits for the previous one, so at most one extra sinogram
-window is live. The shared-memory capacity check replays this overlap. The next window
-allocates while the previous one holds its reconstruction input, its reconstruction and
-its per-window artifacts, which the runner retires only after the next window's gather and
-filters. The two threads race, and the winner can change from window to window, so the
-check follows every order of the two threads' allocations and retirements in each window
-and takes the largest peak. Orders that leave the same buffers are followed once.
-A segment that publishes an intermediate does not overlap.
+window is live. When the reconstruction phase starts at a CUDA span that
+reconstructs on the device, the next window has only its gather left, so the
+writers of a window overlap the next window's span instead: the next
+reconstruction waits only for this window's reconstruction, and windows are
+still written one at a time, in order. One more reconstruction window is then
+live while it is written. The shared-memory capacity check replays both
+overlaps. The next window allocates while the previous one holds its
+reconstruction input, its reconstruction and its per-window artifacts, which
+the runner retires only after the next window's gather and filters; after a
+fused span, one more window holds its reconstruction while it is written. The
+two threads race, and the winner can change from window to window, so the
+check follows every order of the two threads' allocations and retirements in
+each window and takes the largest peak; orders that leave the same buffers
+are followed once. A segment that publishes an intermediate does not overlap
+reconstructions.
 
 Preflight checks persistent artifacts in window order, including any center
 prepass. Equal filter signatures need one buffer across windows. A shorter last
@@ -251,7 +259,7 @@ Manual centers remain ordinary metadata Stages and need no pre-pass.
 
 A Stage may declare `requires_full_axes=("Y", ...)`. The planner chooses a
 compatible direction or fails before allocation with the Stage and axis named.
-Whole-volume mode remains valid. Prefetch remains separate work in #181.
+Whole-volume mode remains valid.
 
 FFT-extent-sensitive Stages warn only when the plan partitions a declared
 sensitive axis. Phase stages in Y windows use fixed window and padding parity: first

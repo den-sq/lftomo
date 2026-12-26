@@ -214,18 +214,88 @@ before; a Stage that changes nothing does not, so the span and its fused
 reconstruction are the same as without it. The runner starts a window's
 reconstruction phase (its background recon-and-write thread) at the first
 Stage of such a span, so the next
-window's gather overlaps the whole span. The gather's eight coordinator
-threads (`distribute_npy_read`) slow the span: on 8-row AAA588 windows with
-writes discarded, spans that overlap a gather took 9.75 s against 9.05 s
-without one, and the Vo host loop 7.28 s against 6.92 s. A gather on the run's
-worker processes was measured and not kept: it takes 0.8 s instead of 4.2 s
-and leaves the Vo host loop at 6.87 s, but the span is as slow (9.83 s), and
-its tasks would share the pool with the writer thread's slice writes, a
-failure of either stopping the other. The next window's Vo no longer
-overlaps this window's writer; instead the writer overlaps the next window's
-span: the next span waits only for this window's reconstruction, and windows
+window's gather overlaps the span. The writer can overlap the following
+span, and the next span waits only for this window's reconstruction, and windows
 are still written one at a time, in order. This keeps one more
 reconstruction window in shared memory while it is written (8.7 GB for 16
 slices of 11,632 columns), which the shared-memory capacity check counts. The
 span reports the row upload as `sinogram_data` and the plane download as
 `reconstruction_data`.
+
+## CUDA Gridrec
+
+With the optional CuPy-backed `gridrec_gpu` package installed, select
+`recon.gridrec_cuda`. It needs version 0.13.0 or newer, whose plan owns its
+cuFFT plans; with an older one the stage stops and names that version.
+The stage inherits the Gridrec angle, center, filter, `lateral_pad` and
+output-geometry contracts; see [reconstruction conventions](reconstruction-conventions.md#lateral-padding).
+Its defaults select tensor gridding, a pruned inverse FFT and
+`legacy_gain: true`. That setting reproduces the radial gain of stock
+libtomo's gridrec, the build `environment-legacy.yml` installs. With
+`legacy_gain: false` the engine deapodizes with the transform of the kernel it
+actually uses, and the image has no radial gain. That matches the corrected
+densq1 build that `environment.yml` installs. Compare with `recon.gridrec`
+using the setting that matches the installed build. An empty `angular_ring`
+sequence leaves the reconstruction uncorrected. To apply successive
+angular-median radial corrections before host transfer:
+
+```yaml
+- kind: recon
+  algorithm: gridrec_cuda
+  params:
+    mode: tensor
+    ifft: pruned
+    filter_name: butterworth
+    filter_parameters: [0.2, 2]
+    lateral_pad: 512
+    angular_ring:
+      - {binning: 4, radial_sigma: 30, angular_span_deg: 60}
+      - {binning: 2, radial_sigma: 5, angular_span_deg: 60, precision: float32}
+```
+
+Outside a fused span, the coordinator gathers each slice pair's input rows
+into a pair-sized contiguous host array and uploads them once, into a
+`(Theta, 2, X)` projection-order band leased from the storage backend. A lone last row uses
+the leading part of the same lease as a one-row band. The engine's
+`pair_band_xy` copies each row's edge columns for `lateral_pad` as it fills
+the Fourier sinogram. Neither the host nor the device holds a padded copy, and
+a pad of 0 takes the same path. The rotation centers are shifted into the
+padded columns, and the output keeps the unpadded frame. Gridrec writes each
+pair into one of two sets of planes leased from the storage backend. Optional
+masking and angular corrections operate on those planes before their single
+download, which runs on a non-blocking stream into page-locked staging while
+the next pair reconstructs into the other set; the host copies each pair into
+the reconstruction buffer while the following pair computes. When both
+operations are requested, the mask is restored after correction. Each pair
+allocates the engine's gridded spectrum with the Fourier sinogram or, for the
+pruned inverse, the frame's columns, whichever is larger, and more while a
+new tensor plan builds its tile lists. The plan owns its cuFFT plans, which
+share one work area as large as the largest plan's (`GridrecGPU.fft_bytes`;
+on the RTX A6000 none up to a 16,384 grid with the pruned inverse and at
+least 32 views and frame rows, 8 GiB at 32,768). It holds them from its first pair until it is released, so a span
+reserves a new plan's work area once and a reused plan's not at all, since
+that is already device memory in use. Before gridrec_gpu 0.13.0 they lived in
+CuPy's per-thread plan cache, a set per reconstruction thread. With a run's
+storage backend, the plan is the device artifact `gridrec_plan`
+(`StorageBackend.cuda_artifact`), kept across windows and rebuilt only when
+the angles, padded width, filter, filter parameters, `legacy_gain`, gridding
+mode or inverse FFT change; the run context releases it on exit. The plan is
+not read-only: it builds its tile lists and keeps its last grid on first use.
+Nothing evicts it between windows, so its tile lists (about 1 GB at a 16,384
+grid, 2 GB at 32,768) and its cuFFT work area stay allocated, and later spans
+see them only as device memory in use. Reusing a plan does not change the
+output bits. Angular corrections at `precision: float64`, the default, sample
+their field with CuPy's float64 coordinates and weights. The run keeps each
+coarse pixel's float64 angle for half the plane rows as the device artifact
+`angular_ring_angles`, built when the stage sets up, before a fused span
+measures its budget. That is 8 bytes per coarse pixel of half the rows, about
+720 MB for an 11,632-column plane at binnings 8, 4, 2 and 1. It is rebuilt
+when the plane shape, binnings, angular samples or precisions change.
+`precision: float32` computes coordinates and weights in float32 and holds
+nothing; on AAA588 the field moves by at most 2e-9. Each window logs its plan at `INFO` on standard error, which
+keeps the runner's `--json-output` parseable: slices, columns, lateral pad,
+views, the Fourier grid size (`pdim`), gridding mode, inverse FFT, gain and
+whether the plan was
+built or reused. The final
+host buffer remains available to ordinary reconstruction writers. Tensor mode
+requires tensor support in the installed GPU engine and device.
