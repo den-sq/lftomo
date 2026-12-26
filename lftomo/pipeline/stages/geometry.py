@@ -161,7 +161,7 @@ class SkewCorrectStage(Stage):
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
 		active = params.enabled and params.degrees != 0
-		return replace(cls.contract, resamples_detector=active, mutates_input=active)
+		return replace(cls.contract, resamples_detector=active, mutates_input=active, no_op=not active)
 
 	def run(self, state: PipelineState) -> PipelineState:
 		data = _array(state, self.name)
@@ -224,7 +224,7 @@ class MovementCorrectStage(Stage):
 	def contract_for(cls, params: Params) -> StageContract:
 		active = params.enabled and (params.y != 0 or params.x != 0)
 		return replace(
-			cls.contract, resamples_detector=active, mutates_input=active,
+			cls.contract, resamples_detector=active, mutates_input=active, no_op=not active,
 			required_pad=PadRequirement(fixed=Proj(
 				Y=int(np.ceil(abs(params.y))) if active else 0,
 				X=int(np.ceil(abs(params.x))) if active else 0,
@@ -300,7 +300,7 @@ class AffineSkewMovementStage(Stage):
 		if params.transition_to is None:
 			return replace(
 				cls.contract, resamples_detector=active, mutates_input=active,
-				required_pad=pad,
+				required_pad=pad, no_op=not active and params.pad_x == 0,
 			)
 		target = ProjOrder if params.transition_to == "projection" else SinoOrder
 		source = SinoOrder if target is ProjOrder else ProjOrder

@@ -55,7 +55,7 @@ gives one per candidate. Each `RunResult` has:
 | `parameters` | The swept parameter values chosen for this run (empty for a plain pipeline) |
 | `output_path` | Directory the slices were written to |
 | `resolved_recon` | The resolved `Recon` as a dict, with every `Recon` field filled in. `Recon.model_validate()` accepts it and its `to_yaml()` output reruns the same pipeline. Window settings are not part of it: pass the same `window_config` again to reproduce the run (its `metadata.streaming_dataset` records the plan that was used) |
-| `artifacts` | Run artifacts, including `output_files`, `center` (the centers used), `calibration_resolution` (which flat/dark source was used), `recon_run` (path of the run record), `window_results`, and shared-memory accounting (`measured_shared_memory_bytes`, `allocation_events`) |
+| `artifacts` | Run artifacts, including `output_files`, `center` (the centers used), `calibration_resolution` (which flat/dark source was used), `recon_run` (path of the run record), `window_results`, and shared-memory accounting (`measured_shared_memory_bytes`, `allocation_events`, and `shared_memory_check`, the bytes the pre-run `/dev/shm` check counted; see [Windowed streaming](windowed-streaming.md)) |
 
 `lftomo-run --json-output` prints the same fields as JSON.
 

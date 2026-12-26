@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 import uuid
@@ -130,8 +131,22 @@ class StageContract:
 	# registry tests can catch missing declarations. This describes the
 	# algorithm, including when a configured instance is disabled.
 	extent_sensitive_axes: tuple[str, ...] | None = None
+	# This configured instance returns its input unchanged: same values, dtype,
+	# layout, domain and window, no artifacts and no other effect. Validation
+	# and the plan keep it; execution skips it and spans form around it.
+	no_op: bool = False
 
 	def __post_init__(self):
+		if self.no_op and (
+			self.mutates_input or self.produces is not PRESERVE
+			or self.produces_domain not in (None, PRESERVE)
+			or self.produces_artifacts
+			or self.forks_pipeline or self.fused_transition
+			or self.resamples_detector or self.resources.requires_gpu
+			or type(self.required_pad) is not PadRequirement
+			or any(any(side.as_tuple()) for side in self.required_pad.resolve(None, None))
+		):
+			raise ValueError("a no_op contract cannot declare an effect or its own padding")
 		for name in ("required_window_axis", "preferred_window_axis"):
 			axis = getattr(self, name)
 			if axis is None:
@@ -398,6 +413,8 @@ def collect_bounded_work(
 
 	requests: dict[str, BoundedWorkRequest] = {}
 	for stage in stages:
+		if stage.contract.no_op:
+			continue
 		for request in stage.bounded_work_requests(input_spec):
 			previous = requests.get(request.artifact_key)
 			if previous is None:
@@ -756,6 +773,30 @@ def _allocation_changes(storage: StorageBackend | None, cursor: int | None):
 	) for event in events[cursor:])
 
 
+def _log_time(step: str, window: TomoWindow, statement: str) -> None:
+	"""Write one operator TIME line for work on ``window``, with the coordinator's RSS.
+
+	The line is for the operator only: a write that fails does not stop the run.
+	"""
+
+	import psutil
+	from lftomo.util.log import LOG, log
+
+	index = dict(zip(window.shape.names, window.index))
+	extent = " ".join(
+		f"{axis} {index[axis].start}:{index[axis].stop}" + (f":{index[axis].step}" if index[axis].step != 1 else "")
+		for axis in window.pos.as_dict()
+	)
+	# The Logger's STEP column holds 20 characters; a longer name is repeated whole.
+	named = f"{step} {extent}" if len(step) > 20 else extent
+	rss = psutil.Process().memory_info().rss / 2 ** 30
+	try:
+		# stderr, as the runner's other operator lines: stdout carries --json-output.
+		log.write(step, f"{named} {statement}; RSS {rss:.2f} GiB", LOG.TIME, out=sys.stderr)
+	except OSError:
+		pass
+
+
 class Pipeline:
 	"""Sequential Pipeline over an ordered list of Stages."""
 
@@ -828,6 +869,10 @@ class Pipeline:
 			segments = tuple(PlanSegment(
 				index, index + 1, ExecutionKind.SEQUENTIAL, (stage.name,),
 			) for index, stage in enumerate(self.stages))
+		# A segment may cover no-op Stages; only its other members run.
+		segments = tuple((segment, positions) for segment in segments if (positions := tuple(
+			index for index in range(segment.start, segment.stop) if not self.stages[index].contract.no_op
+		)))
 		from lftomo.pipeline.planning import ExecutionKind
 		if self.execution_observer is not None:
 			from lftomo.pipeline.dispatch import dispatch_for_stage
@@ -840,15 +885,15 @@ class Pipeline:
 				WorkerTimingAggregate,
 			)
 			run_id = uuid.uuid4().hex
-		for ordinal, segment in enumerate(segments):
-			segment_stages = self.stages[segment.start:segment.stop]
+		for ordinal, (segment, positions) in enumerate(segments):
+			segment_stages = tuple(self.stages[index] for index in positions)
 			if self.execution_observer is not None:
 				members = tuple(LogicalStageMember(
 					index=self.stage_indices[index],
 					stage_name=stage.name,
 					stage_type=f"{type(stage).__module__}.{type(stage).__qualname__}",
 					dispatch_kind=dispatch_for_stage(stage).kind,
-				) for index, stage in enumerate(segment_stages, start=segment.start))
+				) for index, stage in zip(positions, segment_stages))
 				span = ExecutionSpan(
 					run_id=run_id,
 					span_id=f"{run_id}:{ordinal}",
@@ -877,10 +922,10 @@ class Pipeline:
 				expected_domain = state.domain
 				stage_indices = {
 					id(stage): offset
-					for offset, stage in enumerate(segment_stages, start=segment.start)
+					for offset, stage in zip(positions, segment_stages)
 				}
 				if self.observer is not None:
-					for offset, stage in enumerate(segment_stages, start=segment.start):
+					for offset, stage in zip(positions, segment_stages):
 						self.observer("started", offset, stage, None, state.source_window)
 				member_samples: tuple[tuple[float, ...], ...] = ()
 
@@ -903,9 +948,7 @@ class Pipeline:
 								state.source_window,
 							)
 						),
-						timing_observer=(
-							capture_timings if self.execution_observer is not None else None
-						),
+						timing_observer=capture_timings,
 						checkpoint=self.checkpoint,
 						executor=executor,
 					)
@@ -931,7 +974,7 @@ class Pipeline:
 						))
 					raise
 				if self.observer is not None:
-					for offset, stage in enumerate(segment_stages, start=segment.start):
+					for offset, stage in zip(positions, segment_stages):
 						self.observer("completed", offset, stage, None, state.source_window)
 				for stage in segment_stages:
 					expected_layout = stage.contract.output_layout(expected_layout)
@@ -961,8 +1004,12 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
+				detail = ", ".join(
+					f"{stage.name} {sum(samples):.3f} s" for stage, samples in zip(segment_stages, member_samples)
+				) + " worker time"
+				_log_time(segment.kind.name, state.source_window, f"{wall_seconds:.3f} s; {detail}")
 				continue
-			for index, stage in enumerate(segment_stages, start=segment.start):
+			for index, stage in zip(positions, segment_stages):
 				input_layout = state.layout
 				input_domain = state.domain
 				if self.observer is not None:
@@ -1029,4 +1076,5 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
+				_log_time(stage.name, state.source_window, f"{wall_seconds:.3f} s")
 		return state

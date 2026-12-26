@@ -33,6 +33,7 @@ from lftomo.pipeline import (
 )
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import PipelinePlan, _artifact_keys
+from lftomo.pipeline.validation import _executed_names
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, TypedBuffer, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.shapes import DataRange, DataShape, Interval
@@ -575,7 +576,7 @@ def _stage_pipeline(
 			steps=tuple(replace(step, index=step.index - start) for step in plan.steps[start:stop]),
 			segments=tuple(replace(
 				segment, start=max(start, segment.start) - start, stop=min(stop, segment.stop) - start,
-				stage_names=segment.stage_names[max(start - segment.start, 0):min(stop, segment.stop) - segment.start],
+				stage_names=_executed_names(stages, max(start, segment.start) - start, min(stop, segment.stop) - start),
 			) for segment in plan.segments if segment.start < stop and start < segment.stop),
 			allocation_schedule=tuple(replace(event, stage_index=event.stage_index - start)
 				for event in plan.allocation_schedule if start <= event.stage_index < stop),

@@ -42,6 +42,7 @@ from lftomo.runner import (
 )
 from lftomo.util.window import TomoWindow
 from tests.pipeline.test_directional_streaming import directional_scan  # noqa: F401
+from tests.pipeline.test_execution_telemetry import _time_lines
 from tests.pipeline.test_streaming import _prefer_theta
 
 
@@ -293,6 +294,123 @@ def test_runner_executes_hdf5_to_tiff_and_resolves_relative_scan_path(
 	assert {index: stage.contract.required_pad.future_pad for index, stage in ran_stages.items()} == {
 		index: planned[index] for index in ran_stages
 	}
+
+
+@pytest.mark.system
+def test_windowed_run_logs_each_stage_once_per_window_and_each_window_completion(
+	tmp_path, monkeypatch, capsys,
+):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3}},
+		{"kind": "center", "algorithm": "manual", "params": {"value_px": 2}},
+		{"kind": "recon", "algorithm": "gridrec", "params": {"circle_mask": False}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]})
+
+	import tomopy
+
+	def reconstruct(data, *args, **kwargs):
+		kwargs["init_recon"][...] = np.repeat(np.asarray(data).mean(axis=0)[:, None, :], data.shape[2], axis=1)
+		return kwargs["init_recon"]
+
+	monkeypatch.setattr(tomopy, "recon", reconstruct)
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	lines = _time_lines(capsys.readouterr().err)
+	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		for name in names:
+			assert sum(name in f"{step} {statement}" for step, statement in window) == 1
+		completed = [statement for step, statement in window if step.startswith("window")]
+		assert [step for step, _statement in window if step.startswith("window")] == [f"window {done}/2"]
+		assert "elapsed" in completed[0] and "ETA" in completed[0]
+	assert len(lines) == 2 * (len(names) + 1)
+
+
+def test_windowed_run_without_an_engine_logs_each_stage_and_window_completion(tmp_path, capsys):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "phase", "algorithm": "negative_log"},
+	]})
+
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	lines = _time_lines(capsys.readouterr().err)
+	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		assert [step for step, _statement in window] == [*names, f"window {done}/2"]
+		assert "elapsed" in window[-1][1] and "ETA" in window[-1][1]
+	assert len(lines) == 2 * (len(names) + 1)
+
+
+def test_a_stage_that_changes_nothing_has_one_plan_line_and_no_time_lines(tmp_path, capsys):
+	from lftomo.pipeline import WindowConfig
+
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset("exchange/data", data=np.ones((3, 4, 4), dtype=np.float32))
+		handle.create_dataset("exchange/data_white", data=np.full((2, 4, 4), 2, dtype=np.float32))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, 4, 4), dtype=np.float32))
+	scan_path = tmp_path / "scan.yaml"
+	document = scan_document(str(data_path))
+	document["detector"]["rows"] = 4
+	write_yaml(scan_path, document)
+	pipeline_path = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline_path, {"pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": "projection", "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		{"kind": "filter", "algorithm": "zinger", "params": {"enabled": False}},
+		{"kind": "phase", "algorithm": "negative_log"},
+	]})
+
+	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+
+	err = capsys.readouterr().err
+	plans = [
+		fields[5].strip().strip('"') for fields in (line.split("|", 5) for line in err.splitlines())
+		if len(fields) == 6 and fields[0].strip() == "INFO" and fields[1].strip() == "Plan"
+	]
+	assert plans == ["run 0: 2:filter.zinger changes nothing as configured; it is not executed"]
+	lines = _time_lines(err)
+	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
+		window = [step for step, statement in lines if f" {rows} " in f" {statement}"]
+		assert window == ["read.hdf5_dxchange", "normalize.weighted", "phase.negative_log", f"window {done}/2"]
 
 
 @pytest.mark.system
@@ -616,6 +734,45 @@ def test_shared_memory_preflight_names_overlapping_windows_and_intermediates_on_
 	# Elsewhere, the same free /dev/shm space fits both candidates.
 	assert isinstance(preflight(_PAGANIN_SWEEP, elsewhere, planned[1])[1], ReachedManager)
 	assert isinstance(preflight(_PAGANIN_SWEEP, on_shm, planned[1])[1], MemoryError)
+
+
+@pytest.mark.system
+def test_run_report_records_the_bytes_the_shared_memory_check_counted(
+	tmp_path, monkeypatch, directional_scan,  # noqa: F811
+):
+	_skip_if_tmp_path_shares_dev_shm(tmp_path)
+	_prefer_theta(monkeypatch, PaganinFilterStage)
+	peaks, _room = _shm_preflight(monkeypatch)
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", {
+		"kind": "phase", "algorithm": "paganin", "params": {"slope": 1e-10},
+	})
+	shm = Path(tempfile.mkdtemp(prefix=f"lftomo-test-{tmp_path.name}-", dir="/dev/shm"))
+	reports = {}
+	try:
+		# The phase sweep publishes an intermediate for the row sweep.
+		for name, root in (("on_shm", shm / "intermediates"), ("elsewhere", tmp_path / "intermediates")):
+			peaks.clear()
+			cli_result = CliRunner().invoke(main, [
+				str(pipeline), str(directional_scan), "--output", str(tmp_path / name),
+				"--window-rows", "4", "--window-theta", "4", "--intermediate-root", str(root), "--json-output",
+			])
+			assert cli_result.exit_code == 0, cli_result.output
+			(result,) = json.loads(cli_result.stdout)
+			reports[name] = (result["artifacts"], peaks[0])
+	finally:
+		shutil.rmtree(shm, ignore_errors=True)
+
+	for name, (artifacts, peak) in reports.items():
+		check = artifacts["shared_memory_check"]
+		assert check.keys() == {"planned", "overlap", "intermediate", "total", "intermediate_on_shm"}
+		# The report holds the peak the check compared with free /dev/shm space, part by part.
+		assert check["total"] == check["planned"] + check["overlap"] + check["intermediate"] == peak
+		assert check["planned"] > 0
+		files = artifacts["intermediate_storage"]["estimated_peak_bytes"]
+		assert files > 0
+		assert check["intermediate_on_shm"] is (name == "on_shm")
+		assert check["intermediate"] == (files if name == "on_shm" else 0)
+	assert reports["on_shm"][0]["shared_memory_check"]["planned"] == reports["elsewhere"][0]["shared_memory_check"]["planned"]
 
 
 @pytest.mark.system

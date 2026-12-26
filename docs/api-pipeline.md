@@ -347,3 +347,35 @@ checks:
 
 Each failure mode raises a specific validation exception that includes the Stage
 index/name and contract field that failed.
+
+### Stages that change nothing
+
+A configured Stage whose `run()` returns its input unchanged sets
+`StageContract.no_op` in `contract_for`. Examples are a disabled
+`filter.zinger`, `phase.paganin_filter` or `phase.negative_log`, or skew at zero
+degrees. Validation
+checks such a Stage like any other, and the plan keeps its `PlanStep`. The step
+and `PipelinePlan.warnings` report that it "changes nothing as configured; it is
+planned but not executed". The runner writes one `INFO` line named `Plan` for
+each such Stage of each run while it plans, with the run and the Stage's index
+in the authored pipeline.
+
+Segments are planned as if the Stage were absent, and a segment may cover its
+position. Execution skips the Stage on every backend. It gets no Stage observer
+events, no execution-span membership, no `TIME` line and no worker pass.
+Span members keep their authored indices, and `member_start` and `member_stop`
+bound the members that ran.
+
+`no_op` is a promise about `run()`: the same buffer, values, dtype, layout,
+domain and window, and no artifacts. `StageContract` rejects it together with
+any declared effect: `mutates_input`, a layout or domain change,
+`produces_artifacts`, `forks_pipeline`, `fused_transition`,
+`resamples_detector`, `resources.requires_gpu`, or padding of its own (a
+non-zero `required_pad` or a `PadRequirement` subclass). A disabled
+`filter.bilateral` requests no context rows and is a no-op.
+
+Window planning is unchanged: a Stage that changes nothing still takes part
+through its `window_axes`, full-axis requirements and extent declarations, so
+windows and padding are those it would have if it ran. Where its window
+axis differs from its neighbours', the directional planner can still change
+streaming direction at it, as before, and materialize an intermediate there.
