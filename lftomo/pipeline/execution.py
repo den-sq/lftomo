@@ -347,6 +347,9 @@ def _stream_cuda_projections(
 	pending = [None, None]
 	with ExitStack() as leases:
 		raw = [leases.enter_context(allocator.cuda_workspace(planes, upload)).array() for _ in range(2)]
+		# A previous pool owner can still be writing either slot on compute.
+		# Order both first uploads here. Later batches wait in finish(slot).
+		upstream.wait_event(compute.record())
 		work = None if in_place else leases.enter_context(allocator.cuda_workspace(planes, dtype)).array()
 		down = [leases.enter_context(allocator.cuda_workspace(written, dtype)).array() for _ in range(2)]
 		# Page-locked slots, leased as the sinogram span leases its staging; CuPy's
