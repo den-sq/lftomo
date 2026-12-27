@@ -276,6 +276,9 @@ class _DeviceRows:
 	"""
 
 	def __init__(self, hosts, blocks, staging, transfers, compute, worker):
+		# The pool can return blocks whose previous owner still has writes
+		# queued on the allocating stream. Order the first fill as well as refills.
+		transfers.wait_event(compute.record())
 		self.hosts = hosts
 		self.blocks = blocks
 		self.staging = staging

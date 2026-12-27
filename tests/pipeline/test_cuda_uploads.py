@@ -7,7 +7,7 @@ import pytest
 
 from lftomo.pipeline import execution
 from lftomo.storage import StorageBackend
-from lftomo.util.shapes import ProjOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, YSlice
 from tests.fixtures.tier1 import projection_stack
 from tests.pipeline.test_stripe_chain_regression import _state
 
@@ -55,3 +55,24 @@ def test_cuda_projection_upload_waits_for_recycled_slots(monkeypatch):
 
 	assert len(set(used)) == 2 and set(used) <= recycled
 	np.testing.assert_array_equal(source, expected)
+
+
+def test_cuda_host_rows_wait_for_recycled_blocks():
+	cupy = pytest.importorskip("cupy")
+	hosts = projection_stack(size=32, n_projections=16)[:, :4].transpose(1, 0, 2)
+	shape = SinoOrder(2, *hosts.shape[1:])
+	compute = cupy.cuda.get_current_stream()
+	transfers = cupy.cuda.Stream(non_blocking=True)
+	with ExitStack() as leases, cupy.cuda.using_allocator(cupy.cuda.MemoryPool().malloc):
+		staging = [leases.enter_context(StorageBackend.cuda_host_workspace(
+			shape.extract(YSlice), hosts.dtype,
+		)).array() for _ in range(2)]
+		recycled = _queue_previous_writes(cupy, shape, 2)
+		blocks = [leases.enter_context(StorageBackend.cuda_workspace(shape, hosts.dtype)).array() for _ in range(2)]
+		assert {block.data.ptr for block in blocks} == recycled
+		worker = leases.enter_context(execution._staging_worker())
+		rows = execution._DeviceRows(hosts, blocks, staging, transfers, compute, worker)
+		rows.prefetch(len(hosts))
+		actual = np.stack([rows.take(index).get() for index in range(len(hosts))])
+
+	np.testing.assert_array_equal(actual, hosts)
