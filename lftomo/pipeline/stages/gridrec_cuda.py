@@ -63,9 +63,8 @@ class _PairReconstruction:
 		input_spec = stage._input(state)
 		self.request = stage.output_request(input_spec)
 		allocation, _, self.input_x, self.output_x = input_spec._geometry
-		data, input_y = stage._input_view(state, np.asarray(state.working_array), state.layout, self.input_x)
-		self.projections = state.working_array.shape.transposed_view(data, ProjOrder)
-		angles = stage._angles(state, self.projections.shape[0])
+		input_y = state.source_window.internal.axis_slice("Y")
+		angles = stage._angles(state, state.working_array.shape.Theta)
 		self.pad = pad = stage.params.lateral_pad
 		self.slices = allocation.Y
 		# The engine's rotation centers are in padded columns; float64 keeps each shifted center exact.
@@ -241,8 +240,10 @@ class GridrecCudaStage(GridrecStage):
 			# Staging tasks, then pending copies, finish before their pinned and device leases end.
 			leases.callback(transfers.synchronize)
 			leases.callback(worker.shutdown)
+			data, _ = self._input_view(state, np.asarray(state.working_array), state.layout, pairs.input_x)
+			projections = state.working_array.shape.transposed_view(data, ProjOrder)
 			for start in range(0, pairs.slices, 2):
 				band = pairs.band(min(2, pairs.slices - start))
-				band.set(np.ascontiguousarray(pairs.projections[:, start:start + band.shape[1]], dtype=np.float32))
+				band.set(np.ascontiguousarray(projections[:, start:start + band.shape[1]], dtype=np.float32))
 				pairs.reconstruct(start, band)
 			return pairs.finish(state)

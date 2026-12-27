@@ -107,8 +107,7 @@ class ManualCenterStage(Stage):
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
 			raise TypeError("center.manual currently requires the NumPy backend")
-		data = np.asarray(state.working_array)
-		if data.ndim != 3:
+		if state.layout is None or len(state.layout.names) != 3:
 			raise ValueError("center.manual expects a three-dimensional tomography array")
 		if self.params.tilt == 0:
 			return _store_center(state, self.params.value_px)
