@@ -152,3 +152,77 @@ def test_gridrec_rejects_missing_or_wrong_length_center(monkeypatch):
 	state.artifacts["center"] = [2.0]
 	with pytest.raises(ValueError, match="one value for each of 2 slices"):
 		stage.run(state)
+
+
+def _reconstruct(sinograms, layout, algorithm, **params):
+	"""Run one recon Stage on (slices, views, columns) sinograms supplied in ``layout``."""
+	from lftomo.pipeline.core import Backend
+
+	config = StageConfig(kind="recon", algorithm=algorithm, params={"circle_mask": False, **params})
+	data = sinograms if layout is SinoOrder else np.ascontiguousarray(sinograms.transpose(1, 0, 2))
+	state = _state(data, config, layout=layout)
+	pipeline = Pipeline([create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+		initial_layout=layout)
+	return np.asarray(pipeline.run(state).working_array), state.dataset.angles, pipeline.plan
+
+
+def _padded_reference(algorithm, sinograms, angles, centers, pad, legacy_gain=True):
+	"""Reconstruct edge-padded sinograms over their whole padded frame and keep its middle, the unpadded frame."""
+	width = sinograms.shape[2]
+	padded = np.pad(sinograms, ((0, 0), (0, 0), (pad, pad)), mode="edge")
+	centers = np.broadcast_to(np.asarray(centers, np.float64) + pad, (len(sinograms),))
+	if algorithm == "gridrec":
+		import tomopy
+
+		full = tomopy.recon(padded, angles, center=centers, sinogram_order=True, algorithm="gridrec",
+			filter_name="shepp", ncore=1)
+	return full[:, pad:pad + width, pad:pad + width]
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_gridrec_lateral_pad_keeps_the_middle_of_the_padded_frame(layout):
+	pytest.importorskip("tomopy")
+	pad, centers = 17, [31.25, 31.5, 30.75]
+	src = np.random.default_rng(36).normal(size=(3, 40, 63)).astype(np.float32)
+	out, angles, _ = _reconstruct(src, layout, "gridrec", center=centers, ncore=1, lateral_pad=pad)
+	np.testing.assert_array_equal(out, _padded_reference("gridrec", src, angles, centers, pad))
+
+
+@pytest.mark.parametrize("algorithm", ["gridrec"])
+@pytest.mark.parametrize("edge_buffers, columns, grid, limit", [
+	({}, 63, 64, 32),
+	# The bound applies to the columns left after edge_buffer_input removes the edge buffers.
+	({"edge_buffer_left": 15, "edge_buffer_right": 16, "edge_buffer_input": True}, 32, 32, 16),
+])
+def test_gridrec_lateral_pad_may_at_most_double_the_fourier_grid(algorithm, edge_buffers, columns, grid, limit):
+	shape = ProjOrder(Theta=24, Y=1, X=63)
+	window = TomoWindow.from_bounds(shape, dtype=np.float32)
+
+	def geometry(pad):
+		config = StageConfig(kind="recon", algorithm=algorithm,
+			params={"center": 31.5, "lateral_pad": pad, **edge_buffers})
+		return create_stage(config).output_geometry(shape, window)
+
+	allocation, output, _, _ = geometry(limit)
+	assert allocation.X == output.X == columns
+	with pytest.raises(ValueError, match=f"lateral_pad {limit + 1} more than doubles the {grid}-point Fourier "
+			f"grid of {columns} reconstructed columns; use at most {limit}"):
+		geometry(limit + 1)
+
+
+@pytest.mark.parametrize("algorithm", [
+	pytest.param("gridrec", marks=pytest.mark.system),
+])
+@pytest.mark.parametrize("edge_buffer_input", [False, True])
+def test_gridrec_lateral_pad_with_edge_buffers_and_output_width(algorithm, edge_buffer_input):
+	if algorithm == "gridrec":
+		pytest.importorskip("tomopy")
+	pad, left, right, kept, centers = 12, 2, 5, 41, [28.25, 28., 27.75]
+	src = np.random.default_rng(38).normal(size=(3, 40, 63)).astype(np.float32)
+	out, angles, _ = _reconstruct(src, ProjOrder, algorithm, center=centers, ncore=1, lateral_pad=pad,
+		edge_buffer_left=left, edge_buffer_right=right, edge_buffer_input=edge_buffer_input, output_width=kept)
+	reconstructed = src[..., left:63 - right] if edge_buffer_input else src
+	start = (0 if edge_buffer_input else left) + (63 - left - right - kept) // 2
+	expected = _padded_reference(algorithm, reconstructed, angles, centers, pad)[..., start:start + kept]
+	np.testing.assert_array_equal(out, expected)

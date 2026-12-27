@@ -207,6 +207,11 @@ and an allocation, alias and retirement schedule. `shared_memory_peak_bytes`
 counts the physical allocations in that schedule. Retired segments remain
 allocated until run-context shutdown. Worker-private memory, numerical library
 temporaries and device memory are outside this estimate.
+Each step's `materializations` list the full-volume copies the planner
+recognizes: layout conversions, TomoPy's copy of projection-order input and a
+Stage's padded sinograms for TomoPy. The last two are outside the schedule and
+carry their size in `bytes`. TomoPy's copy of a sinogram-order view that is not
+contiguous, such as columns trimmed by `edge_buffer_input`, is not listed.
 
 Bounded segment and composite scratch is declared by `Stage.bounded_work_requests` and
 resolved by `collect_bounded_work` before allocation. Per-worker requests
