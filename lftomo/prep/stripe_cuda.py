@@ -1,4 +1,4 @@
-"""Vo kernels for a leased detector row and its shared device work planes.
+"""Stripe kernels for a leased detector row and its shared device work planes.
 
 The large-stripe and sorting passes sort every column of the sinogram by value and filter the sorted values
 along each row with a median. A column of at most ``_BLOCK_SORT_ROWS`` values is sorted inside one thread
@@ -25,6 +25,15 @@ def _row_transients(rows: int, columns: int) -> int:
 	if rows <= _BLOCK_SORT_ROWS:
 		return 4
 	return 6 if _key_bits(rows, columns) is not None else 12
+
+
+def _fw_filter(sino, level, wname, sigma, _zero_pad):
+	"""Present a single leased row as (Theta, Y, X) without another copy or extra angle padding."""
+	from gridrec_gpu.prep import fw
+
+	# The Stage accepts only symmetric wavelet extension here. The engine's
+	# pad option would independently add zero angles before the transform.
+	fw(sino[:, None, :], wname=wname, sigma=sigma, level=level, pad=False, backend="cuda")
 
 
 def _remove_dead_array(sino, snr, size, *, work):

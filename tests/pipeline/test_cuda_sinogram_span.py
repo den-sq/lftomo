@@ -1,4 +1,4 @@
-"""CUDA Vo chains on device row blocks and their fusion with CUDA Gridrec."""
+"""CUDA stripe chains on device row blocks and their fusion with CUDA Gridrec."""
 
 import gc
 import threading
@@ -120,6 +120,51 @@ def test_cuda_gridrec_joins_the_vo_span_through_a_manual_center(vo, recon, expec
 	assert segments == expected
 	# The runner starts its reconstruction phase where the span holding the reconstruction starts.
 	assert _fused_reconstruction_start(stages, 4) == next(start for _kind, start, stop in segments if start <= 4 < stop)
+
+
+def _fw(device, **params):
+	return create_stage(StageConfig(kind="stripe", algorithm="fw", params={
+		"device": device, "wname": "sym20", "sigma": 2, **params,
+	}))
+
+
+def test_cuda_fw_begins_a_device_span_after_cpu_stripes():
+	*_, center, gridrec = _stages()
+	stages = [_fw("cpu"), _fw("cuda", theta_mirror=True), center, gridrec]
+	assert _segments(stages) == [
+		(ExecutionKind.BOUNDED_SINOGRAM, 0, 1), (ExecutionKind.CUDA_SINOGRAM, 1, 4),
+	]
+	assert _fused_reconstruction_start(stages, 3) == 1
+
+
+def test_cuda_fw_rejects_zero_extension():
+	with pytest.raises(ValueError, match="zero_pad"):
+		_fw("cuda", zero_pad=True)
+
+
+def test_cuda_fw_rejects_silent_float64_downcast():
+	from lftomo.pipeline import BufferSpec
+
+	with pytest.raises(TypeError, match="float32"):
+		_fw("cuda").bounded_work_requests(BufferSpec(SinoOrder(1, 49, 32), np.float64))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("mirror", [False, True])
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_fw_matches_engine_with_explicit_extension_and_original_level(layout, mirror):
+	cp = pytest.importorskip("cupy")
+	prep = pytest.importorskip("gridrec_gpu.prep")
+	# The original 49 angles give level 6. Resolving after mirroring would give 7.
+	rows = _sinograms(theta=49)
+	expected = []
+	for row in rows:
+		canvas = cp.asarray(np.concatenate((row, row[::-1])) if mirror else row.copy())
+		prep.fw(canvas[:, None, :], wname="sym20", sigma=4 if mirror else 2, level=6, pad=False)
+		expected.append(canvas[:len(row)].get())
+	actual, _ = _run([_fw("cuda", theta_mirror=mirror)], _state(rows, layout), layout)
+	result = np.asarray(actual.working_array)
+	np.testing.assert_array_equal(result if layout is SinoOrder else result.swapaxes(0, 1), expected)
 
 
 def _forced_blocks(monkeypatch, block_rows):
