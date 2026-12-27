@@ -129,7 +129,7 @@ run 0 [f6623d9703a3767a]: /path/to/recon
 ```
 
 While it runs, it writes `TIME` lines to stderr: one for each Stage in each
-window, one for each fused span of Stages (bounded sinogram), naming its
+window, one for each fused span of Stages (bounded sinogram or CUDA), naming its
 Stages, and one when each window completes, with an estimate of the time left
 for the remaining windows of the current pass. Each line gives the window, the
 elapsed seconds, and the process's resident memory (RSS). A read that takes
@@ -145,6 +145,13 @@ TIME  |normalize.weighted  |00:00:02.716146|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2
 TIME  |BOUNDED_SINOGRAM    |00:00:02.742220|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 0.021 s; stripe.vo_sort 0.021 s worker time; RSS 0.16 GiB"
 TIME  |window 1/2          |00:00:02.769556|0007.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s; RSS 0.16 GiB"
 ```
+
+A CUDA span's line ends with each Stage's GPU time, `GPU <stage> <seconds> s, …`:
+CUDA events around the Stage's work on each batch of projections or row,
+summed. The spans of two windows launch on the same stream, so when one window's
+span runs while another's does, each pair of events also holds the other span's
+kernels; the line then says `(shared with another window's span)`. The first
+window's projection span and the last window's sinogram span run alone.
 
 A Stage that [changes nothing](api-pipeline.md#stages-that-change-nothing) as
 configured, such as one with `enabled: false`, is not run and has no `TIME`

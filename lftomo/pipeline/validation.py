@@ -108,13 +108,36 @@ def _cuda_sinogram_kernel(stage: Stage) -> bool:
 
 
 def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
-	"""Span of consecutive CUDA Vo Stages, skipping no-op Stages."""
+	"""Exclusive stop of the ``CUDA_SINOGRAM`` span starting at ``index``, if one starts there.
+
+	Consecutive CUDA stripe Stages form the span. A following ``recon.gridrec_cuda``
+	joins it and reconstructs from the device rows; manual centers between them
+	only supply the center artifact, and no-op Stages do not run, so neither
+	breaks it.
+	"""
+	from lftomo.pipeline.stages.center import ManualCenterStage
+	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
+
 	if not _cuda_sinogram_kernel(stages[index]):
 		return None
 	stop = index + 1
 	while (following := _executed(stages, stop)) < len(stages) and _cuda_sinogram_kernel(stages[following]):
 		stop = following + 1
-	return stop
+	tail = _executed(stages, stop)
+	while tail < len(stages) and type(stages[tail]) is ManualCenterStage:
+		tail = _executed(stages, tail + 1)
+	return tail + 1 if tail < len(stages) and type(stages[tail]) is GridrecCudaStage else stop
+
+
+def _fused_reconstruction_start(stages: Sequence[Stage], index: int) -> int:
+	"""First Stage of the ``CUDA_SINOGRAM`` span that reconstructs at ``index``, else ``index``."""
+	position = 0
+	while position < index:
+		stop = _cuda_sinogram_stop(stages, position)
+		if stop is not None and stop > index:
+			return position
+		position = position + 1 if stop is None else stop
+	return index
 
 
 def _has_path(obj: Any, dotted_path: str) -> bool:

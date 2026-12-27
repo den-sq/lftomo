@@ -64,7 +64,7 @@ from lftomo.pipeline.planning import (
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.pipeline.validation import _declarations
+from lftomo.pipeline.validation import _declarations, _fused_reconstruction_start
 from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
@@ -478,12 +478,12 @@ def _center_prepass_stop(stages: list[Stage]) -> int | None:
 	), default=None)
 
 
-def _window_phases(stages: list[Stage]) -> tuple[int, int | None]:
-	"""Where a window's writers and its reconstruction phase start.
+def _window_phases(stages: list[Stage]) -> tuple[int, int | None, bool]:
+	"""Where a window's writers and reconstruction phase start, and if the phase is fused.
 
 	Writers start at the first ``write.`` Stage. The reconstruction phase, which
 	a final-sweep window runs in a thread, starts at the first ``recon.`` Stage
-	before them.
+	before them, or earlier at a CUDA span that ends in it.
 	"""
 
 	writer_start = next((
@@ -493,7 +493,11 @@ def _window_phases(stages: list[Stage]) -> tuple[int, int | None]:
 		index for index, stage in enumerate(stages[:writer_start])
 		if stage.name.startswith("recon.")
 	), None)
-	return writer_start, reconstruction_start
+	if reconstruction_start is None:
+		return writer_start, None, False
+	# A device span that ends in the reconstruction runs with it.
+	span_start = _fused_reconstruction_start(stages[:writer_start], reconstruction_start)
+	return writer_start, span_start, span_start < reconstruction_start
 
 
 def _detached_artifact(value: Any) -> Any:
@@ -592,7 +596,9 @@ def _run_streaming_pipeline(
 	if reserve is not None:
 		for event in buffer_plan.allocation_schedule:
 			reserve(event.role, event.bytes)
-	pending = None
+	# Windows whose reconstruction thread has started, oldest first: at most one
+	# still writing and one reconstructing.
+	pending = []
 	# Keep the next window and any file advice local to this sweep. The
 	# reader can be reused by another run, including one with another axis.
 	row_reader = None
@@ -648,29 +654,32 @@ def _run_streaming_pipeline(
 		})
 		aggregated.update(window_artifacts)
 		_retire_window_state(state, carried)
-
 		done, total = len(window_records), len(dataset.frange)
 		elapsed = time.perf_counter() - started
 		_log_time(f"window {done}/{total}", window,
 			f"done; {elapsed:.1f} s elapsed, ETA {elapsed * (total - done) / done:.1f} s")
 
-	def settle_pending():
-		# The pending window's reconstruction stays allocated until its slices
-		# are written; the next reconstruction may reuse it only afterwards.
+	def settle_pending(*, writing=False):
+		# Finish started windows in order. A window's reconstruction stays
+		# allocated until its slices are written; a later reconstruction may
+		# reuse it only afterwards. With ``writing``, the newest window may keep
+		# writing if it writes after its reconstruction (``reconstructed``):
+		# wait only for that reconstruction, so the next one can start.
 		# planning._overlapped_streaming_peak replays this retirement order
 		# for the shared-memory check; change both together.
-		nonlocal pending
-		if pending is None:
-			return
-		thread, outcome, window, center_artifacts = pending
-		pending = None
-		thread.join()
-		if "error" in outcome:
-			raise outcome["error"]
-		finish_window(outcome["state"], window, center_artifacts)
+		while pending:
+			thread, outcome, reconstructed, window, center_artifacts = pending[0]
+			if writing and len(pending) == 1 and reconstructed is not None:
+				reconstructed.wait()
+				if "error" not in outcome:
+					return
+			pending.pop(0)
+			thread.join()
+			if "error" in outcome:
+				raise outcome["error"]
+			finish_window(outcome["state"], window, center_artifacts)
 
 	def run_window(window, following):
-		nonlocal pending
 		def initial_state(artifacts):
 			state = PipelineState(
 				np.empty((0,), dtype=np.float32), run_scan, concrete,
@@ -741,7 +750,7 @@ def _run_streaming_pipeline(
 				else stage
 				for stage in window_stages
 			]
-		writer_start, reconstruction_start = _window_phases(window_stages)
+		writer_start, reconstruction_start, fused = _window_phases(window_stages)
 		compute_stages = window_stages[:writer_start]
 		writer_stages = window_stages[writer_start:]
 		writer = Pipeline(
@@ -783,7 +792,7 @@ def _run_streaming_pipeline(
 			state = prefix.run(state)
 			take_kept_rows(state)
 			carry(state)
-			settle_pending()
+			settle_pending(writing=True)
 			reconstruction = _planned_pipeline(
 				compute_stages[reconstruction_start:], run_scan, backend,
 				state.artifacts, stage_observer, concrete,
@@ -795,18 +804,36 @@ def _run_streaming_pipeline(
 			if publish_window is None:
 				# Reconstruct and write this window while the next one gathers and
 				# filters its sinograms. The next reconstruction waits for both, so
-				# at most one extra sinogram window is live.
+				# at most one extra sinogram window is live. A fused span leaves the
+				# next window only its gather, so its write overlaps the next
+				# window's span instead: the next reconstruction waits only for
+				# this one, which keeps one more reconstruction window live, and
+				# windows are still written one at a time, in order.
 				outcome = {}
+				reconstructed = threading.Event() if fused else None
+				previous = pending[-1] if pending else None
 
-				def finish(state=state, outcome=outcome):
+				def finish(state=state, outcome=outcome, reconstructed=reconstructed, previous=previous):
 					try:
-						outcome["state"] = write(reconstruction.run(state))
+						state = reconstruction.run(state)
+						if reconstructed is not None:
+							reconstructed.set()
+						if previous is not None:
+							previous[0].join()
+							if "error" in previous[1]:
+								# The runner raises the earlier window's error first.
+								outcome["error"] = previous[1]["error"]
+								return
+						outcome["state"] = write(state)
 					except BaseException as error:
 						outcome["error"] = error
+					finally:
+						if reconstructed is not None:
+							reconstructed.set()
 
 				thread = threading.Thread(target=finish, name="lftomo-reconstruct", daemon=True)
 				thread.start()
-				pending = (thread, outcome, window, center_artifacts)
+				pending.append((thread, outcome, reconstructed, window, center_artifacts))
 				return
 			state = reconstruction.run(state)
 		finish_window(write(state), window, center_artifacts)
@@ -817,8 +844,8 @@ def _run_streaming_pipeline(
 		settle_pending()
 	except BaseException:
 		# Never leave a writer thread using buffers the caller is about to release.
-		if pending is not None:
-			pending[0].join()
+		for thread, *_ in pending:
+			thread.join()
 		raise
 	finally:
 		if row_reader is not None:
@@ -1019,16 +1046,16 @@ def _check_shared_memory(
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
 	The manager keeps every shared segment until the run ends, so the peak is
-	the replay of all sweeps, plus what overlapping windows of the final sweep
-	keep live. A custom executor's whole selection has no center prepass and
-	no overlap. Intermediate files on the same tmpfs also remain until the run
+	the replay of all sweeps, plus the final sweep's overlapping windows.
+	A custom executor's whole selection has no center prepass and no
+	overlap. Intermediate files on the same tmpfs also remain until the run
 	ends, as do the ``retained_bytes`` of earlier candidates. Return the
 	intermediate bytes retained on it after this run, and the bytes counted
 	for the run report's ``shared_memory_check``.
 	"""
 
 	sweeps = []
-	for segment, plan in zip(segments, buffer_plans, strict=True):
+	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
 		pipeline = stages[segment.start:segment.stop]
 		stop = None if whole_selection else _center_prepass_stop(pipeline)
 		count = len(segment.dataset.frange)
@@ -1037,10 +1064,12 @@ def _check_shared_memory(
 			declarations = _window_artifacts(plan, pipeline, segment.dataset, scan, initial_artifacts)
 		sweeps.append(_window_runs(plan, count, stop, declarations))
 	planned = _replay_sweeps(buffer_plans, sweeps)
-	_writer_start, phase_start = _window_phases(stages[segments[-1].start:segments[-1].stop])
-	overlap = 0 if whole_selection or phase_start is None else max(0, _overlapped_streaming_peak(
-		buffer_plans, sweeps, phase=phase_start,
-	) - planned)
+	_writer_start, phase_start, fused = _window_phases(stages[segments[-1].start:segments[-1].stop])
+	overlap = 0 if whole_selection or phase_start is None else max(
+		0, _overlapped_streaming_peak(
+			buffer_plans, sweeps, phase=(phase_start, fused),
+		) - planned,
+	)
 	intermediate = 0
 	on_shm = False
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)

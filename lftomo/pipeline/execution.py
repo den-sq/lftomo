@@ -428,16 +428,22 @@ def run_cuda_sinogram_segment(
 ) -> PipelineState:
 	"""Run a CUDA Vo chain on device-resident row blocks.
 
-	Each row is uploaded once. All Vo Stages run on that device row before download.
+	Rows are uploaded once, ahead of their kernels, and each Vo Stage runs on
+	the device row. Without a reconstruction the corrected rows return to the
+	host. A planned ``recon.gridrec_cuda`` at the end reconstructs each slice
+	pair from the device rows instead, so only reconstructed planes return;
+	manual centers between them run first, as they read no rows.
 	"""
 	if not state.backend.supports_gpu or state.backend.name != "numpy":
 		raise TypeError("CUDA sinogram execution requires a GPU-capable NumPy backend")
 	import cupy
 
+	from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage, _PairReconstruction
 	from lftomo.prep.stripe_cuda import _row_transients
 
 	stage = stages[0]
 	allocator = state.storage if state.storage is not None else StorageBackend
+	reconstruction = stages[-1] if isinstance(stages[-1], GridrecCudaStage) else None
 	kernels = tuple(member for member in stages if callable(getattr(member, "run_sinogram", None)))
 	positions = {id(member): position for position, member in enumerate(stages)}
 	timer = _MemberTimes(len(stages))
@@ -460,9 +466,24 @@ def run_cuda_sinogram_segment(
 			leases.callback(uploads.shutdown)
 			leases.callback(worker.shutdown)
 			reserved = _row_transients(row.Theta, row.X) * row.nbytes(row_spec.dtype)
+			if reconstruction is not None:
+				for stage in stages[len(kernels):-1]:
+					state = stage.run(state)
+				stage = reconstruction
+				pairs = _PairReconstruction(reconstruction, state, leases, transfers, worker)
+				reserved = max(reserved, pairs.device_bytes())
+				# Gridrec's input window within the Vo rows, located as the projection span locates its planes.
+				inputs = reconstruction._input_window(state.source_window)
+				held = inputs.rescope(pos=inputs.pos - corrected.pos)
+				if inputs.interval("Y") != corrected.interval("Y") or len(rows) != corrected.shape.Y:
+					raise ValueError("fused CUDA Gridrec requires the Vo rows to be its input rows")
+				input_x = held.axis_slice("X")
+				if input_x.start < 0 or input_x.stop > corrected.shape.X:
+					raise ValueError("fused CUDA Gridrec requires its input columns within the Vo rows")
+				stage = stages[0]
 			block_rows, blocks = _device_block_rows(
 				_device_budget(), row.nbytes(row_spec.dtype), max(1, len(rows)), reserved,
-				together=1,
+				together=1 if reconstruction is None else 2,
 			)
 			device_rows = _DeviceRows(
 				[host for host, _ in rows],
@@ -472,7 +493,7 @@ def run_cuda_sinogram_segment(
 				[leases.enter_context(allocator.cuda_host_workspace(row, row_spec.dtype)).array() for _ in range(2)],
 				transfers, compute, uploads,
 			)
-			downloads = _PinnedDownloads([
+			downloads = None if reconstruction is not None else _PinnedDownloads([
 				leases.enter_context(allocator.cuda_host_workspace(row, row_spec.dtype)).array() for _ in range(2)
 			], transfers, compute, worker)
 			# Staging tasks, then pending copies, finish before their pinned and device leases end.
@@ -480,9 +501,11 @@ def run_cuda_sinogram_segment(
 			leases.callback(uploads.shutdown)
 			leases.callback(worker.shutdown)
 			# Page-locked staging is outside managed storage and its ledger, so the plan reports it.
-			pinned = sum(slot.nbytes for slot in (*device_rows.staging, *downloads.staging))
+			returned = downloads if reconstruction is None else pairs.downloads
+			pinned = sum(slot.nbytes for slot in (*device_rows.staging, *returned.staging))
 			log.write(stage.name, f"CUDA sinogram span: {len(rows)} rows in {blocks} device block(s) of "
-				f"{block_rows} rows, {pinned / 2**30:.2f} GiB page-locked staging",
+				f"{block_rows} rows, {pinned / 2**30:.2f} GiB page-locked staging"
+				f"{', reconstructed on device' if reconstruction is not None else ''}",
 				log_level=LOG.INFO)
 
 			def correct(index):
@@ -498,12 +521,32 @@ def run_cuda_sinogram_segment(
 				return device
 
 			device_rows.prefetch(2)
-			for index, (host, _row_state) in enumerate(rows):
-				downloads.put(correct(index), host)
-				device_rows.release(index)
-				device_rows.prefetch(2)
-			downloads.drain()
-			downloaded = downloads.nbytes
+			if reconstruction is None:
+				for index, (host, _row_state) in enumerate(rows):
+					downloads.put(correct(index), host)
+					device_rows.release(index)
+					device_rows.prefetch(2)
+				downloads.drain()
+				downloaded = downloads.nbytes
+			else:
+				for start in range(0, pairs.slices, 2):
+					count = min(2, pairs.slices - start)
+					for index in range(start, start + count):
+						correct(index)
+						device_rows.prefetch()
+					stage = reconstruction
+					band = pairs.band(count)
+
+					def gather(band=band, start=start, count=count):
+						for slot in range(count):
+							band[:, slot] = device_rows.row(start + slot)[:, input_x]
+							device_rows.release(start + slot)
+						pairs.reconstruct(start, band)
+
+					timer.time(len(stages) - 1, gather)
+					device_rows.prefetch(2)
+				state = pairs.finish(state)
+				downloaded = pairs.downloads.nbytes
 			uploaded = device_rows.nbytes
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)

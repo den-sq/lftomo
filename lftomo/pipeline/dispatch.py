@@ -80,7 +80,7 @@ _PROCESS_IO = {"read.tiff_stack": "_read_tiff_share", "write.tiff_slices": "writ
 _ENGINE = {
 	"center.entropy_local", "center.pc", "center.vo",
 	"recon.bp_cuda", "recon.cgls_cuda", "recon.em_cuda", "recon.fbp_cuda",
-	"recon.fp_cuda", "recon.gridrec", "recon.sart_cuda", "recon.sirt_cuda",
+	"recon.fp_cuda", "recon.gridrec", "recon.gridrec_cuda", "recon.sart_cuda", "recon.sirt_cuda",
 	"stripe.all_of_the_stripe", "super_resolve.drht", "super_resolve.ldm",
 }
 _SERIAL = {"center.manual", "evaluate.metrics", "skew_correct.cv2_affine"}

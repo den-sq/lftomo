@@ -21,6 +21,7 @@ from lftomo.pipeline.stages import (
 	BeamBasisFitNormalizeStage,
 	BeamTrackingNormalizeStage,
 	DRHTStage,
+	GridrecCudaStage,
 	GridrecStage,
 	HelicalIndexRemapStage,
 	LayoutConvertStage,
@@ -317,7 +318,7 @@ def test_reconstruction_crop_keeps_full_physical_allocation_in_plan():
 	assert recon_event.bytes == 2 * 4 * 4 * np.dtype(np.float32).itemsize
 
 
-@pytest.mark.parametrize("stage_type", [GridrecStage])
+@pytest.mark.parametrize("stage_type", [GridrecStage, GridrecCudaStage])
 def test_planning_rejects_a_lateral_pad_that_more_than_doubles_the_fourier_grid(stage_type):
 	scan = _scan(columns=20)
 	dataset = resolve_streaming_plan([], scan)
@@ -363,6 +364,8 @@ def test_plan_sizes_the_padded_sinograms_cpu_gridrec_copies(order, pad):
 		assert copy.kind is MaterializationKind.TOMOPY_BOUNDARY
 		assert copy.hidden is not bool(pad)
 		assert copy.bytes == 3 * 10 * (17 + 2 * pad) * np.dtype(np.float32).itemsize
+	# The CUDA engine pads as it reads one slice pair and makes no full copy.
+	assert recon_copies(GridrecCudaStage, **trimmed) == ()
 
 
 def test_engine_alias_is_refused_when_normalized_capacity_is_too_small():

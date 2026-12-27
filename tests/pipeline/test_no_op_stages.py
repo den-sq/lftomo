@@ -27,6 +27,7 @@ from lftomo.pipeline import (
 from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage, create_stage
 from lftomo.pipeline.stages.phase import PaganinPadRequirement
 from lftomo.pipeline.telemetry import ExecutionSpanPhase
+from lftomo.pipeline.validation import _fused_reconstruction_start
 from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry
@@ -333,6 +334,17 @@ def test_a_pipeline_of_stages_that_change_nothing_runs_nothing():
 	assert events == observed == []
 
 
+def _vo_chain(*inserted):
+	"""CUDA Vo Stages, a manual center and CUDA Gridrec, with Stages inserted at the given positions."""
+
+	from tests.pipeline.test_cuda_sinogram_span import _stages
+
+	stages = _stages()
+	for position, stage in sorted(inserted, key=lambda item: -item[0]):
+		stages.insert(position, stage)
+	return stages
+
+
 def _zero_movement():
 	return _stage("geometry", "movement", y=0, x=0)
 
@@ -359,6 +371,12 @@ _CHAINS = {
 		_stage("stripe", "vo_sort"), _zero_movement(), _disabled_beta_scale(), _stage("stripe", "vo_large"),
 		_zero_movement(), _stage("stripe", "fw"),
 	], DataDomain.ATTENUATION),
+	"cuda-sinogram": (lambda: _vo_chain(
+		(1, _zero_movement()), (3, _disabled_beta_scale()), (4, _zero_movement()),
+	), DataDomain.ATTENUATION),
+	"cuda-sinogram-before-gridrec": (lambda: _vo_chain(
+		(4, _zero_movement()), (4, NegativeLogStage(enabled=False)), (4, _disabled_beta_scale()),
+	), DataDomain.ATTENUATION),
 }
 
 
@@ -386,6 +404,11 @@ def test_a_plan_is_the_plan_without_the_stages_that_change_nothing(chain, domain
 	assert [(item.start, item.stop, item.kind, item.stage_names) for item in actual.segments] == [
 		(kept[item.start], kept[item.stop - 1] + 1, item.kind, item.stage_names) for item in without.segments
 	]
+	reconstruction = next((index for index, stage in enumerate(stages) if stage.name.startswith("recon.")), None)
+	if reconstruction is not None:
+		assert _fused_reconstruction_start(stages, reconstruction) == kept[
+			_fused_reconstruction_start([stages[index] for index in kept], kept.index(reconstruction))
+		]
 
 
 def _write_yaml(path: Path, value):
