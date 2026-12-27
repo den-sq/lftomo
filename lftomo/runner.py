@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from copy import copy, deepcopy
 import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import threading
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 import click
 import h5py
@@ -111,10 +111,100 @@ class CalibrationResolution:
 		}
 
 
-def _output_metadata_root(output_path: Path) -> Path:
+def _output_metadata_root(output_path: Path | None) -> Path:
 	"""Place run metadata beside volume files or inside output directories."""
 
+	if output_path is None:
+		return Path.cwd()
 	return output_path.parent if output_path.suffix.lower() in {".h5", ".hdf5", ".npy"} else output_path
+
+
+@contextmanager
+def _preserve_logdir():
+	"""Leave the enclosing application's shared logger pointing at its own files."""
+
+	# Logger exposes only a setter. Read the existing directory once, including
+	# the relative default, so the caller's destination survives failed runs too.
+	previous = log._Logger__logs["general"][0].parent
+	try:
+		yield
+	finally:
+		log.set_logdir(previous)
+
+
+@contextmanager
+def _record_run(run, output_path: Path | None, initial_artifacts: dict, json_output: Path | None):
+	"""Append the same durable line to the run record and optional sweep destination."""
+
+	root = _output_metadata_root(output_path)
+	log.set_logdir(root)
+	manifest = root / "recon_run.yaml" if output_path is not None else None
+	if output_path is not None and json_output in (output_path, manifest, root / "bac_qc.json"):
+		raise ValueError(f"The JSON Lines destination conflicts with a run output: {json_output}")
+	with ExitStack() as stack:
+		streams = []
+		path = root / "recon_run.jsonl"
+		if output_path is None or path.exists():
+			path = root / f"recon_run-{uuid4().hex}.jsonl"
+		if json_output is not None and json_output != path:
+			json_output.parent.mkdir(parents=True, exist_ok=True)
+			stream = stack.enter_context(json_output.open("a+b"))
+			if stream.tell():
+				# Appending after a torn line would make it an invalid interior line.
+				stream.seek(-1, os.SEEK_END)
+				if stream.read(1) != b"\n":
+					raise ValueError(f"Cannot append after an incomplete line in {json_output}")
+				try:
+					first = next(_read_run_record(json_output))
+				except ValueError as error:
+					raise ValueError(f"Expected a run record at {json_output}") from error
+				if not isinstance(first, dict) or first.get("event") != "start":
+					raise ValueError(f"Expected a run record at {json_output}")
+			streams.append(stream)
+		streams.insert(0, stack.enter_context(path.open("xb")))
+
+		def append(event, **fields):
+			line = (json.dumps(_json_value({"event": event, **fields}), allow_nan=False) + "\n").encode()
+			for stream in streams:
+				stream.write(line)
+				stream.flush()
+				os.fsync(stream.fileno())
+
+		append("start", index=run.index, candidate_key=run.candidate_key, parameters=run.parameters,
+			output_path=output_path, calibration_source=initial_artifacts["calibration_resolution"]["source"],
+			shared_memory_check=initial_artifacts["shared_memory_check"], recon_run=manifest)
+		try:
+			yield path, manifest, append
+		except BaseException as error:
+			try:
+				append("failed", error_type=type(error).__name__, message=str(error))
+			except OSError as failure:
+				error.add_note(f"Could not record failure in {path}: {failure}")
+			raise
+		else:
+			append("complete")
+
+
+def _record_window(append, window, artifacts, stages, stage_index_offset):
+	"""Project only the completed window's extent, products and measured times."""
+
+	from lftomo.pipeline.stages.recon import GridrecStage
+
+	center = next((
+		stage._center_source(artifacts) for stage in stages if isinstance(stage, GridrecStage)
+	), artifacts.get("center"))
+	append("window", stage_index_offset=stage_index_offset,
+		extent={axis: CONVERTER.unstructure(bounds) for axis, bounds in zip(window.shape.names, window.index)},
+		output_files=artifacts.get("output_files", []), center=center, timings=artifacts["timings"])
+
+
+def _read_run_record(path: Path):
+	"""Yield committed JSONL entries, ignoring only an unterminated tail."""
+
+	with path.open("rb") as stream:
+		for line in stream:
+			if line.endswith(b"\n"):
+				yield json.loads(line)
 
 
 def _write_bac_qc(output_path: Path, records: list[dict], *, complete: bool) -> Path:
@@ -672,6 +762,7 @@ def _run_streaming_pipeline(
 	incoming_domain: DataDomain | None = None,
 	stage_index_offset: int = 0,
 	publish_window: Callable[[PipelineState], None] | None = None,
+	record: Callable | None = None,
 ) -> dict[str, Any]:
 	"""Execute one whole-volume or multi-window run through the same driver."""
 
@@ -705,7 +796,7 @@ def _run_streaming_pipeline(
 			"Read ahead",
 			f"{stages[0].name} reads each next window on the worker processes during the CUDA "
 			"projection span; one more raw window is held in shared memory",
-			LOG.INFO, out=sys.stderr,
+			LOG.INFO,
 		)
 	started = time.perf_counter()
 	declared = _artifact_keys(buffer_plan.steps)
@@ -742,8 +833,6 @@ def _run_streaming_pipeline(
 		carried.clear()
 
 	def finish_window(state, window, center_artifacts):
-		if publish_window is not None:
-			publish_window(state)
 		window_artifacts = {
 			key: _detached_artifact(value) for key, value in state.artifacts.items()
 			if not isinstance(value, ManagedBuffer)
@@ -830,7 +919,7 @@ def _run_streaming_pipeline(
 		elif row_reader is not None:
 			row_reader._following = following
 			window_stages[0] = row_reader
-		window_initial = {**initial_artifacts, **carried}
+		window_initial = {**initial_artifacts, **carried, "timings": []}
 		center_artifacts = {}
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
@@ -868,11 +957,17 @@ def _run_streaming_pipeline(
 		) if writer_stages else None
 
 		def write(state):
-			if writer is None:
-				return state
-			if state.domain is not DataDomain.RECON:
-				raise ValueError("windowed writers require a reconstruction-producing Stage")
-			return writer.run(state)
+			if writer is not None:
+				if state.domain is not DataDomain.RECON:
+					raise ValueError("windowed writers require a reconstruction-producing Stage")
+				state = writer.run(state)
+			if publish_window is not None:
+				publish_window(state)
+			# Writes are ordered. The next prefix may fail before the coordinator
+			# collects this result, so persist it here, before the writer returns.
+			if record is not None:
+				_record_window(record, window, state.artifacts, stages, stage_index_offset)
+			return state
 
 		state = initial_state(with_kept_rows(window_initial))
 		if reconstruction_start is None:
@@ -1111,7 +1206,7 @@ def _plan_intermediate_storage(
 		f"root={root}; boundary file bytes="
 		f"{[boundary['estimated_file_bytes'] for boundary in boundaries]}; "
 		f"peak coexisting bytes={peak_bytes} (including NPY headers)",
-		LOG.INFO, out=sys.stderr,
+		LOG.INFO,
 	)
 	# A configured root may be created lazily at first publication.
 	try:
@@ -1119,7 +1214,7 @@ def _plan_intermediate_storage(
 	except OSError as error:
 		log.write(
 			"Intermediate storage", f"Cannot inspect free space for {root}: {error}; proceeding.",
-			LOG.WARN, out=sys.stderr,
+			LOG.WARN,
 		)
 	else:
 		result["available_bytes"] = available
@@ -1129,7 +1224,7 @@ def _plan_intermediate_storage(
 				f"Estimated intermediate peak {peak_bytes} bytes exceeds available space "
 				f"{available} bytes at {root}; advisory only, proceeding. "
 				"Choose --intermediate-root on a larger filesystem if needed.",
-				LOG.WARN, out=sys.stderr,
+				LOG.WARN,
 			)
 	return result
 
@@ -1140,7 +1235,7 @@ def _log_skipped_stages(run_index: int, stages, plan) -> None:
 		if stage.contract.no_op:
 			log.write(
 				"Plan", f"run {run_index}: {step.index}:{stage.name} changes nothing as configured; it is not executed",
-				LOG.INFO, out=sys.stderr,
+				LOG.INFO,
 			)
 
 
@@ -1212,7 +1307,7 @@ def _check_shared_memory(
 				"Shared memory",
 				f"Cannot compare the filesystem of {root} with /dev/shm: {error}; "
 				"intermediate files are left out of the shared-memory peak.",
-				LOG.WARN, out=sys.stderr,
+				LOG.WARN,
 			)
 	# The bytes this check counts, as the run report's ``shared_memory_check`` records them.
 	files = intermediate + retained_bytes
@@ -1247,7 +1342,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			calibration_bundle: CalibrationBundleRef | None = None,
 			verify_calibration_hashes: bool = True,
 			window_config: WindowConfig | None = None,
-			source_window: TomoWindow | None = None, whole_selection: bool = False):
+			source_window: TomoWindow | None = None, whole_selection: bool = False,
+			_log_to_output: bool = False):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
 	from lftomo.pipeline.stages.read import _KEPT_ROWS, _retains_rows
 
@@ -1271,6 +1367,10 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		concrete = run.recon.model_copy(deep=True)
 		if len(runs) > 1 and concrete.output_path is not None:
 			concrete.output_path = concrete.output_path / run.output_key
+		# Streaming can warn during planning. A standalone dry run must not
+		# create output directories just to select a log target.
+		if _log_to_output:
+			log.set_logdir(_output_metadata_root(concrete.output_path))
 		# Capture the rerunnable candidate before calibration resolution removes
 		# source-selection directives from the executable copy.
 		resolved_document = concrete.model_dump(mode="json")
@@ -1309,6 +1409,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 	# Intermediate bytes that earlier candidates retain on /dev/shm.
 	retained = 0
 	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
+		if _log_to_output:
+			log.set_logdir(_output_metadata_root(concrete.output_path))
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
@@ -1413,6 +1515,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 	return prepared, workers
 
 
+@_preserve_logdir()
 def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | ResolvedScan,
 			output_path: str | Path | None = None, backend: Backend | None = None, *,
 			calibration_bundle: CalibrationBundleRef | None = None,
@@ -1421,7 +1524,8 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 			stage_observer: StageObserver | None = None,
 			execution_observer: ExecutionSpanObserver | None = None,
 			window_config: WindowConfig | None = None,
-			source_window: TomoWindow | None = None) -> list[RunResult]:
+			source_window: TomoWindow | None = None,
+			json_output: str | Path | None = None) -> list[RunResult]:
 	"""Execute runs, optionally using a canonical window instead of read bounds."""
 	recon, resolved_pipeline_path = load_recon(pipeline_path)
 	resolved_scan = resolve_scan(scan_path)
@@ -1435,113 +1539,118 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		recon, resolved_scan, backend, pipeline_root=resolved_pipeline_path.parent,
 		calibration_bundle=calibration_bundle, verify_calibration_hashes=verify_calibration_hashes,
 		window_config=window_config, source_window=source_window,
-		whole_selection=state_executor is not None,
+		whole_selection=state_executor is not None, _log_to_output=True,
 	)
 	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	libtomo = collect_libtomo_identity()
+	if json_output is not None:
+		json_output = Path(json_output).resolve()
 	results = []
 	for (
 		run, concrete, resolved_document, run_scan, initial_artifacts, stages,
 		segments, buffer_plans,
 	) in prepared:
-		# Check each candidate immediately before execution so retained files
-		# from earlier candidates are reflected in the filesystem's free space.
-		initial_artifacts["intermediate_storage"] = _plan_intermediate_storage(
-			segments, buffer_plans, intermediate_root,
-		)
-		dataset = segments[-1].dataset
-		resolved_metadata = resolved_document.setdefault("metadata", {})
-		resolved_metadata["streaming_dataset"] = CONVERTER.unstructure(dataset)
-		resolved_metadata["streaming_segments"] = [{
-			"start": segment.start, "stop": segment.stop, "axis": segment.axis,
-			"dataset": CONVERTER.unstructure(segment.dataset),
-		} for segment in segments]
-		resolved_metadata["intermediate_storage"] = initial_artifacts["intermediate_storage"]
-		with _record_bac_failure(concrete.output_path), PipelineRunContext(
-			enable_aliasing=concrete.buffer_aliasing,
-			enable_engine_aliasing=concrete.tomopy_input_aliasing,
-			max_workers=workers,
-			worker_timeout_seconds=concrete.worker_timeout_seconds,
-			intermediate_root=intermediate_root,
-			retain_intermediates=window_config.retain_intermediates,
-		) as run_context:
-			if state_executor is not None:
-				if len(dataset.frange) != 1:
-					raise ValueError(
-						"custom state executors are whole-volume-only; windowed prefix-cache "
-						"semantics remain deferred",
+		with _record_run(run, concrete.output_path, initial_artifacts, json_output) as (
+			record_path, manifest_path, record,
+		):
+			# Check each candidate immediately before execution so retained files
+			# from earlier candidates are reflected in the filesystem's free space.
+			initial_artifacts["intermediate_storage"] = _plan_intermediate_storage(
+				segments, buffer_plans, intermediate_root,
+			)
+			dataset = segments[-1].dataset
+			resolved_metadata = resolved_document.setdefault("metadata", {})
+			resolved_metadata["streaming_dataset"] = CONVERTER.unstructure(dataset)
+			resolved_metadata["streaming_segments"] = [{
+				"start": segment.start, "stop": segment.stop, "axis": segment.axis,
+				"dataset": CONVERTER.unstructure(segment.dataset),
+			} for segment in segments]
+			resolved_metadata["intermediate_storage"] = initial_artifacts["intermediate_storage"]
+			with _record_bac_failure(concrete.output_path), PipelineRunContext(
+				enable_aliasing=concrete.buffer_aliasing,
+				enable_engine_aliasing=concrete.tomopy_input_aliasing,
+				max_workers=workers,
+				worker_timeout_seconds=concrete.worker_timeout_seconds,
+				intermediate_root=intermediate_root,
+				retain_intermediates=window_config.retain_intermediates,
+			) as run_context:
+				if state_executor is not None:
+					if len(dataset.frange) != 1:
+						raise ValueError(
+							"custom state executors are whole-volume-only; windowed prefix-cache "
+							"semantics remain deferred",
+						)
+					state = PipelineState(
+						working_array=np.empty((0,), dtype=np.float32),
+						scan=run_scan,
+						recon=concrete,
+						artifacts={
+							**initial_artifacts,
+							"streaming_dataset": CONVERTER.unstructure(dataset),
+							"timings": [],
+						},
+						backend=backend,
+						storage=run_context.storage,
+						executor=run_context.executor,
+						dataset=dataset,
+						source_window=next(iter(dataset)),
 					)
-				state = PipelineState(
-					working_array=np.empty((0,), dtype=np.float32),
-					scan=run_scan,
-					recon=concrete,
-					artifacts={
-						**initial_artifacts,
+					state = state_executor(state, tuple(stages), tuple(concrete.pipeline), buffer_plans[0])
+					_record_window(record, state.source_window, state.artifacts, stages, 0)
+					# Experiment-managed arrays belong to the run context. Do not return
+					# handles after its manager has shut down; only durable/ordinary
+					# artifacts cross the trial boundary.
+					artifacts = {
+						key: _detached_artifact(value)
+						for key, value in state.artifacts.items()
+						if not isinstance(value, ManagedBuffer)
+					}
+					# Prefix-cache acceptance needs the same run-owned lifecycle ledger
+					# returned by the ordinary driver. Capture it before the manager exits;
+					# managed handles themselves remain deliberately excluded above.
+					allocation_events = getattr(run_context.storage, "allocation_events", ())
+					artifacts["allocation_events"] = [dict(event) for event in allocation_events]
+					physical = {
+						event["name"]: int(event["bytes"])
+						for event in allocation_events if event["action"] == "allocate"
+					}
+					artifacts["measured_shared_memory_bytes"] = sum(physical.values())
+				else:
+					artifacts = _run_directional_pipeline(
+						stages=stages, concrete=concrete, run_scan=run_scan,
+						initial_artifacts=initial_artifacts, backend=backend,
+						run_context=run_context, segments=segments, buffer_plans=buffer_plans,
+						stage_observer=stage_observer,
+						execution_observer=execution_observer, record=record,
+					)
+				artifacts["run_record"] = record_path
+				results.append(RunResult(
+					run.index,
+					run.parameters,
+					concrete.output_path,
+					artifacts,
+					candidate_key=run.candidate_key,
+					resolved_recon=resolved_document,
+				))
+			if concrete.output_path is not None:
+				bac_qc = _bac_qc_records(artifacts)
+				if bac_qc:
+					artifacts["bac_qc_path"] = _write_bac_qc(
+						concrete.output_path, bac_qc, complete=True,
+					)
+				with manifest_path.open("w", encoding="utf-8") as stream:
+					yaml.safe_dump({
+						"resolved_recon": resolved_document,
 						"streaming_dataset": CONVERTER.unstructure(dataset),
-					},
-					backend=backend,
-					storage=run_context.storage,
-					executor=run_context.executor,
-					dataset=dataset,
-					source_window=next(iter(dataset)),
-				)
-				state = state_executor(state, tuple(stages), tuple(concrete.pipeline), buffer_plans[0])
-				# Experiment-managed arrays belong to the run context. Do not return
-				# handles after its manager has shut down; only durable/ordinary
-				# artifacts cross the trial boundary.
-				artifacts = {
-					key: _detached_artifact(value)
-					for key, value in state.artifacts.items()
-					if not isinstance(value, ManagedBuffer)
-				}
-				# Prefix-cache acceptance needs the same run-owned lifecycle ledger
-				# returned by the ordinary driver. Capture it before the manager exits;
-				# managed handles themselves remain deliberately excluded above.
-				allocation_events = getattr(run_context.storage, "allocation_events", ())
-				artifacts["allocation_events"] = [dict(event) for event in allocation_events]
-				physical = {
-					event["name"]: int(event["bytes"])
-					for event in allocation_events if event["action"] == "allocate"
-				}
-				artifacts["measured_shared_memory_bytes"] = sum(physical.values())
-			else:
-				artifacts = _run_directional_pipeline(
-					stages=stages, concrete=concrete, run_scan=run_scan,
-					initial_artifacts=initial_artifacts, backend=backend,
-					run_context=run_context, segments=segments, buffer_plans=buffer_plans,
-					stage_observer=stage_observer,
-					execution_observer=execution_observer,
-				)
-			results.append(RunResult(
-				run.index,
-				run.parameters,
-				concrete.output_path,
-				artifacts,
-				candidate_key=run.candidate_key,
-				resolved_recon=resolved_document,
-			))
-		if concrete.output_path is not None:
-			bac_qc = _bac_qc_records(artifacts)
-			if bac_qc:
-				artifacts["bac_qc_path"] = _write_bac_qc(
-					concrete.output_path, bac_qc, complete=True,
-				)
-			manifest_root = _output_metadata_root(concrete.output_path)
-			manifest_root.mkdir(parents=True, exist_ok=True)
-			manifest_path = manifest_root / "recon_run.yaml"
-			with manifest_path.open("w", encoding="utf-8") as stream:
-				yaml.safe_dump({
-					"resolved_recon": resolved_document,
-					"streaming_dataset": CONVERTER.unstructure(dataset),
-					"streaming_segments": resolved_metadata["streaming_segments"],
-					"intermediates": artifacts.get("intermediates", []),
-					"intermediate_storage": initial_artifacts["intermediate_storage"],
-					"intermediates_retained": window_config.retain_intermediates,
-					"runtime": {
-						"libtomo": None if libtomo is None else libtomo.model_dump(mode="json"),
-					},
-				}, stream, sort_keys=False)
-			artifacts["recon_run"] = manifest_path
+						"streaming_segments": resolved_metadata["streaming_segments"],
+						"intermediates": artifacts.get("intermediates", []),
+						"intermediate_storage": initial_artifacts["intermediate_storage"],
+						"intermediates_retained": window_config.retain_intermediates,
+						"runtime": {
+							"libtomo": None if libtomo is None else libtomo.model_dump(mode="json"),
+						},
+					}, stream, sort_keys=False)
+				artifacts["recon_run"] = manifest_path
 	return results
 
 
@@ -1563,23 +1672,13 @@ def _json_value(value: Any) -> Any:
 	return value
 
 
-def _json_result(result: RunResult) -> dict[str, Any]:
-	return {
-		"index": result.index,
-		"candidate_key": result.candidate_key,
-		"parameters": result.parameters,
-		"output_path": None if result.output_path is None else str(result.output_path),
-		"resolved_recon": result.resolved_recon,
-		"artifacts": _json_value(result.artifacts),
-	}
-
-
 @click.command()
 @click.argument("pipeline_path", type=click.Path(path_type=Path))
 @click.argument("scan_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--output", "output_path", type=click.Path(path_type=Path), help="Override Recon.output_path.")
 @click.option("--gpu", is_flag=True, help="Declare that the selected runtime provides CUDA support.")
-@click.option("--json-output", is_flag=True, help="Emit machine-readable run summaries.")
+@click.option("--json-output", type=click.Path(path_type=Path, dir_okay=False),
+	help="Also append each run record to this JSON Lines file.")
 @click.option("--window-rows", type=click.IntRange(min=1), help="Machine-selected core rows per window.")
 @click.option("--window-theta", type=click.IntRange(min=1), help="Projections per Theta window (defaults to --window-rows in bounded runs).")
 @click.option("--window-columns", type=click.IntRange(min=1), help="Columns per X window.")
@@ -1589,27 +1688,24 @@ def _json_result(result: RunResult) -> dict[str, Any]:
 	help="Directory for fresh run-owned intermediate arrays (defaults to system temporary storage).")
 @click.option("--retain-intermediates", is_flag=True, help="Keep intermediate arrays after success or failure.")
 def main(pipeline_path: Path, scan_path: Path, output_path: Path | None,
-			gpu: bool, json_output: bool, window_rows: int | None,
+			gpu: bool, json_output: Path | None, window_rows: int | None,
 			window_theta: int | None, window_columns: int | None, window_axis: str,
 			intermediate_root: Path | None, retain_intermediates: bool) -> None:
 	"""Execute PIPELINE_PATH (or a bundled template name) for SCAN_PATH."""
 	backend = Backend(name="numpy", supports_gpu=True) if gpu else NumpyBackend()
 	results = run_reconstruction(
-		pipeline_path, scan_path, output_path, backend,
+		pipeline_path, scan_path, output_path, backend, json_output=json_output,
 		window_config=WindowConfig(
 			rows=window_rows, theta=window_theta, columns=window_columns, axis=window_axis,
 			intermediate_root=intermediate_root,
 			retain_intermediates=retain_intermediates,
 		),
 	)
-	if json_output:
-		click.echo(json.dumps([_json_result(result) for result in results], indent=2))
-	else:
+	with _preserve_logdir():
 		for result in results:
-			click.echo(
-				f"run {result.index} [{result.candidate_key[:16]}]: "
-				f"{result.output_path or '(no output path)'}"
-			)
+			record = result.artifacts["run_record"]
+			log.set_logdir(record.parent)
+			log.write("Run", f"run {result.index} [{result.candidate_key[:16]}]: {record}", LOG.STATUS)
 
 
 if __name__ == "__main__":

@@ -103,9 +103,9 @@ Each resolved candidate has a SHA-256 candidate key derived from its canonical
 pipeline content. The key is independent of enumeration order and distinct
 from experiment trial identity, which additionally includes dataset,
 environment, fidelity, and metric protocol. Multi-candidate plain runs write to
-`candidate-<key-prefix>` directories and JSON summaries include the full key,
-qualified values, output path, artifacts, and directly rerunnable resolved
-`Recon`.
+`candidate-<key-prefix>` directories. Each [run record](library.md#run-record)
+starts with the full key, qualified values, output path and the path to
+`recon_run.yaml`, whose `resolved_recon` can be rerun.
 
 `candidate_limits.max_candidates` guards Cartesian growth before
 materialization. When detector dimensions are available,

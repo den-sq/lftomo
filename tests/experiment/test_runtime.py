@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -207,6 +208,7 @@ assert "tomopy" not in sys.modules
 """
 	result = subprocess.run(
 		[sys.executable, "-c", script],
+		cwd=Path(__file__).parents[2],
 		check=False,
 		capture_output=True,
 		text=True,

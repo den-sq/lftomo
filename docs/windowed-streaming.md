@@ -248,7 +248,7 @@ run. Select a root with enough capacity for the reported files. The
 `intermediate_storage` record in the resolved plan, result artifacts, and
 `recon_run.yaml` preserves these estimates and the sampled available bytes.
 
-The result artifacts, and so the `--json-output` report, also hold a
+The result artifacts and the [run record](library.md#run-record) start entry hold a
 `shared_memory_check` object with the bytes the shared-memory capacity check
 counted for that candidate: `planned`, the replayed shared buffers;
 `overlap`, what overlapping windows and read-ahead keep live beyond them;

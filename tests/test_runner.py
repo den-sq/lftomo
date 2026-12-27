@@ -33,6 +33,7 @@ from lftomo.pipeline.stages import (
 from lftomo.runner import (
 	_center_artifacts,
 	_detector_shape,
+	_read_run_record,
 	load_recon,
 	load_scan,
 	main,
@@ -331,12 +332,31 @@ def test_windowed_run_logs_each_stage_once_per_window_and_each_window_completion
 		return kwargs["init_recon"]
 
 	monkeypatch.setattr(tomopy, "recon", reconstruct)
-	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
+	result, = run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
 
-	lines = _time_lines(capsys.readouterr().err)
+	lines = _time_lines(capsys.readouterr().out)
+	start, first, second, complete = _read_run_record(result.artifacts["run_record"])
+	assert start == {
+		"event": "start", "index": 0, "candidate_key": result.candidate_key, "parameters": {},
+		"output_path": str(result.output_path), "calibration_source": "embedded_hdf5",
+		"shared_memory_check": result.artifacts["shared_memory_check"],
+		"recon_run": str(result.artifacts["recon_run"]),
+	}
+	assert complete["event"] == "complete"
 	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
 	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
 		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
+		entry = (first, second)[done - 1]
+		assert entry["extent"]["Y"] == [2 * (done - 1), 2 * done, 1]
+		assert entry["center"] == 2
+		assert [Path(path) for path in entry["output_files"]] == result.artifacts["output_files"][2 * (done - 1):2 * done]
+		assert entry["timings"] == result.artifacts["window_results"][done - 1]["artifacts"]["timings"]
+		for timing, (step, statement) in zip(entry["timings"], window[:-1], strict=True):
+			assert timing["step"] == step
+			assert f"X 0:4 {timing['wall_seconds']:.3f} s" in statement
+			if step == "BOUNDED_SINOGRAM":
+				member, = timing["members"]
+				assert f"{member['step']} {member['worker_seconds']:.3f} s worker time" in statement
 		for name in names:
 			assert sum(name in f"{step} {statement}" for step, statement in window) == 1
 		completed = [statement for step, statement in window if step.startswith("window")]
@@ -368,7 +388,7 @@ def test_windowed_run_without_an_engine_logs_each_stage_and_window_completion(tm
 
 	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
 
-	lines = _time_lines(capsys.readouterr().err)
+	lines = _time_lines(capsys.readouterr().out)
 	names = [create_stage(config).name for config in load_recon(pipeline_path)[0].pipeline]
 	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
 		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
@@ -401,13 +421,13 @@ def test_a_stage_that_changes_nothing_has_one_plan_line_and_no_time_lines(tmp_pa
 
 	run_reconstruction(pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2))
 
-	err = capsys.readouterr().err
+	out = capsys.readouterr().out
 	plans = [
-		json.loads(fields[6]) for fields in (line.split("|", 6) for line in err.splitlines())
+		json.loads(fields[6]) for fields in (line.split("|", 6) for line in out.splitlines())
 		if len(fields) == 7 and fields[0].strip() == "INFO" and fields[1].strip() == "Plan"
 	]
 	assert plans == ["run 0: 2:filter.zinger changes nothing as configured; it is not executed"]
-	lines = _time_lines(err)
+	lines = _time_lines(out)
 	for done, rows in enumerate(("Y 0:2", "Y 2:4"), start=1):
 		window = [step for step, statement in lines if f" {rows} " in f" {statement}"]
 		assert window == ["read.hdf5_dxchange", "normalize.weighted", "phase.negative_log", f"window {done}/2"]
@@ -465,32 +485,43 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 	cli_result = CliRunner().invoke(main, [
 		str(pipeline_path), str(scan_path), "--output", str(output),
 		"--window-rows", "4", "--window-theta", "3", "--intermediate-root", str(root),
-		"--retain-intermediates", "--json-output",
+		"--retain-intermediates", "--json-output", str(tmp_path / "sweep.jsonl"),
 	])
 	assert cli_result.exit_code == 0, cli_result.output
-	results = json.loads(cli_result.stdout)
-	assert len(results) == len(checked) == 2
+	entries = list(_read_run_record(tmp_path / "sweep.jsonl"))
+	starts = [item for item in entries if item["event"] == "start"]
+	assert len(starts) == len(checked) == 2
+	records = [Path(start["output_path"]) / "recon_run.jsonl" for start in starts]
+	assert b"".join(record.read_bytes() for record in records) == (tmp_path / "sweep.jsonl").read_bytes()
+	results = [yaml.safe_load(Path(start["recon_run"]).read_text()) for start in starts]
 	assert checked[0] == (tmp_path, ())
 	assert checked[1][0] == root
 	assert set(checked[1][1]) == {
-		Path(item["path"]) for item in results[0]["artifacts"]["intermediates"]
+		Path(item["path"]) for item in results[0]["intermediates"]
 	}
-	for result in results:
-		report = result["artifacts"]["intermediate_storage"]
+	for manifest, record in zip(results, records, strict=True):
+		operator_log, = record.parent.glob("imaging_log_*.txt")
+		lines = operator_log.read_text().splitlines()
+		assert any(line.startswith("TIME  |") for line in lines)
+		assert any("advisory only, proceeding" in line for line in lines)
+		summary, = [line for line in lines if line.startswith("STATUS|Run ")]
+		assert str(record) in summary
+		report = manifest["intermediate_storage"]
 		assert report["root"] == str(root.resolve())
 		assert report["available_bytes"] == 0
-		files = [Path(item["path"]) for item in result["artifacts"]["intermediates"]]
+		files = [Path(item["path"]) for item in manifest["intermediates"]]
 		assert len(files) == len(report["boundaries"]) == 2
 		for boundary, path in zip(report["boundaries"], files, strict=True):
 			assert boundary["estimated_file_bytes"] == path.stat().st_size
 			assert boundary["payload_bytes"] == np.load(path, mmap_mode="r").nbytes
 		assert report["estimated_peak_bytes"] == sum(path.stat().st_size for path in files)
-		manifest = yaml.safe_load((Path(result["output_path"]) / "recon_run.yaml").read_text())
-		assert manifest["intermediate_storage"] == report
 		assert manifest["resolved_recon"]["metadata"]["intermediate_storage"] == report
-		assert len(result["artifacts"]["output_files"]) == size
-		assert np.isfinite(tf.memmap(result["artifacts"]["output_files"][0], mode="r")).all()
-	message = cli_result.stderr
+		output_files = [path for entry in _read_run_record(record) if entry["event"] == "window"
+			for path in entry["output_files"]]
+		assert len(output_files) == size
+		assert np.isfinite(tf.memmap(output_files[0], mode="r")).all()
+	message = cli_result.stdout
+	assert not list(tmp_path.glob("imaging_log_*.txt"))
 	assert "advisory only, proceeding" in message
 	assert str(root.resolve()) in message
 	assert f"peak coexisting bytes={report['estimated_peak_bytes']}" in message
@@ -754,21 +785,21 @@ def test_run_report_records_the_bytes_the_shared_memory_check_counted(
 			peaks.clear()
 			cli_result = CliRunner().invoke(main, [
 				str(pipeline), str(directional_scan), "--output", str(tmp_path / name),
-				"--window-rows", "4", "--window-theta", "4", "--intermediate-root", str(root), "--json-output",
+				"--window-rows", "4", "--window-theta", "4", "--intermediate-root", str(root),
 			])
 			assert cli_result.exit_code == 0, cli_result.output
-			(result,) = json.loads(cli_result.stdout)
-			reports[name] = (result["artifacts"], peaks[0])
+			start = next(_read_run_record(tmp_path / name / "recon_run.jsonl"))
+			manifest = yaml.safe_load(Path(start["recon_run"]).read_text())
+			reports[name] = (start, peaks[0], manifest["intermediate_storage"]["estimated_peak_bytes"])
 	finally:
 		shutil.rmtree(shm, ignore_errors=True)
 
-	for name, (artifacts, peak) in reports.items():
+	for name, (artifacts, peak, files) in reports.items():
 		check = artifacts["shared_memory_check"]
 		assert check.keys() == {"planned", "overlap", "intermediate", "total", "intermediate_on_shm"}
 		# The report holds the peak the check compared with free /dev/shm space, part by part.
 		assert check["total"] == check["planned"] + check["overlap"] + check["intermediate"] == peak
 		assert check["planned"] > 0
-		files = artifacts["intermediate_storage"]["estimated_peak_bytes"]
 		assert files > 0
 		assert check["intermediate_on_shm"] is (name == "on_shm")
 		assert check["intermediate"] == (files if name == "on_shm" else 0)
@@ -1214,21 +1245,74 @@ def test_normalization_without_any_calibration_source_fails(tmp_path):
 		)
 
 
-def test_cli_emits_json_summary(tmp_path, monkeypatch):
-	monkeypatch.setattr("lftomo.runner.run_reconstruction", lambda *args, **kwargs: [])
+def test_cli_records_each_run_without_an_output_directory(tmp_path):
+	from lftomo.util.log import log
+
+	log.set_logdir(tmp_path / "caller")
 	scan_path = tmp_path / "scan.yaml"
-	scan_path.write_text("placeholder: true\n", encoding="utf-8")
+	scan_path.write_text(hdf5_scan(tmp_path).to_yaml(), encoding="utf-8")
 	pipeline_path = tmp_path / "pipeline.yaml"
-	pipeline_path.write_text("pipeline: []\n", encoding="utf-8")
+	pipeline_path.write_text(normalization_recon().to_yaml(), encoding="utf-8")
+	fixed = tmp_path / "script.jsonl"
+	for count in (1, 2):
+		result = CliRunner().invoke(main, [str(pipeline_path), str(scan_path), "--json-output", str(fixed)])
+		assert result.exit_code == 0, result.output
+		paths = list(tmp_path.glob("recon_run-*.jsonl"))
+		assert len(paths) == count
+		path, = [path for path in paths if str(path) in result.stdout]
+		assert "run 0 [" in result.stdout and "TIME  |" in result.stdout
+		assert all(line.startswith(("TIME  |", "STATUS|", "INFO  |", "WARN  |")) for line in result.stdout.splitlines())
+		start, window, complete = _read_run_record(path)
+		assert [start["event"], window["event"], complete["event"]] == ["start", "window", "complete"]
+		assert start["output_path"] is start["recon_run"] is None
+		assert window["output_files"] == []
+		assert fixed.read_bytes().endswith(path.read_bytes())
+	assert len(list(_read_run_record(fixed))) == 6
+	operator_log, = tmp_path.glob("imaging_log_*.txt")
+	assert all(str(path) in operator_log.read_text() for path in paths)
+	log.write("Caller", "after the sweep")
+	caller_log, = (tmp_path / "caller").glob("imaging_log_*.txt")
+	assert [step for step, _ in _time_lines(caller_log.read_text())] == ["Caller"]
 
-	result = CliRunner().invoke(main, [str(pipeline_path), str(scan_path), "--json-output"])
 
-	assert result.exit_code == 0
-	assert result.output.strip() == "[]"
+@pytest.mark.system
+def test_interrupted_run_preserves_completed_windows(tmp_path, directional_scan):  # noqa: F811
+	from lftomo.pipeline import WindowConfig
+	from lftomo.util.log import log
+
+	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", _NEGATIVE_LOG)
+	output = tmp_path / "output"
+	path = output / "recon_run.jsonl"
+	prefixes = []
+
+	def interrupt(phase, index, stage, error, window):
+		if phase == "started" and stage.name == "write.tiff_slices":
+			prefixes.append(path.read_bytes())
+			if window.pos.Y:
+				raise KeyboardInterrupt
+
+	with pytest.raises(KeyboardInterrupt):
+		run_reconstruction(pipeline, directional_scan, output, stage_observer=interrupt, window_config=WindowConfig(rows=8))
+	log.write("Caller", "after interruption")
+	caller_log, = tmp_path.glob("imaging_log_*.txt")
+	assert [step for step, _ in _time_lines(caller_log.read_text())] == ["Caller"]
+	start, window, failed = _read_run_record(path)
+	assert [entry["event"] for entry in (start, window, failed)] == ["start", "window", "failed"]
+	assert failed["error_type"] == "KeyboardInterrupt"
+	assert window["extent"]["Y"] == [0, 8, 1]
+	assert window["center"] == 7.5
+	assert len(window["output_files"]) == 8
+	assert all(Path(name).is_file() for name in window["output_files"])
+	lines = path.read_bytes().splitlines(keepends=True)
+	assert prefixes == [lines[0], lines[0] + lines[1]]
+	# A kill instead of an orderly exception can leave an incomplete final write.
+	torn = tmp_path / "torn.jsonl"
+	torn.write_bytes(prefixes[1] + b'{"event": "comp')
+	assert list(_read_run_record(torn)) == [start, window]
 
 
 @pytest.mark.integration
-def test_gpu_cli_json_output_stays_parseable_through_cuda_gridrec(tmp_path):
+def test_gpu_cli_records_cuda_gridrec_outputs_and_logs_plan(tmp_path):
 	from tests.fixtures.tier1 import flat_dark_frames, projection_stack
 	from tests.pipeline.test_gridrec_stage import _cuda_engine
 
@@ -1258,14 +1342,14 @@ def test_gpu_cli_json_output_stays_parseable_through_cuda_gridrec(tmp_path):
 	]})
 
 	result = CliRunner().invoke(main, [
-		str(pipeline_path), str(scan_path), "--output", str(tmp_path / "output"), "--gpu", "--json-output",
+		str(pipeline_path), str(scan_path), "--output", str(tmp_path / "output"), "--gpu", "--json-output", str(tmp_path / "gpu.jsonl"),
 	])
 
 	assert result.exit_code == 0, result.output
-	(summary,) = json.loads(result.stdout)
-	assert len(summary["artifacts"]["output_files"]) == size
-	# The Stage's plan line is a diagnostic: it goes to standard error, beside the JSON rather than in it.
-	assert "recon.gridrec_cuda" in result.stderr
+	start, window, complete = _read_run_record(tmp_path / "gpu.jsonl")
+	assert len(window["output_files"]) == size
+	assert window["center"] == columns / 2
+	assert "recon.gridrec_cuda" in result.stdout
 
 
 def test_plain_runner_executes_algorithm_candidates_with_stable_outputs(tmp_path, monkeypatch):
@@ -1418,10 +1502,10 @@ def test_cuda_projection_sweep_reads_each_next_window_during_the_span(
 
 	# One Theta window has no next read; four end with an edge window of one projection.
 	whole = run(tmp_path / "whole", 13)
-	assert "Read ahead" not in capsys.readouterr().err
+	assert "Read ahead" not in capsys.readouterr().out
 	assert whole[2] == [1]
 	windowed = run(tmp_path / "windowed", 4)
-	assert "Read ahead" in capsys.readouterr().err
+	assert "Read ahead" in capsys.readouterr().out
 	assert windowed[2] == [2, 3, 4, 4]
 	assert windowed[0] == whole[0] == [f"slice_{row:03d}.tif" for row in range(16)]
 	assert np.ptp(whole[1]) > 0

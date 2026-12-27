@@ -1109,6 +1109,9 @@ class PrefixCacheStore:
 			)
 			return result, event
 		requires_copy = any(stage.contract.mutates_input for stage in suffix_stages)
+		# Only work performed in this run belongs in its record. Timings are
+		# neither snapshot inputs nor reproducible outputs of a cached prefix.
+		timings = state.artifacts.get("timings")
 		try:
 			stage_identity = [
 				_stage_identity(config, stage)
@@ -1124,7 +1127,7 @@ class PrefixCacheStore:
 				"initial_domain": state.domain,
 				"scan": state.scan,
 				"recon_metadata": state.recon.metadata,
-				"artifacts": state.artifacts,
+				"artifacts": {key: value for key, value in state.artifacts.items() if key != "timings"},
 				"dataset": state.dataset,
 				"source_window": state.source_window,
 				"stages": stage_identity,
@@ -1192,6 +1195,7 @@ class PrefixCacheStore:
 							),
 						)
 						built = pipeline.run(initial)
+						timings = built.artifacts.pop("timings", None)
 						build_seconds = time.perf_counter() - started
 						with _pinned_state(
 							built, owner=f"cache-publish:{prefix_id}:{uuid4().hex}",
@@ -1235,6 +1239,7 @@ class PrefixCacheStore:
 						cache_verify_execution_observer or execution_observer
 					),
 				)
+			timings = check.artifacts.pop("timings", None)
 			if not (
 				_equivalent(
 					np.asarray(check.working_array), np.asarray(fork.working_array),
@@ -1263,6 +1268,8 @@ class PrefixCacheStore:
 					cache_bytes_after=cache_bytes_after,
 					reason="sampled independent prefix differs from cached snapshot",
 				))
+				if timings is not None:
+					check.artifacts["timings"] = timings
 				return _run_stages(
 					check, suffix_stages, observer, checkpoint,
 					plan=plan,
@@ -1287,6 +1294,8 @@ class PrefixCacheStore:
 			cache_bytes_after=cache_bytes_after,
 			verified=verified,
 		))
+		if timings is not None:
+			fork.artifacts["timings"] = timings
 		return _run_stages(
 			fork, suffix_stages, observer, checkpoint,
 			plan=plan,

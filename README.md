@@ -91,13 +91,14 @@ To reconstruct your own data, copy a template next to it and edit the copy
 
 ```shell
 cp "$(python -c "from lftomo.runner import resolve_pipeline_path; print(resolve_pipeline_path('b10-recon'))")" recon.yaml
-lftomo-run recon.yaml scan.yaml --output recon/ --json-output
+lftomo-run recon.yaml scan.yaml --output recon/ --json-output sweep.jsonl
 ```
 
 Finite parameter, algorithm, and named structural candidates expand
 automatically. Multiple concrete runs are written beneath stable
-`candidate-<key-prefix>` directories, and JSON summaries contain a directly
-rerunnable resolved `Recon`. See
+`candidate-<key-prefix>` directories. Each run writes a [JSON Lines record](docs/library.md#run-record)
+as windows finish. The optional `--json-output PATH` also appends those lines
+to one file across candidates. Find the rerunnable `Recon` in `recon_run.yaml`. See
 [`docs/candidate-spaces.md`](docs/candidate-spaces.md) for Stage IDs, typed
 domains, conditional algorithm cases, structural variants, and preflight
 guards. Use `--gpu` only when the runtime has the CUDA dependencies required

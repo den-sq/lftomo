@@ -1,7 +1,6 @@
 """CUDA Gridrec using the external engine's paired device-output interface."""
 from contextlib import ExitStack
 from dataclasses import replace
-import sys
 from typing import Literal
 
 import numpy as np
@@ -73,7 +72,7 @@ class _PairReconstruction:
 		plan = self.plan
 		log.write(stage.name, f"{allocation.Y} slices of {allocation.X} columns + 2 x {pad} lateral pad, "
 			f"{len(angles)} views: Fourier grid {plan.pdim}, mode {plan.mode}, ifft {plan.ifft}, "
-			f"legacy_gain {plan.legacy}{', plan built' if self.built else ', plan reused'}", log_level=LOG.INFO, out=sys.stderr)
+			f"legacy_gain {plan.legacy}{', plan built' if self.built else ', plan reused'}", log_level=LOG.INFO)
 		# The frame offsets live on the device, so no pair waits on their upload.
 		self.xs, self.ys = (cupy.asarray(offsets) for offsets in plan.tomopy_xy(allocation.Z, allocation.X))
 		self.output, self.target = allocate_output(state, self.request)

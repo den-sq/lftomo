@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-NOTEBOOKS = tuple(Path("notebook").glob("*.ipynb"))
+NOTEBOOKS = tuple((Path(__file__).parents[1] / "notebook").glob("*.ipynb"))
 LEGACY_NAMES = (
 	"DataWindowSet",
 	"SharedNP(",

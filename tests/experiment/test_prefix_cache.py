@@ -410,6 +410,7 @@ def test_cached_forks_are_concurrent_deeply_isolated_and_failure_safe(tmp_path):
 		configs = (shared, config("tail", "multiply", factor=factor))
 		initial = state(configs, values)
 		initial.dataset, initial.source_window = dataset, source_window
+		initial.artifacts["timings"] = []
 		return executor.execute(
 			decisions[candidate_id],
 			initial,
@@ -429,6 +430,8 @@ def test_cached_forks_are_concurrent_deeply_isolated_and_failure_safe(tmp_path):
 	assert sum(event.written_bytes > 0 for _result, event in results) == 1
 	assert all(event.read_bytes > 0 for _result, event in results)
 	for result, event in results:
+		expected = ["test.source", "test.tail"] if event.status == "miss" else ["test.tail"]
+		assert [item["step"] for item in result.artifacts["timings"]] == expected
 		factor = result.artifacts["nested"]["history"][-1]
 		np.testing.assert_array_equal(result.working_array, values * factor)
 		np.testing.assert_array_equal(
@@ -795,6 +798,8 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 
 	def execute(content_hash):
 		timeline = []
+		initial = state(configs, values)
+		initial.artifacts["timings"] = []
 		def observe(label):
 			return lambda span: timeline.append((
 				label, span.phase.value,
@@ -802,7 +807,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 			))
 		result = executor.execute(
 			decision,
-			state(configs, values),
+			initial,
 			(SourceStage(values, calls), MutatingTailStage(2)),
 			configs,
 			runtime_identity={"dataset": {"content_hash": content_hash}},
@@ -811,6 +816,7 @@ def test_invalidation_corruption_recovery_eviction_and_sampled_verification(tmp_
 			cache_verify_execution_observer=observe("verify"),
 			cache_observer=lambda event: timeline.append(("cache", event.status, ())),
 		)
+		assert [item["step"] for item in result[0].artifacts["timings"]] == ["test.source", "test.tail"]
 		return result[0], result[1], timeline
 
 	_first, event, timeline = execute("a" * 64)

@@ -152,13 +152,14 @@ def test_sequential_span_reports_truthful_single_member_wall_time():
 	assert all(event[-1] is state.source_window for event in stage_events)
 
 
-def test_fused_process_span_returns_bounded_member_aggregates_once():
+def test_fused_process_span_returns_bounded_member_aggregates_once(capsys):
 	events = []
 	shape = ProjOrder(Theta=6, Y=3, X=8)
 	with PipelineRunContext(max_workers=2) as context:
 		working = context.storage.allocate(shape, np.float32, role="telemetry_input")
 		working.array().fill(0)
 		state = _state(working, storage=context.storage, executor=context.executor)
+		state.artifacts["timings"] = []
 		pipeline = Pipeline(
 			[_AddSinogramStage("test.first", 1), _AddSinogramStage("test.second", 2)],
 			initial_layout=ProjOrder,
@@ -178,6 +179,11 @@ def test_fused_process_span_returns_bounded_member_aggregates_once():
 	assert [timing.worker.invocation_count for timing in completed.member_timings] == [3, 3]
 	assert all(timing.worker.sum_seconds >= timing.worker.maximum_seconds
 		for timing in completed.member_timings)
+	span, = state.artifacts["timings"]
+	_, statement = _time_lines(capsys.readouterr().out)[0]
+	for member, timing in zip(span["members"], completed.member_timings, strict=True):
+		assert member["worker_seconds"] == round(timing.worker.sum_seconds, 3)
+		assert f"{member['step']} {member['worker_seconds']:.3f} s" in statement
 	assert completed.managed_allocation_changes == ()
 
 
@@ -218,12 +224,12 @@ def test_failure_and_interruption_retain_span_context(stage, phase, error_type):
 	assert terminal.coordinator_wall_seconds is not None
 
 
-def _time_lines(err):
+def _time_lines(output):
 	"""(step, statement) of each operator TIME line written by the canonical Logger."""
 
 	return [
 		(fields[1].strip(), json.loads(fields[6]))
-		for fields in (line.split("|", 6) for line in err.splitlines())
+		for fields in (line.split("|", 6) for line in output.splitlines())
 		if len(fields) == 7 and fields[0].strip() == "TIME"
 	]
 
@@ -248,12 +254,12 @@ def test_operator_log_has_one_time_line_per_stage_and_fused_span_per_window(caps
 			))
 			context.storage.retire(working, role="telemetry_input")
 
-	lines = _time_lines(capsys.readouterr().err)
+	lines = _time_lines(capsys.readouterr().out)
 	for rows in ("Y 0:3", "Y 3:6"):
 		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
 		assert [step for step, _statement in window] == ["BOUNDED_SINOGRAM", "test.pass", _AfterStage.name]
-		assert window[2][1].startswith(f"{_AfterStage.name} Theta 0:6 {rows} X 0:8 ")
-		assert all(" s" in statement and "RSS" in statement for _step, statement in window)
+		assert window[2][1].startswith(f"Theta 0:6 {rows} X 0:8 ")
+		assert all(" s" in statement for _step, statement in window)
 		fused = window[0][1]
 		assert "test.first" in fused and "test.second" in fused and "worker time" in fused
 		for stage in stages:
@@ -271,7 +277,7 @@ class _BrokenStream:
 
 def test_broken_operator_stream_neither_stops_the_run_nor_leaves_a_span_open(monkeypatch):
 	events = []
-	monkeypatch.setattr("sys.stderr", _BrokenStream())
+	monkeypatch.setattr("sys.stdout", _BrokenStream())
 	Pipeline([_PassStage(), _AfterStage()], validate=False, execution_observer=events.append).run(
 		_state(np.zeros((6, 3, 8), dtype=np.float32))
 	)
@@ -311,7 +317,7 @@ def test_operator_log_has_one_time_line_per_cuda_span(capsys):
 		),
 	)
 
-	lines = _time_lines(capsys.readouterr().err)
+	lines = _time_lines(capsys.readouterr().out)
 	assert [step for step, _statement in lines] == ["CUDA_SINOGRAM", "CUDA_PROJECTION"]
 	(_, sinogram), (_, projection) = lines
 	assert all(stage.name in sinogram for stage in vo) and "; 6 rows;" in sinogram
