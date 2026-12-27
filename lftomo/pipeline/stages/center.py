@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import replace
-import logging
 from pathlib import Path
 from typing import Literal
 
@@ -19,10 +18,8 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.pipeline.runtime import tomopy_requirement
+from lftomo.util.log import LOG, log
 from lftomo.util.shapes import ProjOrder, SinoOrder
-
-
-LOGGER = logging.getLogger(__name__)
 
 
 def _contract(runtime_requirements: tuple[RuntimeRequirement, ...] = ()) -> StageContract:
@@ -465,10 +462,9 @@ class VoCenterStage(Stage):
 		except (ValueError, RuntimeError, ArithmeticError) as error:
 			if self.params.fallback != "entropy_local":
 				raise
-			LOGGER.warning(
-				"center.vo failed with %s; using center.entropy_local fallback",
-				error,
-				exc_info=True,
+			log.write(
+				self.name, f"center.vo failed with {error}; using center.entropy_local fallback",
+				LOG.WARN, write_tb=True,
 			)
 			fallback = EntropyLocalCenterStage(**self.params.fallback_params.model_dump())
 			fallback.contract = replace(fallback.contract, required_pad=replace(

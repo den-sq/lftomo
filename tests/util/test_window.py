@@ -477,6 +477,13 @@ def test_selected_range_must_fit_physical_source_shape():
 		)
 
 
+def test_from_disk_rejects_unknown_suffix(tmp_path):
+	source = tmp_path / "scan.unknown"
+	with pytest.raises(ValueError, match=r"suffix '\.unknown'") as error:
+		TomoDataSet.from_disk(source, CTFov(4, 180, 1), ProjOrder, Y(2))
+	assert str(source) in str(error.value)
+
+
 def test_from_disk_retains_physical_shape_for_selected_output(tmp_path):
 	h5py = pytest.importorskip("h5py")
 	source = tmp_path / "selected.h5"

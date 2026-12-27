@@ -3,18 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import logging
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
 
 from lftomo.pipeline.core import _canonical_pad, Stage
+from lftomo.util.log import LOG, log
 from lftomo.util.shapes import DataRange, ProjOrder, Theta, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
-LOGGER = logging.getLogger(__name__)
 _AXES = {"Theta": Theta, "Y": Y, "X": X}
 
 
@@ -167,7 +166,7 @@ def _dataset_for_axis(
 			"Extent-sensitive windowed Stages use fixed window+padding parity, "
 			"not whole-volume equivalence: " + ", ".join(reversed(sensitive))
 		)
-		LOGGER.warning(message)
+		log.write("Streaming", message, LOG.WARN)
 	return TomoDataSet.from_range(
 		CTFov(metadata.physical_shape.Theta, scan.degrees_per_fov, 1),
 		metadata.physical_shape,

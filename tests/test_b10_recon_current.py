@@ -88,7 +88,7 @@ def test_current_b10_driver_runs_a_global_row_selection(tmp_path):
 
 @pytest.mark.system
 def test_streaming_bac_matches_legacy_driver_on_edge_extended_detector(
-		tmp_path, monkeypatch, caplog,
+		tmp_path, monkeypatch, capsys,
 ):
 	"""Each Theta window matches legacy BAC on the edge-extended detector."""
 
@@ -189,7 +189,7 @@ def test_streaming_bac_matches_legacy_driver_on_edge_extended_detector(
 		window_config=WindowConfig(rows=window_rows, theta=2, axis="Theta"),
 	)[0]
 
-	assert "Extent-sensitive" not in caplog.text
+	assert "Extent-sensitive" not in capsys.readouterr().out
 	for row in range(size):
 		np.testing.assert_allclose(
 			tf.memmap(streaming_output / f"{row:05d}.tif", mode="r"),
