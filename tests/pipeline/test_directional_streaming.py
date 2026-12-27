@@ -597,3 +597,119 @@ def test_y_windows_sharing_no_rows_keep_only_the_prepass_rows(tmp_path, directio
 	_assert_kept_rows_match_rereading(_kept_rows_against_rereading(
 		tmp_path, directional_scan, pipeline, WindowConfig(rows=3), monkeypatch,
 	))
+
+
+def _cuda_handoff_stages(order):
+	return [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {
+			"order": order, "calibration_policy": "required",
+		}},
+		{"kind": "normalize", "algorithm": "weighted", "params": {"device": "cuda"}},
+		{"kind": "filter", "algorithm": "zinger", "params": {"device": "cuda"}},
+		{"kind": "phase", "algorithm": "paganin_filter", "params": {"alpha": 0.5, "device": "cuda"}},
+		{"kind": "phase", "algorithm": "negative_log"},
+		{"kind": "stripe", "algorithm": "vo_sort", "params": {"size": 3, "device": "cuda"}},
+		{"kind": "center", "algorithm": "manual", "params": {"value_px": 7.5, "tilt": 0.01}},
+		{"kind": "recon", "algorithm": "gridrec_cuda", "params": {"circle_mask": False, "lateral_pad": 4}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]
+
+
+@pytest.mark.system
+@pytest.mark.integration
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+def test_y_windows_hand_cuda_projection_rows_to_the_sinogram_span_on_the_device(tmp_path, directional_scan, monkeypatch, order):
+	"""The CUDA sinogram span reads the projection span's rows on the device: same slices, no round trip."""
+
+	pytest.importorskip("cupy")
+	pytest.importorskip("gridrec_gpu")
+	from lftomo.pipeline import Backend, execution
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.storage import CudaBuffer
+
+	pipeline = tmp_path / "pipeline.yaml"
+	stages = _cuda_handoff_stages(order)
+	fused = execution.run_cuda_sinogram_segment
+	inputs = []
+
+	def observe_input(state, *args, **kwargs):
+		buffer = state.working_array
+		inputs.append(buffer)
+		if isinstance(buffer, CudaBuffer):
+			with pytest.raises(TypeError, match="explicit device-to-host transfer"):
+				np.asarray(buffer)
+			assert buffer.shape == state.source_window.internal.shape.to(state.layout)
+			assert all(not isinstance(value, CudaBuffer) for value in state.artifacts.values())
+		else:
+			region = state.source_window.internal
+			index = state.layout.point_index(Y=region.axis_slice("Y"), X=region.axis_slice("X"))
+			assert np.isfinite(np.asarray(buffer)[index]).all()
+		return fused(state, *args, **kwargs)
+
+	monkeypatch.setattr(execution, "run_cuda_sinogram_segment", observe_input)
+
+	def run(output):
+		_write_yaml(pipeline, {"process_workers": 1, "pipeline": stages})
+		events = []
+		result, = run_reconstruction(
+			pipeline, directional_scan, output, Backend(name="numpy", supports_gpu=True),
+			execution_observer=events.append, window_config=WindowConfig(rows=4),
+		)
+		artifacts = result.artifacts
+		assert artifacts["measured_shared_memory_bytes"] <= artifacts["shared_memory_check"]["total"]
+		normalized = [event for event in artifacts["allocation_events"] if event["role"] == "normalized"]
+		assert sum(event["action"] == "retire" for event in normalized) == 4
+		if isinstance(inputs[0], CudaBuffer):
+			# Every planned host output is reusable before the next projection window.
+			assert [event["action"] for event in normalized] == ["allocate", "retire"] + ["alias", "retire"] * 3
+			assert len({event["name"] for event in normalized}) == 1
+		transfers = {kind: [] for kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM)}
+		for event in events:
+			if event.phase.value == "completed" and event.span.kind in transfers:
+				transfers[event.span.kind].append({o.metric: o.value for o in event.resource_observations})
+		paths = sorted(output.glob("slice_*.tif"))
+		return [path.name for path in paths], np.stack([tf.imread(path) for path in paths]), transfers
+
+	names, resident, handed = run(tmp_path / "resident")
+	assert len(inputs) == 4 and all(isinstance(buffer, CudaBuffer) for buffer in inputs)
+	assert all(buffer.array() is None for buffer in inputs)
+	inputs.clear()
+	# A manual center before the stripes ends the projection prefix on the host.
+	# It uses only the scan coordinates, so the reconstruction is the same.
+	stages.insert(5, stages.pop(6))
+	host_names, through_host, copied = run(tmp_path / "host")
+	assert len(inputs) == 4 and all(not isinstance(buffer, CudaBuffer) for buffer in inputs)
+	assert names == host_names == [f"slice_{row:03d}.tif" for row in range(16)]
+	assert np.ptp(resident) > 0
+	np.testing.assert_array_equal(resident, through_host)
+	# Four windows: the projection span downloads nothing and the sinogram span uploads nothing.
+	assert len(handed[ExecutionKind.CUDA_PROJECTION]) == len(handed[ExecutionKind.CUDA_SINOGRAM]) == 4
+	assert all(item["device_to_host"] == 0 for item in handed[ExecutionKind.CUDA_PROJECTION])
+	assert all(item["host_to_device"] == 0 for item in handed[ExecutionKind.CUDA_SINOGRAM])
+	assert all(item["device_to_host"] > 0 for item in copied[ExecutionKind.CUDA_PROJECTION])
+	assert all(item["host_to_device"] > 0 for item in copied[ExecutionKind.CUDA_SINOGRAM])
+
+
+@pytest.mark.system
+@pytest.mark.integration
+def test_cuda_handoff_releases_the_window_on_stripe_failure(tmp_path, directional_scan, monkeypatch):
+	pytest.importorskip("cupy")
+	pytest.importorskip("gridrec_gpu")
+	from lftomo.pipeline import Backend
+	from lftomo.pipeline.stages.stripe import VoSortStripeStage
+
+	pipeline = tmp_path / "pipeline.yaml"
+	_write_yaml(pipeline, {"process_workers": 1, "pipeline": _cuda_handoff_stages("projection")})
+	inputs = []
+
+	def fail(self, row, state):
+		inputs.append(state.working_array)
+		raise RuntimeError("injected stripe failure")
+
+	monkeypatch.setattr(VoSortStripeStage, "run_sinogram", fail)
+	with pytest.raises(RuntimeError, match="injected stripe failure"):
+		run_reconstruction(
+			pipeline, directional_scan, tmp_path / "failed", Backend(name="numpy", supports_gpu=True),
+			window_config=WindowConfig(rows=4),
+		)
+	assert len(inputs) == 1 and inputs[0].array() is None

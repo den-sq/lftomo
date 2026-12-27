@@ -205,6 +205,20 @@ span counts nonfinite values on the device after writing each batch. Only
 the counts return for the usual per-projection QC and failure checks.
 Standalone HoToPy execution keeps its existing device and worker behavior.
 
+In a streaming reconstruction that hands the projection span directly to a
+fused CUDA stripe and Gridrec span, the corrected projections stay on the
+device. The window's `working_array` is a `CudaBuffer` holding just the
+returned region in the input layout. Its source window retains the scan
+coordinates and drops the padding already consumed. An implicit NumPy
+read raises `TypeError`. The device allocation precedes batch sizing, so
+the free-memory budget already accounts for the live rows.
+
+The planned host output is still allocated and retired at the handoff.
+This preserves the shared-memory capacity check and lets later windows
+reuse the allocation. Gridrec replaces the device buffer with its completed
+reconstruction. Span telemetry shows zero projection download bytes and
+zero sinogram upload bytes. Other consumers receive the usual host output.
+
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages accept

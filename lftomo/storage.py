@@ -322,12 +322,17 @@ class StorageBackend(ABC):
 	"""Allocator used by a pipeline run for owned working storage."""
 
 	@staticmethod
-	@contextmanager
-	def cuda_workspace(shape: DataShape, dtype: np.dtype):
-		"""Lease one native device buffer for a bounded coordinator operation."""
+	def _cuda_buffer(shape: DataShape, dtype: np.dtype) -> CudaBuffer:
+		"""Allocate device storage owned by a workspace lease or the working state."""
 		import cupy
 
-		buffer = CudaBuffer(cupy.empty(shape.as_tuple(), dtype=dtype), shape)
+		return CudaBuffer(cupy.empty(shape.as_tuple(), dtype=dtype), shape)
+
+	@classmethod
+	@contextmanager
+	def cuda_workspace(cls, shape: DataShape, dtype: np.dtype):
+		"""Lease one native device buffer for a bounded coordinator operation."""
+		buffer = cls._cuda_buffer(shape, dtype)
 		try:
 			yield buffer
 		finally:

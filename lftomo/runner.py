@@ -65,7 +65,7 @@ from lftomo.pipeline.planning import (
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
 from lftomo.pipeline.validation import _declarations, _fused_reconstruction_start
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
+from lftomo.storage import CudaBuffer, FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -500,6 +500,22 @@ def _window_phases(stages: list[Stage]) -> tuple[int, int | None, bool]:
 	return writer_start, span_start, span_start < reconstruction_start
 
 
+def _device_handoff_start(plan: PipelinePlan) -> int | None:
+	"""Where a window's first phase starts its GPU work, if it ends in a CUDA projection span.
+
+	The span then keeps its rows on the device for the fused CUDA sinogram span that starts the
+	reconstruction phase, and the GPU work starts only once the previous window's reconstruction has
+	finished its own, so one thread issues GPU work at a time.
+	"""
+
+	from lftomo.pipeline.planning import ExecutionKind
+
+	device = (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM)
+	if not plan.segments or plan.segments[-1].kind is not ExecutionKind.CUDA_PROJECTION:
+		return None
+	return next(segment.start for segment in plan.segments if segment.kind in device)
+
+
 def _detached_artifact(value: Any) -> Any:
 	if isinstance(value, ManagedBuffer):
 		return buffer_view(value).copy()
@@ -531,8 +547,14 @@ def _retire_window_state(state: PipelineState, keep: dict[str, Any] | None = Non
 	handles = [state.working_array]
 	handles.extend(state.artifacts.values())
 	# Persistent artifacts are retired when they are replaced or the segment ends.
-	seen = {value.name for value in (keep or {}).values() if isinstance(value, ManagedBuffer)}
+	seen = {
+		value.name for value in (keep or {}).values()
+		if isinstance(value, ManagedBuffer) and not isinstance(value, CudaBuffer)
+	}
 	for value in handles:
+		if isinstance(value, CudaBuffer):
+			value.close()
+			continue
 		if not isinstance(value, ManagedBuffer) or value.name in seen:
 			continue
 		seen.add(value.name)
@@ -782,14 +804,31 @@ def _run_streaming_pipeline(
 			take_kept_rows(state)
 			carry(state)
 		else:
-			prefix = _planned_pipeline(
-				compute_stages[:reconstruction_start], run_scan, backend,
-				state.artifacts, stage_observer, concrete,
-				execution_observer=execution_observer,
-				dataset=dataset, source_window=window,
-				stage_index_offset=stage_index_offset, **input_options(state),
-			)
-			state = prefix.run(state)
+			prefix_stages = compute_stages[:reconstruction_start]
+
+			def planned(begin, end):
+				return _planned_pipeline(
+					prefix_stages[begin:end], run_scan, backend,
+					state.artifacts, stage_observer, concrete,
+					execution_observer=execution_observer,
+					dataset=dataset, source_window=window,
+					stage_index_offset=stage_index_offset + begin, **input_options(state),
+				)
+
+			prefix = planned(0, len(prefix_stages))
+			handoff = _device_handoff_start(prefix.plan) if fused and publish_window is None else None
+			if handoff is None:
+				state = prefix.run(state)
+			else:
+				# One thread issues GPU work at a time: this window reads while the previous one
+				# reconstructs, then its CUDA projection span waits for that reconstruction and hands
+				# its rows to the CUDA sinogram span on the device.
+				if handoff:
+					state = planned(0, handoff).run(state)
+				settle_pending(writing=True)
+				prefix = planned(handoff, len(prefix_stages))
+				prefix._resident_output = True
+				state = prefix.run(state)
 			take_kept_rows(state)
 			carry(state)
 			settle_pending(writing=True)
@@ -799,7 +838,7 @@ def _run_streaming_pipeline(
 				execution_observer=execution_observer,
 				stage_index_offset=stage_index_offset + reconstruction_start,
 				**input_options(state),
-				dataset=dataset, source_window=window,
+				dataset=dataset, source_window=state.source_window,
 			)
 			if publish_window is None:
 				# Reconstruct and write this window while the next one gathers and

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict
 
 from lftomo.config import Recon, Scan
 from lftomo.pipeline.domains import ContractEffect, DataDomain, PRESERVE
-from lftomo.storage import LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, _RETENTION_PIN, buffer_view
+from lftomo.storage import CudaBuffer, LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, SinoOrder
 
 if TYPE_CHECKING:
@@ -606,13 +606,18 @@ def commit_output(
 ) -> PipelineState:
 	"""Publish a filled output, then retire its predecessor after the handoff."""
 
+	return _publish_output(state, output, domain=domain, retire_as=request.retire_input_as)
+
+
+def _publish_output(state: PipelineState, output: TypedBuffer, *, domain=None, retire_as=None) -> PipelineState:
+	"""Replace working storage, including a change of residency within a Stage's output."""
 	result = state.with_array(output, domain=domain)
-	if (
-		state.storage is not None
-		and output is not state.working_array
-		and isinstance(state.working_array, ManagedBuffer)
-	):
-		state.storage.retire(state.working_array, role=request.retire_input_as)
+	previous = state.working_array
+	if previous is not output:
+		if isinstance(previous, CudaBuffer):
+			previous.close()
+		elif state.storage is not None and isinstance(previous, ManagedBuffer):
+			state.storage.retire(previous, role=retire_as)
 	return result
 
 
@@ -840,6 +845,7 @@ class Pipeline:
 		self.execution_observer = execution_observer
 		self.checkpoint = checkpoint
 		self.plan = None
+		self._resident_output = False
 
 	def run(self, state: PipelineState) -> PipelineState:
 		"""Run each Stage sequentially; individual Stages own concurrency."""
@@ -965,10 +971,11 @@ class Pipeline:
 								("host_to_device", uploaded, scope), ("device_to_host", downloaded, returned),
 							))
 
-						run_device_segment = (
-							run_cuda_projection_segment if segment.kind is ExecutionKind.CUDA_PROJECTION
-							else run_cuda_sinogram_segment
-						)
+						run_device_segment = run_cuda_sinogram_segment
+						if segment.kind is ExecutionKind.CUDA_PROJECTION:
+							run_device_segment = run_cuda_projection_segment
+							if self._resident_output and ordinal == len(segments) - 1:
+								run_device_segment = partial(run_cuda_projection_segment, _resident=True)
 						member_samples = tuple(() for _ in segment_stages)
 						state = run_device_segment(
 							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
