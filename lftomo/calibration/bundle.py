@@ -285,7 +285,7 @@ class CalibrationBundle:
 		component: CalibrationComponent,
 		y_start: int | None,
 		y_stop: int | None,
-		temporal_index: int | None,
+		temporal_index: int | np.ndarray | None,
 	) -> tuple[Any, ...]:
 		selection: list[Any] = [slice(None)] * len(component.payload.axes)
 		if "Y" in component.payload.axes:
@@ -303,6 +303,30 @@ class CalibrationBundle:
 		values = component.time_axis.values
 		return np.arange(count, dtype=np.float64) if values is None else np.asarray(values)
 
+	def _time_positions(self, component, queries):
+		"""Locate the measurement at or immediately before each in-range query."""
+		values = self._time_values(component)
+		outside = (queries < values[0]) | (queries > values[-1])
+		if outside.any():
+			raise CalibrationBundleError(
+				f"requested time {queries[outside][0]} is outside component range "
+				f"[{values[0]}, {values[-1]}]"
+			)
+		return values, np.searchsorted(values, queries, side="right") - 1
+
+	def _read_band_shift(self, name: str, projections: np.ndarray) -> np.ndarray:
+		"""Read the selected (dy, magnification) pairs without interpolating across missing slots."""
+		component = self.component(name)
+		values, positions = self._time_positions(component, projections)
+		missing = values[positions] != projections
+		if missing.any():
+			raise ValueError(f"beam schedule has no measurement for projection {projections[missing][0]}")
+		# HDF5 requires strictly increasing fancy indices. Restore acquisition
+		# order, including repeats, after this one bounded payload selection.
+		rows, restore = np.unique(positions, return_inverse=True)
+		selection = self._selection(component, None, None, rows)
+		return self._read_selection(component.payload, selection)[restore]
+
 	def read_time_bracket(
 		self,
 		name: str,
@@ -314,19 +338,9 @@ class CalibrationBundle:
 		"""Read at most two Y-windowed frames bracketing a physical time."""
 
 		component = self.component(name)
-		values = self._time_values(component)
-		if time_value < values[0] or time_value > values[-1]:
-			raise CalibrationBundleError(
-				f"requested time {time_value} is outside component range "
-				f"[{values[0]}, {values[-1]}]"
-			)
-		if time_value == values[0]:
-			before = after = 0
-		elif time_value == values[-1]:
-			before = after = len(values) - 1
-		else:
-			after = int(np.searchsorted(values, time_value, side="right"))
-			before = after - 1
+		values, positions = self._time_positions(component, np.asarray([time_value]))
+		before = int(positions[0])
+		after = before if time_value == values[0] or time_value == values[-1] else before + 1
 		before_array = self._read_selection(
 			component.payload, self._selection(component, y_start, y_stop, before),
 		)

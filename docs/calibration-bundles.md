@@ -459,6 +459,30 @@ components.
 
 ## Two-flat beam tracking normalization
 
+For measured beam motion without exposed air pixels, `normalize.beam_band_shift`
+can also consume a `band_shift.post` endpoint. The calibration owns its
+`white_component`, `dark_component`, `dy` and `magnification`; the existing
+per-projection schedule still owns current shift and stretch. Both poses use
+the pre-flat reference coordinates and the model's `yc`.
+
+For dark-subtracted gains `A0`, `A1`, the stage smooths `log(Ak)` along X to
+obtain beam textures `Lk`. At detector row `y`, it samples the pre texture at
+`u = yc + (y - yc - dy) / m`, and the post texture at
+`v = yc + post.dy + post.magnification * (u - yc)`. The effective gain is
+`exp((1-t)*(log(A0)-L0+L0(u)) + t*(log(A1)-L1+L1(v)))`, where `t` is global
+acquisition fraction. Darks use the same chronological fraction. Detector
+texture remains at its detector pixel; only the smoothed beam texture moves.
+Neither flat is interpolated through an air-mask fit. Motion may reverse or
+change stretch independently of translation.
+
+This assumes the measured beam texture is distinguishable from sample
+structure, and that residual amplitude/detector drift can be blended between
+the endpoints. Two flats cannot identify arbitrary intervening changes.
+An additional endpoint residual is disallowed in this mode because it would
+supply a second correction for the same endpoint evolution. The default
+single-flat mode is unchanged. Both modes reuse managed calibration artifacts,
+bounded cubic row work and the existing optional CUDA path.
+
 `normalize.beam_tracking` is the order-aware replacement for weighted
 normalization when pre/post beam structure drifts during a scan. It accepts
 projection or sinogram layout, prefers projection order, preserves layout, and
