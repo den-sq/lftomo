@@ -172,3 +172,60 @@ FFT intermediates and allocator cache separately from the CuPy pool. The
 span counts nonfinite values on the device after writing each batch. Only
 the counts return for the usual per-projection QC and failure checks.
 Standalone HoToPy execution keeps its existing device and worker behavior.
+
+## Managed sinogram execution
+
+The Vo dead, large, sorting and ordered-family stages accept
+`device: cuda`. Adjacent enabled CUDA stripe stages use a `CUDA_SINOGRAM` span; only
+[stages that change nothing](api-pipeline.md#stages-that-change-nothing) may
+stand between them. The coordinator
+uploads each assigned detector row once, applies the authored sequence on
+device, and downloads the corrected row. The same bounded-work declarations
+used for the CPU path supply the logical work planes. Their CUDA leases are
+sized for one all-angle row. Sorting, median filtering and interpolation can
+also allocate native CuPy temporaries, about 12 rows' worth at the largest.
+The span reports sinogram transfer bytes. GPU and CPU sorting may assign tied
+ranks differently, and their floating-point reductions can differ. Validate
+numerical and reconstructed image effects on the intended data.
+
+The backend leases up to two device blocks of two rows each. The
+coordinator accounts for cached CuPy allocations, the pool limit and
+temporary work when choosing block sizes. A block can be reused once its
+last consumer has finished.
+
+Each row is gathered on the host into one of two page-locked staging rows
+(`StorageBackend.cuda_host_workspace`) and copied on a non-blocking stream,
+so the next rows cross PCIe while the current row computes. Downloads of
+corrected rows use two more staging rows on the same stream. Each span owns
+two staging threads, one for uploads and one for downloads. They only copy
+between page-locked and host buffers (NumPy releases the GIL while copying),
+queue copies and wait for events of work already queued, while the
+coordinator keeps launching kernels. The run context releases cached pinned pages on exit.
+The shared-memory estimate excludes page-locked staging. Each span logs
+its device block plan and page-locked bytes at `INFO`.
+
+When `recon.gridrec_cuda` follows the CUDA stripe stages, the planner extends the
+span through it; `center.manual` Stages between them only supply the center
+artifact and run first, so they do not break it. The span reconstructs each
+slice pair from the device rows: a device copy fills Gridrec's `(Theta, 2, X)`
+band with the pair's input columns, and only the reconstructed planes return
+to the host. Any other Stage between them, or a CPU stripe Stage, ends the span as
+before; a Stage that changes nothing does not, so the span and its fused
+reconstruction are the same as without it. The runner starts a window's
+reconstruction phase (its background recon-and-write thread) at the first
+Stage of such a span, so the next
+window's gather overlaps the whole span. The gather's eight coordinator
+threads (`distribute_npy_read`) slow the span: on 8-row AAA588 windows with
+writes discarded, spans that overlap a gather took 9.75 s against 9.05 s
+without one, and the Vo host loop 7.28 s against 6.92 s. A gather on the run's
+worker processes was measured and not kept: it takes 0.8 s instead of 4.2 s
+and leaves the Vo host loop at 6.87 s, but the span is as slow (9.83 s), and
+its tasks would share the pool with the writer thread's slice writes, a
+failure of either stopping the other. The next window's Vo no longer
+overlaps this window's writer; instead the writer overlaps the next window's
+span: the next span waits only for this window's reconstruction, and windows
+are still written one at a time, in order. This keeps one more
+reconstruction window in shared memory while it is written (8.7 GB for 16
+slices of 11,632 columns), which the shared-memory capacity check counts. The
+span reports the row upload as `sinogram_data` and the plane download as
+`reconstruction_data`.
