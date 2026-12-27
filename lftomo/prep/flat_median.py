@@ -282,11 +282,17 @@ def generate_four_map_medians(
 	orientation: Orientation = "identity",
 	region: DetectorRegion | None = None,
 	build_parameters: dict[str, Any] | None = None,
+	device: Literal["cpu", "cuda"] = "cpu",
 ) -> FourMapMedianResult:
 	"""Median-combine four frame series with memory proportional to one Y chunk."""
 
 	if y_chunk < 1:
 		raise ValueError("y_chunk must be positive")
+	if device not in ("cpu", "cuda"):
+		raise ValueError("four-map median device must be cpu or cuda")
+	xp = np
+	if device == "cuda":
+		import cupy as xp
 	region, output_shape = _validate_sources(sources, orientation, region)
 	target = Path(output_dir).expanduser().resolve()
 	if target.exists():
@@ -332,12 +338,13 @@ def generate_four_map_medians(
 						frames, dtype=np.result_type(frames.dtype, np.float32), copy=True,
 					)
 					working[~finite] = np.nan
-					median = np.nanmedian(working, axis=0, overwrite_input=True)
+					median = xp.nanmedian(xp.asarray(working), axis=0, overwrite_input=True)
 				else:
 					# A reader may return a writable disk-backed view. Never let NumPy's
 					# in-place selection/sort mutate calibration source files.
-					median = np.median(frames, axis=0, overwrite_input=False)
-				output[local_start:local_stop] = median.astype(np.float32, copy=False)
+					median = xp.median(xp.asarray(frames), axis=0, overwrite_input=False)
+				values = median.astype(np.float32, copy=False)
+				output[local_start:local_stop] = values if device == "cpu" else xp.asnumpy(values)
 			output.flush()
 			del output
 			nonfinite_counts[name] = nonfinite_count

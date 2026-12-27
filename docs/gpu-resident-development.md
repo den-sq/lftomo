@@ -1,0 +1,131 @@
+# CUDA execution and storage
+
+## Managed projection execution
+
+The beam model accepts measured pre/post gains and darks. See the endpoint
+contract in [calibration bundles](calibration-bundles.md). When an enabled
+CUDA alpha Paganin filter precedes an enabled negative-log stage, the planner
+selects one `CUDA_PROJECTION` segment. Only
+[stages that change nothing](api-pipeline.md#stages-that-change-nothing), such
+as a disabled negative log, may stand between them. The filter writes the
+working dtype into the leased planes and negative log consumes that view. The
+point operation honors the configured clipping and sign. Only the rows the
+Stage after the span reads, which its last member writes, are downloaded. The
+same leases back a standalone CUDA filter.
+CuPy controls the temporary FFT allocations and its allocator cache.
+
+The span reports projection upload and download bytes. Filter upload and FFT
+workspace are separate costs. The segment's coordinator time includes the
+completed downloads. Other stage boundaries retain their own storage and
+dispatch behavior.
+
+### Projection batches
+
+The span processes runs of up to `K` consecutive assigned projections
+together. `K` is as many projections as fit a 2 GiB device budget at 64 bytes
+per read-canvas sample, at most half the free device memory (counting CuPy's
+cached blocks, within `CUPY_GPU_MEMORY_LIMIT`), and at most the window's
+assigned projections; for an AAA588 Theta window, whose read canvas
+is 90 x 11,905 samples, it is 31. The span owns the upload, each batch's
+kernel chain and the download, with a CUDA normalizer at its head as without
+one. It takes the plane shapes and each batch's projections from the head
+Stage's read window, and the downloaded region from its last member's write
+window: the rows the next Stage reads. The held rows and columns outside it,
+such as the padding only Paganin reads, stay on the device, and no later Stage
+reads them on the host. The storage backend leases two `(K, Y, X)` upload
+blocks in the source dtype, two blocks of the downloaded region in the working
+dtype and, for a normalizer, one working block. Kernels and their temporaries
+run on the current CuPy stream, so later spans and stages reuse the same pool
+arena. The two non-blocking copy streams can upload and download batches
+while the next batch is computed. The host waits before reusing a slot.
+
+Every member applies to a `(K, Y, X)` block with the result each plane would
+have alone: the zinger median is 1 x 3 x 3, float32 Paganin transforms four planes at a time, float64 Paganin
+transforms each plane with the earlier transform pair, and negative log is a
+point operation. Edge rows and columns are generated per plane. A float32
+Paganin remainder of fewer than four planes is padded with zero planes, so
+one cuFFT plan pair per canvas serves every batch and window. CuPy caches
+the pair outside the batch budget.
+
+The float64 path preserves the per-projection transform. Tests allow for
+float32 rounding across cuFFT versions and hardware.
+
+### Detector projection kernels
+
+Set `filter.zinger.params.device` to `cuda` to run the transmission median
+on device. If it follows CUDA beam-band normalization, both stages use the
+same device planes through generated-edge handling. The host calibration bundle
+and its prepared maps remain the run-owned calibration source.
+
+### Weighted normalization
+
+`normalize.weighted` also accepts `device: cuda`. Like CUDA beam-band
+normalization, it starts the `CUDA_PROJECTION` segment when an enabled CUDA
+projection kernel follows it. The planner admits a CUDA Stage with a
+`_cuda_source` method at the head of the span, and the span calls that method
+by the same rule. Once per window it returns the work-dtype output the span
+downloads into, the kernel that fills a batch's planes from their raw upload,
+and the call that checks the window after its batches and binds the output.
+The span runs that kernel on each batch before the following members'
+kernels. For example:
+
+```yaml
+- kind: normalize
+  algorithm: weighted
+  params: {device: cuda, pre_subtracted: true}
+- kind: filter
+  algorithm: zinger
+  params: {device: cuda}
+- kind: phase
+  algorithm: paganin_filter
+  params: {device: cuda, alpha: 0.06}
+- kind: phase
+  algorithm: negative_log
+```
+
+Each raw projection is uploaded once, in its source dtype, in a batch of
+leased planes. A big-endian source, which HDF5 or TIFF input can supply, is
+converted to native byte order on the host as it is staged, because CuPy has no
+non-native dtypes. The Stage writes the normalized working dtype into a leased
+working block, which the following kernels and negative log consume. The
+rows the Stage after the span reads are downloaded once. The `flat_fields`
+artifact stays the run-managed host calibration, and its selected maps are
+uploaded once per window. Without a following CUDA kernel, the Stage runs as a
+span of its own, which downloads the normalizer's whole write window. The
+span's upload counts the raw projections and its download counts the
+work-dtype output. Calibration upload is a separate cost.
+
+Weighted normalization calls the CPU function through CuPy, on a batch and the window
+over its projections. Each projection's position in the physical Theta range
+is computed on the device from that window, as the same float64 division of
+integers the host makes. The blended maps, subtraction and division are
+float64 and rounded once to float32. A zero
+gain takes the smallest nonzero gain magnitude of its projection. These are
+correctly rounded IEEE operations, and the CUDA and CPU outputs were
+bit-identical on the RTX A6000 where this was tested. The tests require
+agreement within float32 tolerance. No batch synchronizes the host: weights,
+blends and the zero-gain replacement stay on the device, and a projection whose
+gain map is all zero is reported once the window's batches are done. The
+float64 maps and intermediates of a batch are CuPy allocations, additional to
+managed storage. `timing_source` is accepted, but neither path uses it: the
+weights come from the projection's index in the physical Theta range.
+
+### Beam-band normalization and BAC
+
+CUDA beam-band normalization casts a raw batch to the working dtype on the
+device. The bundle reads the measured shift and magnification for the batch
+in one selection, using the dataset's acquisition indices. Missing slots
+still fail. The same spline code computes the weights on the host for a
+single CPU plane or an entire CUDA batch. The GPU leases two float64
+accumulators and two float32 fields per plane for up to 64 rows at a time.
+Calibration planes remain run artifacts. Generated edges use the same
+physical window as the reader.
+
+An enabled `phase.bac` with `device: cuda` can consume a CUDA projection
+span. The span binds HoToPy's operator once to the window's published
+`bac_hotopy_kernel`. Torch borrows the planes via DLPack and runs HoToPy on
+the same CUDA stream in groups of up to four planes. Torch owns its complex
+FFT intermediates and allocator cache separately from the CuPy pool. The
+span counts nonfinite values on the device after writing each batch. Only
+the counts return for the usual per-projection QC and failure checks.
+Standalone HoToPy execution keeps its existing device and worker behavior.
