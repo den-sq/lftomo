@@ -10,7 +10,7 @@ from lftomo.calibration import (
 	BeamBandShiftModel, CalibrationBuildSession, CalibrationBundle, CalibrationManifest, stream_sha256,
 )
 from lftomo.config import Recon, Scan, StageConfig
-from lftomo.pipeline import LocalArray, PipelineRunContext
+from lftomo.pipeline import Backend, LocalArray, Pipeline, PipelineRunContext
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.stages import BeamBandShiftNormalizeStage, create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
@@ -182,11 +182,48 @@ def test_band_shift_model_roundtrips_as_component_authority(tmp_path):
 	assert model.yc == 32
 	assert model.residual_component == "residual"
 	stage = create_stage(StageConfig(kind="normalize", algorithm="beam_band_shift"))
-	assert stage.params.model_dump() == {"schedule_component": "beam_schedule"}
+	assert stage.params.model_dump() == {"schedule_component": "beam_schedule", "device": "cpu"}
 	assert stage.contract.accepts_domain == (DataDomain.RAW,)
 	assert stage.contract.produces_domain is DataDomain.TRANSMISSION
 	with pytest.raises(ValueError, match="nonzero dy_end"):
 		BeamBandShiftModel(yc=32, residual_component="residual")
+
+
+def test_cuda_band_shift_rejects_cpu_backend_before_preparation(tmp_path):
+	data, _transmission, scan, ref = _fixture(tmp_path)
+	stage = create_stage(StageConfig(
+		kind="normalize", algorithm="beam_band_shift", params={"device": "cuda"},
+	))
+	state = _state(data, scan, ref)
+	with pytest.raises(TypeError, match="GPU-capable backend"):
+		stage.run(state)
+	assert set(state.artifacts) == {"calibration_bundle"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("post", [False, True])
+def test_cuda_band_shift_recovers_object_transmission(tmp_path, layout, post):
+	pytest.importorskip("cupy")
+	data, transmission, scan, ref = _fixture(tmp_path, post=post, residual=not post)
+	state = _state(data, scan, ref, layout)
+	expected = np.broadcast_to(transmission, data.shape)
+	if layout is SinoOrder:
+		expected = expected.transpose(1, 0, 2)
+	config = StageConfig(
+		kind="normalize", algorithm="beam_band_shift", params={"device": "cuda"},
+	)
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(state.working_array.shape, state.working_array.dtype)
+		buffer.array()[...] = np.asarray(state.working_array)
+		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.RAW,
+		).run(state)
+
+		np.testing.assert_allclose(np.asarray(result.working_array), expected, rtol=2e-6, atol=2e-7)
+		assert result.domain is DataDomain.TRANSMISSION
 
 
 def test_schedule_queries_acquisition_slots_after_dropped_and_selected_frames(tmp_path):
@@ -197,6 +234,51 @@ def test_schedule_queries_acquisition_slots_after_dropped_and_selected_frames(tm
 	result = BeamBandShiftNormalizeStage().run(state)
 	np.testing.assert_allclose(np.asarray(result.working_array),
 		np.broadcast_to(transmission[19:27], data[1:7:2, 19:27].shape), rtol=5e-7, atol=1e-7)
+
+
+@pytest.mark.integration
+def test_cuda_band_shift_batches_query_each_plane_s_acquisition_slot(tmp_path, monkeypatch):
+	"""Each plane of a CUDA projection batch takes the beam pose of its own projection of a thinned read."""
+	pytest.importorskip("cupy")
+	from lftomo.pipeline import execution
+
+	acquisition_indices = [0, 2, 3, 6, 7, 9, 12]
+	data, transmission, scan, ref = _fixture(tmp_path, acquisition_indices=acquisition_indices)
+	state = _state(data[1:7:2, 19:27], scan, ref, theta_start=1, theta_stride=2, y_start=19,
+		backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset = replace(state.dataset, acquisition_indices=np.asarray(acquisition_indices))
+	# Batches of two planes of 8 x 48 samples: projections 1 and 3, then 5.
+	monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 2 * 8 * 48 * execution._CUDA_SAMPLE_BYTES)
+	result = BeamBandShiftNormalizeStage(device="cuda").run(state)
+	np.testing.assert_allclose(np.asarray(result.working_array),
+		np.broadcast_to(transmission[19:27], data[1:7:2, 19:27].shape), rtol=2e-6, atol=2e-7)
+
+
+@pytest.mark.integration
+def test_cuda_band_shift_hdf5_schedule_restores_acquisition_order_and_requires_exact_times(tmp_path):
+	pytest.importorskip("cupy")
+	import h5py
+
+	slots = np.array([0, 2, 3, 6, 7, 9, 12])
+	data, transmission, scan, ref = _fixture(tmp_path, acquisition_indices=slots.tolist(), height=72)
+	bundle = CalibrationBundle.open(ref.manifest_path)
+	document = bundle.manifest.model_dump(mode="json")
+	payload = document["components"]["beam_schedule"]["payload"]
+	path = ref.root / "schedule.h5"
+	with h5py.File(path, "w") as handle:
+		handle["measured"] = np.load(ref.root / payload["path"])
+	payload.update(path=path.name, dataset="measured", format="hdf5", sha256=stream_sha256(path))
+	ref.manifest_path.write_text(CalibrationManifest.model_validate(document).to_yaml())
+	order = [6, 3, 3, 1, 0, 4, 2]
+	state = _state(data[order], scan, ref, backend=Backend(name="numpy", supports_gpu=True))
+	state.dataset = replace(state.dataset, acquisition_indices=slots[order])
+	stage = BeamBandShiftNormalizeStage(device="cuda")
+	result = stage.run(state)
+	np.testing.assert_allclose(np.asarray(result.working_array),
+		np.broadcast_to(transmission, data.shape), rtol=2e-6, atol=2e-7)
+	state.dataset = replace(state.dataset, acquisition_indices=np.array([0, 1, 3, 6, 7, 9, 12]))
+	with pytest.raises(ValueError, match="no measurement for projection 1"):
+		stage.run(state)
 
 
 @pytest.mark.system

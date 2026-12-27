@@ -6,11 +6,13 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
+	Backend,
 	LocalArray,
 	DataDomain,
 	DomainCompatibilityError,
 	PRESERVE,
 	Pipeline,
+	PipelineRunContext,
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import (
@@ -93,6 +95,160 @@ def test_split_phase_algorithms_are_registered_with_true_domain_effects():
 	assert first.contract.produces_domain is PRESERVE
 	assert terminal.occurrence_id == "terminal-log"
 	assert terminal.contract.produces_domain is DataDomain.ATTENUATION
+
+
+@pytest.mark.parametrize("params", [
+	{"slope": 1e-9},
+	{"material_alpha": 1.0},
+	{"envelope_m": 0.1},
+])
+def test_cuda_paganin_rejects_unsupported_material_retrieval(params):
+	with pytest.raises(ValueError, match="CUDA Paganin supports the alpha filter only"):
+		PaganinFilterStage(device="cuda", **params)
+
+
+def test_cuda_paganin_rejects_terminal_variant_and_cpu_backend():
+	with pytest.raises(ValueError, match="only by phase.paganin_filter"):
+		PaganinStage(device="cuda")
+	with pytest.raises(ValueError, match="requires GPU"):
+		validate_pipeline(
+			[PaganinFilterStage(device="cuda")], _scan(),
+			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+		)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_paganin_matches_cpu_transmission(layout):
+	pytest.importorskip("cupy")
+	expected = _fixture(layout)
+	actual = expected.copy()
+	_run([PaganinFilterStage(alpha=2)], expected, layout)
+	config = StageConfig(
+		kind="phase", algorithm="paganin_filter", params={"alpha": 2, "device": "cuda"},
+	)
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(layout(*actual.shape), actual.dtype)
+		buffer.array()[...] = actual
+		state = attach_source_geometry(
+			working_array=buffer, scan=_scan(), recon=Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, storage=context.storage, executor=context.executor,
+		)
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.TRANSMISSION,
+		).run(state)
+
+		np.testing.assert_allclose(np.asarray(result.working_array), expected, rtol=2e-6, atol=2e-7)
+		assert result.domain is DataDomain.TRANSMISSION
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("batch", [1, 2, 3])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_cuda_phase_log_consumes_leased_projection_batches(layout, batch, precision, monkeypatch):
+	cp = pytest.importorskip("cupy")
+	from lftomo.pipeline import execution
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages import phase
+	from lftomo.storage import CudaBuffer
+
+	actual = _fixture(layout)
+	expected = actual.copy()
+	params = {"epsilon": .4, "maximum": .9, "invert": True}
+	_run([PaganinFilterStage(alpha=2, precision=precision), NegativeLogStage(**params)], expected, layout)
+
+	retired = []
+	log_blocks = []
+	original_log = phase._negative_log
+	original_close = CudaBuffer.close
+
+	def log(image, **options):
+		assert isinstance(image, cp.ndarray) and image.ndim == 3
+		log_blocks.append(image.shape[0])
+		return original_log(image, **options)
+
+	def close(buffer):
+		original_close(buffer)
+		retired.append(buffer.array() is None)
+
+	monkeypatch.setattr(phase, "_negative_log", log)
+	monkeypatch.setattr(CudaBuffer, "close", close)
+	# A budget of ``batch`` planes per upload: 16 x 16 samples at 64 bytes each.
+	monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", batch * 16 * 16 * execution._CUDA_SAMPLE_BYTES)
+	config = StageConfig(kind="phase", algorithm="negative_log")
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(layout(*actual.shape), actual.dtype)
+		handle.array()[...] = actual
+		state = attach_source_geometry(
+			working_array=handle, scan=_scan(), recon=Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, storage=context.storage, executor=context.executor,
+		)
+		events = []
+		result = Pipeline(
+			[PaganinFilterStage(alpha=2, device="cuda", precision=precision), NegativeLogStage(**params)],
+			backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=layout, initial_domain=DataDomain.TRANSMISSION,
+			execution_observer=events.append,
+		).run(state)
+		assert result.working_array is handle
+		np.testing.assert_allclose(handle.array(), expected, rtol=2e-6, atol=2e-7)
+	assert result.domain is DataDomain.ATTENUATION
+	# Each batch of at most ``batch`` projections is filtered and logged on
+	# device; every lease is released.
+	assert log_blocks == [batch] * (3 // batch) + [3 % batch] * (3 % batch > 0)
+	assert retired and all(retired)
+	assert len(events) == 2 and events[-1].span.kind is ExecutionKind.CUDA_PROJECTION
+	assert {r.metric: r.value for r in events[-1].resource_observations} == {
+		"host_to_device": actual.nbytes, "device_to_host": actual.nbytes,
+	}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_cuda_projection_span_fits_its_batches_to_the_pool_limit(precision, monkeypatch):
+	"""Under a CuPy pool limit the span takes smaller batches and keeps the result."""
+	cp = pytest.importorskip("cupy")
+	from lftomo.pipeline.stages import phase
+
+	rng = np.random.default_rng(31)
+	actual = rng.uniform(0.3, 0.9, size=(3, 40, 600)).astype(np.float32)
+	expected = actual.copy()
+	stages = [PaganinFilterStage(alpha=2, precision=precision), NegativeLogStage()]
+	_run(stages, expected, ProjOrder)
+	blocks = []
+	original_log = phase._negative_log
+
+	def log(image, **options):
+		blocks.append(image.shape[0])
+		return original_log(image, **options)
+
+	monkeypatch.setattr(phase, "_negative_log", log)
+	config = StageConfig(kind="phase", algorithm="negative_log")
+	pool = cp.get_default_memory_pool()
+	limit = pool.get_limit()
+	pool.free_all_blocks()
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(ProjOrder(*actual.shape), actual.dtype)
+		handle.array()[...] = actual
+		state = attach_source_geometry(
+			working_array=handle, scan=_scan(), recon=Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, storage=context.storage, executor=context.executor,
+		)
+		# 7 MiB more than in use: half of it holds two 40 x 600 planes at 64
+		# bytes per sample, and the rest the filter, its transforms and plans.
+		pool.set_limit(size=pool.used_bytes() + (7 << 20))
+		try:
+			Pipeline(
+				[PaganinFilterStage(alpha=2, device="cuda", precision=precision), NegativeLogStage()],
+				backend=Backend(name="numpy", supports_gpu=True),
+				initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+			).run(state)
+		finally:
+			pool.set_limit(size=limit)
+		np.testing.assert_allclose(handle.array(), expected, rtol=2e-6, atol=2e-7)
+	assert blocks == [2, 1]
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])

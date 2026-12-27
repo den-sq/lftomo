@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from typing import Literal
 
 import numpy as np
 from pydantic import Field
 
 from lftomo.pipeline.core import (
 	BoundedWorkRequest, BufferSpec, PadRequirement, PipelineState,
-	ProjectionStage, StageContract, StageParams,
+	ProjectionStage, ResourceHints, RuntimeRequirement, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.pipeline.stages.read import _fill_generated_edges, _projection_write_region
 from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
@@ -36,16 +38,27 @@ class ZingerFilterStage(ProjectionStage):
 
 	class Params(StageParams):
 		enabled: bool = True
+		device: Literal["cpu", "cuda"] = "cpu"
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
-		return replace(
-			cls.contract, mutates_input=params.enabled, no_op=not params.enabled,
-			required_pad=cls.contract.required_pad if params.enabled else PadRequirement(),
-		)
+		contract = replace(cls.contract, mutates_input=params.enabled, no_op=not params.enabled,
+			required_pad=cls.contract.required_pad if params.enabled else PadRequirement())
+		if not params.enabled or params.device == "cpu":
+			return contract
+		return replace(contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(capability="cupy-cuda", package="cupy",
+				module="cupy", probe_attributes=("asarray",),
+				corrective_action="install a CuPy build compatible with the CUDA runtime"),))
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.enabled and self.params.device == "cuda":
+			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
+				reason="the coordinator filters projections in a leased CUDA plane")
 
 	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
-		if not self.params.enabled:
+		if not self.params.enabled or self.params.device == "cuda":
 			return ()
 		return tuple(BoundedWorkRequest(
 			f"_zinger_{name}", BufferSpec(shape, dtype), f"zinger_{name}",
@@ -57,6 +70,27 @@ class ZingerFilterStage(ProjectionStage):
 			"_zinger_median", BufferSpec(replace(input_spec.shape.to(ProjOrder), Theta=1), input_spec.dtype),
 			"zinger_median", required_for_fallback=True, per_worker=True,
 		),)
+
+	def run(self, state):
+		if self.params.device == "cuda" and self.params.enabled:
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def cuda_kernel(self, state):
+		"""Filter a ``(K, Y, X)`` block of planes, each with its own 3x3 median."""
+		import cupy
+		from cupyx.scipy.ndimage import median_filter
+
+		selection, local = _projection_write_region(state, self)
+
+		def apply(planes):
+			median = median_filter(planes, size=(1, 3, 3), mode="nearest")
+			result = cupy.where(planes > 1.5 * median, median, planes)
+			_fill_generated_edges(result[(slice(None), *selection)], local, ProjOrder)
+			return result
+
+		return apply
 
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> None:
 		if not self.params.enabled:

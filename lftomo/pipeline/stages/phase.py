@@ -22,6 +22,7 @@ from lftomo.pipeline.core import (
 	run_artifact,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
 from lftomo.prep.phase import (
 	_wavelength,
 	negative_log as _negative_log,
@@ -96,6 +97,15 @@ def _managed_phase_filter(
 		out[...] = values()
 
 	return run_artifact(state, request, build)
+
+
+# Planes per float32 Paganin transform on CUDA. A cuFFT plan's work area grows
+# with its batch, and CuPy's plan cache keeps it after the span: about 20
+# bytes per sample and direction for a width with a large prime factor, such
+# as 11,905 = 5 x 2,381, and 4 for a smooth one. Four planes ran within 7% of
+# a 31-plane transform on an RTX A6000; their plan pair holds 165 MiB on a
+# 90 x 11,905 canvas and 32 MiB on the 88 x 11,760 one of an AAA588 span.
+_CUDA_FFT_PLANES = 4
 
 
 def _phase_precision(params) -> str:
@@ -366,6 +376,7 @@ class PaganinFilterStage(ProjectionStage):
 
 	class Params(_PaganinParams):
 		enabled: bool = True
+		device: Literal["cpu", "cuda"] = "cpu"
 		slope: float | None = Field(default=None, gt=0)
 		material_alpha: float = 0.0
 		envelope_m: float | list | None = None
@@ -374,6 +385,13 @@ class PaganinFilterStage(ProjectionStage):
 
 		@model_validator(mode="after")
 		def validate_material_line(self):
+			if self.device == "cuda" and (
+				self.slope is not None or self.material_alpha != 0 or self.envelope_m is not None
+			):
+				raise ValueError(
+					"CUDA Paganin supports the alpha filter only; "
+					"slope/material retrieval requires device='cpu'"
+				)
 			if self.material_alpha != 0 and (self.slope is None or self.envelope_m is None):
 				raise ValueError("nonzero material_alpha requires slope and envelope_m")
 			if self.envelope_m is not None and self.slope is None:
@@ -382,8 +400,21 @@ class PaganinFilterStage(ProjectionStage):
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
+		contract = cls.contract
+		if params.device == "cuda":
+			if cls.name != "phase.paganin_filter":
+				raise ValueError("CUDA execution is supported only by phase.paganin_filter")
+			if params.enabled:
+				contract = replace(
+					contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+					runtime_requirements=(RuntimeRequirement(
+						capability="cupy-cuda", package="cupy", module="cupy",
+						probe_attributes=("asarray", "asnumpy", "fft"),
+						corrective_action="install a CuPy build compatible with the CUDA runtime",
+					),),
+				)
 		if params.enabled:
-			return replace(cls.contract, required_pad=PaganinPadRequirement(
+			return replace(contract, required_pad=PaganinPadRequirement(
 				alpha=params.alpha if params.slope is None else None, slope=params.slope,
 				pad_decay_lengths=params.pad_decay_lengths,
 			))
@@ -397,6 +428,51 @@ class PaganinFilterStage(ProjectionStage):
 			required_pad=PadRequirement(),
 			no_op=True,
 		)
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.enabled and self.params.device == "cuda":
+			self.dispatch = DispatchSpec(
+				DispatchKind.ENGINE, "internal_core_budget",
+				reason="one coordinator owns transient CUDA arrays and cuFFT work",
+			)
+
+	def run(self, state: PipelineState) -> PipelineState:
+		if not self.params.enabled or self.params.device == "cpu":
+			return super().run(state)
+		from lftomo.pipeline.execution import run_cuda_projection_segment
+
+		return run_cuda_projection_segment(state, (self,))
+
+	def cuda_kernel(self, state: PipelineState):
+		"""Bind the canonical filter to the device for a batch of ``(K, Y, X)`` planes.
+
+		float32 transforms ``_CUDA_FFT_PLANES`` planes at a time and pads a
+		shorter remainder with zero planes, so one cuFFT plan pair per canvas
+		serves every batch. float64 keeps the original single-plane transform
+		pair, so each plane matches earlier outputs.
+		"""
+		import cupy
+
+		self.prepare_projections(state)
+		transfer = cupy.asarray(buffer_view(state.artifacts["phase_filter"]))
+		single = transfer.dtype == np.float64
+		chunk = 1 if single else _CUDA_FFT_PLANES
+
+		def apply(planes):
+			result = cupy.empty_like(planes)
+			for start in range(0, len(planes), chunk):
+				block = planes[start:start + chunk]
+				count = len(block)
+				if single:
+					block = block[0]
+				elif count < chunk:
+					block = cupy.concatenate((block, cupy.zeros((chunk - count, *block.shape[1:]), block.dtype)))
+				filtered = _paganin_filter(block, transfer, array_namespace=cupy)
+				result[start:start + count] = filtered if single else filtered[:count]
+			return result
+
+		return apply
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		prepare_phase_filter(self, state)
@@ -659,10 +735,8 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 			return state
 		data = np.asarray(state.working_array)
 		writes = self._window(state)
-		projections = []
-		held = state.source_window.with_pad().int_iter("Theta")
+		counts = []
 		for local_index in state.work_indices("Theta"):
-			source_index = held[local_index]
 			image = data[state.layout.point_index(
 				Theta=local_index, Y=writes.internal.axis_slice("Y"), X=writes.internal.axis_slice("X"),
 			)]
@@ -672,10 +746,19 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 				int(np.count_nonzero(np.isfinite(image[start:start + _QC_ROWS])))
 				for start in Y.drange(0, writes.internal.shape.Y, _QC_ROWS).get_iter(IntIter)
 			)
+			counts.append(writes.internal.shape.Y * writes.internal.shape.X - finite)
+		self._publish_qc(state, counts)
+		return state
+
+	def _publish_qc(self, state, counts):
+		held = state.source_window.with_pad().int_iter("Theta")
+		projections = []
+		for local_index, count in zip(state.work_indices("Theta"), counts, strict=True):
+			source_index = held[local_index]
 			projections.append({
 				"projection_index": source_index,
 				"acquisition_index": int(state.dataset.acquisition_indices[source_index]),
-				"nonfinite_count": int(writes.internal.shape.Y * writes.internal.shape.X - finite),
+				"nonfinite_count": int(count),
 			})
 		qc = {
 			"stage": self.name, "projections": projections,
@@ -684,7 +767,6 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 		state.artifacts["bac_qc"] = qc
 		if any(item["nonfinite_count"] for item in projections):
 			raise BACNonFiniteError(self.name, qc)
-		return state
 
 	def prepare_projections(self, state: PipelineState) -> None:
 		if not self.params.enabled:
@@ -709,12 +791,15 @@ class BronnikovAidedCorrectionFilterStage(ProjectionStage):
 	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
 		if not self.params.enabled:
 			return None
+		return self._correct(self._clipped(image, np), state)
+
+	def _clipped(self, image, xp):
 		if self.params.clip_input:
 			image = image.copy()
-			image[~np.isfinite(image)] = self.params.clip_minimum
+			image[~xp.isfinite(image)] = self.params.clip_minimum
 			image[image <= 0] = self.params.clip_minimum
 			image[image >= self.params.clip_threshold] = self.params.clip_high_value
-		return self._correct(image, state)
+		return image
 
 
 class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
@@ -767,7 +852,7 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 			("bac_hotopy", (shape.Y, shape.X), float(self.params.alpha)),
 		),)
 
-	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
+	def _operator(self, state: PipelineState):
 		try:
 			from hotopy.holo import BronnikovAidedCorrection
 		except ImportError as error:
@@ -778,10 +863,58 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 
 		# Wrap the run's published kernel instead of calling the constructor,
 		# which would rebuild it. On CPU the kernel setter's torch.as_tensor
-		# shares the mapped array; a device run uploads it per call.
+		# shares the mapped array. A CUDA span binds it once for the window.
 		operator = BronnikovAidedCorrection.__new__(BronnikovAidedCorrection)
 		operator.gamma = self.params.gamma
 		operator.device = self.params.device
 		operator.kernel = buffer_view(state.artifacts["bac_hotopy_kernel"])
-		corrected = np.asarray(operator(image), dtype=np.float32)
+		return operator
+
+	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
+		corrected = np.asarray(self._operator(state)(image), dtype=np.float32)
 		return -corrected if self.params.invert else corrected
+
+	def cuda_kernel(self, state: PipelineState):
+		self.prepare_projections(state)
+		return _CudaBAC(self, state)
+
+
+class _CudaBAC:
+	"""Run HoToPy on the projection span's device planes, keeping only its QC counts."""
+
+	def __init__(self, stage, state):
+		self.stage = stage
+		self.operator = stage._operator(state)
+		self.counts = []
+
+	def __call__(self, planes):
+		import cupy
+		import torch
+
+		# DLPack borrows strided views. Keep Torch allocations, the FFTs and
+		# their consumers on the span's stream, including on a non-default stream.
+		ptr = cupy.cuda.get_current_stream().ptr
+		stream = torch.cuda.ExternalStream(ptr) if ptr else torch.cuda.default_stream()
+		result = cupy.empty(planes.shape, dtype=cupy.float32)
+		with torch.cuda.stream(stream):
+			source = torch.from_dlpack(self.stage._clipped(planes, cupy))
+			target = torch.from_dlpack(result)
+			# Bound Torch's complex FFT temporaries independently of the raw upload.
+			for start in range(0, len(planes), _CUDA_FFT_PLANES):
+				block = slice(start, start + _CUDA_FFT_PLANES)
+				target[block].copy_(self.operator(source[block]))
+		if self.stage.params.invert:
+			cupy.negative(result, out=result)
+		return result
+
+	def observe(self, written):
+		"""Count only the samples the span actually wrote, after the working-dtype cast."""
+		import cupy
+
+		self.counts.append(cupy.count_nonzero(~cupy.isfinite(written), axis=(1, 2)))
+
+	def finish(self, state):
+		import cupy
+
+		counts = cupy.concatenate(self.counts).get() if self.counts else ()
+		self.stage._publish_qc(state, counts)

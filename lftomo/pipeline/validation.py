@@ -76,6 +76,20 @@ class MutationForkError(PipelineValidationError):
 	"""Raised when a fork assumes a shared prefix after upstream mutation."""
 
 
+def _cuda_projection_kernel(stage: Stage, *, in_span: bool = False) -> bool:
+	# A Torch CUDA stage can consume an existing CuPy span without making
+	# CuPy or a GPU backend a new requirement for standalone HoToPy calls.
+	return callable(getattr(stage, "cuda_kernel", None)) and (
+		stage.contract.resources.requires_gpu or (in_span and getattr(stage.params, "device", None) == "cuda")
+	)
+
+
+def _cuda_projection_source(stage: Stage) -> bool:
+	"""A CUDA Stage whose ``_cuda_source`` binds the kernel that fills a projection span's planes from the raw upload."""
+	params = getattr(stage, "params", None)
+	return getattr(params, "device", None) == "cuda" and callable(getattr(stage, "_cuda_source", None))
+
+
 def _executed(stages: Sequence[Stage], index: int) -> int:
 	"""First position from ``index`` whose Stage runs; execution skips no-op Stages."""
 	while index < len(stages) and stages[index].contract.no_op:
@@ -357,6 +371,8 @@ def validate_pipeline(
 				message=f"expected exactly one transmission-to-attenuation transition, found {attenuation_transitions}",
 			)
 
+	from lftomo.pipeline.stages.phase import NegativeLogStage
+
 	segments: list[PlanSegment] = []
 	index = 0
 	while index < len(stages):
@@ -367,6 +383,26 @@ def validate_pipeline(
 		# it were absent: one may cover its position without running it.
 		if contract.no_op:
 			index += 1
+			continue
+		# CUDA projection kernels consume their own canonical read extent on
+		# the same lease, which a CUDA normalizer can produce. A point log can
+		# terminate that sequence.
+		following = _executed(stages, index + 1)
+		if (_cuda_projection_kernel(stage) or (
+			_cuda_projection_source(stage)
+			and following < len(stages) and _cuda_projection_kernel(stages[following], in_span=True)
+		)):
+			stop = index + 1
+			while (following := _executed(stages, stop)) < len(stages) and _cuda_projection_kernel(
+				stages[following], in_span=True,
+			):
+				stop = following + 1
+			following = _executed(stages, stop)
+			if following < len(stages) and type(stages[following]) is NegativeLogStage:
+				stop = following + 1
+			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_PROJECTION,
+				_executed_names(stages, index, stop)))
+			index = stop
 			continue
 		bounded = (
 			step.input_layout is ProjOrder

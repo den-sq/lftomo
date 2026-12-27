@@ -28,6 +28,7 @@ class ExecutionKind(Enum):
 
 	SEQUENTIAL = auto()
 	BOUNDED_SINOGRAM = auto()
+	CUDA_PROJECTION = auto()
 
 
 class BufferAction(Enum):
@@ -530,11 +531,44 @@ def build_allocation_schedule(
 			retire(index, current_role, request.retire_input_as)
 		current_role = request.role
 
+	def device_span(start, stop):
+		"""Schedule a CUDA span, whose members work in place on device planes.
+
+		Each member binds its persistent artifacts. A CUDA normalizer at the
+		head allocates its output and stages its flat-field scratch while the
+		raw input is live. Device workspaces and page-locked staging are outside
+		shared memory.
+		"""
+		from lftomo.pipeline.validation import _cuda_projection_source
+
+		members = [position for position in range(start, stop) if not stages[position].contract.no_op]
+		for position in members:
+			for artifact in steps[position].artifact_requests:
+				allocate(
+					position, artifact.role, artifact.buffer_spec, artifact._reuse_from,
+					proof="artifact_requests", artifact_key=artifact.artifact_key,
+				)
+		head = members[0]
+		request = steps[head].output_request
+		if _cuda_projection_source(stages[head]) and request is not None:
+			context = inputs[head]
+			work = () if context is None or steps[head].input_buffer is None else tuple(
+				collect_bounded_work((stages[head],), context._work(read=True))
+			)
+			for item in work:
+				allocate(head, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
+			publish(head, request)
+			for item in work:
+				retire(head, item.role)
+
 	if initial_buffer is not None:
 		publish(-1, _intermediate_request(initial_buffer))
 
 	for segment in segments:
 		index, stop = segment.start, segment.stop
+		if segment.kind is ExecutionKind.CUDA_PROJECTION:
+			device_span(index, stop)
+			continue
 		stage, step = stages[index], steps[index]
 		bounded = segment.kind is ExecutionKind.BOUNDED_SINOGRAM
 		# A source has no input until its output exists. Other out-of-place

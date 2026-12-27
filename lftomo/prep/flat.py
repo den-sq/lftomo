@@ -40,31 +40,61 @@ class FLAT(Enum):
 		return self._value_.Offset
 
 
+_ZERO_GAIN_MESSAGE = "weighted normalization gain map contains only zeros"
+
+
 def _weighted_normalize_projection(target: np.ndarray, source: np.ndarray, flats: np.ndarray,
-									projection: TomoWindow, scope: TomoWindow,
-									pre_sub: bool = False) -> None:
-	"""Weight a source projection relative to its source-coordinate scope."""
-	position = (projection.interval("Theta").start - scope.interval("Theta").start).Theta
-	position /= getattr(scope.step, "Theta", 1)
-	weights = [scope.shape.Theta - position, position]
-	dark_map = np.average(
-		flats[FLAT.PREDARK.index:FLAT.POSTDARK.index + 1], axis=0, weights=weights
+									projections: TomoWindow, scope: TomoWindow, pre_sub: bool = False, *,
+									array_namespace=np):
+	"""Weight source projections by their positions in a source-coordinate scope.
+
+	``projections`` covers the projections of ``target``: one for a ``(Y, X)``
+	plane, or the consecutive ones of a ``(K, Y, X)`` batch. Both namespaces
+	blend the maps in float64 and round once into ``target``. A zero gain takes
+	the smallest nonzero gain magnitude of its projection. Device arrays never
+	synchronize the host: the returned 0-d array is true when a projection's
+	gain map has no nonzero value, for the caller to check once its batches are
+	done. A host array raises at once.
+	"""
+	xp = array_namespace
+	theta = projections.interval("Theta")
+	# Exact integer coordinates in float64, made on the arrays' device: each
+	# position rounds once, as the division of the two integers would.
+	coordinates = xp.arange(
+		theta.start.Theta, theta.stop.Theta, getattr(projections.step, "Theta", 1), dtype=xp.float64,
 	)
-	gain_map = np.average(
-		flats[FLAT.PREGAIN.index:FLAT.POSTGAIN.index + 1], axis=0, weights=weights
-	)
+	position = (coordinates - scope.interval("Theta").start.Theta) / getattr(scope.step, "Theta", 1)
+	position = position.reshape(-1, *(1,) * (target.ndim - 1))
+	weights = (scope.shape.Theta - position, position)
+	scale = weights[0] + weights[1]
+
+	def blend(first: FLAT, last: FLAT):
+		# The float64 products, their sum and the division by the weight total
+		# of the former weighted average over the two stacked maps.
+		blended = xp.multiply(flats[first.index], weights[0], dtype=xp.float64)
+		blended += xp.multiply(flats[last.index], weights[1], dtype=xp.float64)
+		blended /= scale
+		return blended
+
+	dark_map = blend(FLAT.PREDARK, FLAT.POSTDARK)
+	gain_map = blend(FLAT.PREGAIN, FLAT.POSTGAIN)
 	if not pre_sub:
-		gain_map = np.subtract(gain_map, dark_map)
-	temp = np.subtract(source.astype(target.dtype), dark_map)
+		gain_map -= dark_map
+	temp = xp.subtract(source.astype(target.dtype), dark_map, out=dark_map)
 
 	gain_zero = gain_map == 0
-	if gain_zero.any():
-		nonzero = np.abs(gain_map[np.invert(gain_zero)])
-		if nonzero.size == 0:
-			raise ValueError("weighted normalization gain map contains only zeros")
-		gain_map[gain_zero] = np.min(nonzero)
+	invalid = False
+	# The host asks whether any gain is zero; a device batch replaces without asking.
+	if xp is not np or gain_zero.any():
+		magnitude = xp.abs(gain_map)
+		xp.copyto(magnitude, xp.inf, where=gain_zero)
+		xp.copyto(gain_map, magnitude.min(axis=(-2, -1), keepdims=True), where=gain_zero)
+		invalid = gain_zero.all(axis=(-2, -1)).any()
+		if xp is np and invalid:
+			raise ValueError(_ZERO_GAIN_MESSAGE)
 
-	target[...] = np.divide(temp, gain_map)
+	target[...] = xp.divide(temp, gain_map, out=temp)
+	return invalid
 
 
 # Normalziation cacluation using weighted pre/post.
