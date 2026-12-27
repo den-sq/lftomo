@@ -5,7 +5,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-import sys
 import time
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Sequence
 import uuid
@@ -791,7 +790,6 @@ def _log_time(step: str, window: TomoWindow, statement: str) -> None:
 	The line is for the operator only: a write that fails does not stop the run.
 	"""
 
-	import psutil
 	from lftomo.util.log import LOG, log
 
 	index = dict(zip(window.shape.names, window.index))
@@ -799,12 +797,8 @@ def _log_time(step: str, window: TomoWindow, statement: str) -> None:
 		f"{axis} {index[axis].start}:{index[axis].stop}" + (f":{index[axis].step}" if index[axis].step != 1 else "")
 		for axis in window.pos.as_dict()
 	)
-	# The Logger's STEP column holds 20 characters; a longer name is repeated whole.
-	named = f"{step} {extent}" if len(step) > 20 else extent
-	rss = psutil.Process().memory_info().rss / 2 ** 30
 	try:
-		# stderr, as the runner's other operator lines: stdout carries --json-output.
-		log.write(step, f"{named} {statement}; RSS {rss:.2f} GiB", LOG.TIME, out=sys.stderr)
+		log.write(step, f"{extent} {statement}", LOG.TIME)
 	except OSError:
 		pass
 
@@ -1050,25 +1044,37 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
-				if segment.kind is ExecutionKind.BOUNDED_SINOGRAM:
-					detail = ", ".join(
-						f"{stage.name} {sum(samples):.3f} s" for stage, samples in zip(segment_stages, member_samples)
-					) + " worker time"
+					totals = [item.worker.sum_seconds if item.worker else None for item in member_timings]
+				else:
+					totals = [sum(samples) if samples else None for samples in member_samples]
+				worker = segment.kind is ExecutionKind.BOUNDED_SINOGRAM
+				unit = "worker_seconds" if worker else "gpu_seconds"
+				timed_members = [
+					{"step": stage.name, unit: round(total, 3) if total is not None else None}
+					for stage, total in zip(segment_stages, totals)
+				]
+				durations = ", ".join(
+					f"{item['step']} {item[unit]:.3f} s" for item in timed_members if item[unit] is not None
+				)
+				if worker:
+					detail = durations + " worker time"
 				else:
 					processed = (
 						f"{len(segment_stages[0]._write_rows(state))} rows"
 						if segment.kind is ExecutionKind.CUDA_SINOGRAM else
 						f"{state.source_window.internal.with_pad().shape.Theta} projections"
 					)
-					gpu = ", ".join(
-						f"{stage.name} {sum(samples):.3f} s"
-						for stage, samples in zip(segment_stages, member_samples) if samples
-					)
 					detail = "; ".join(filter(None, (
 						", ".join(stage.name for stage in segment_stages), processed,
 						", ".join(f"{item.metric} {item.value / 2 ** 20:.1f} MiB" for item in resources),
-						gpu and f"GPU {gpu}" + (" (shared with another window's span)" if device_shared else ""),
+						durations and f"GPU {durations}" + (" (shared with another window's span)" if device_shared else ""),
 					)))
+				wall_seconds = round(wall_seconds, 3)
+				if "timings" in state.artifacts:
+					state.artifacts["timings"].append({
+						"step": segment.kind.name, "wall_seconds": wall_seconds, "members": timed_members,
+						**({"shared_stream": device_shared} if not worker else {}),
+					})
 				_log_time(segment.kind.name, state.source_window, f"{wall_seconds:.3f} s; {detail}")
 				continue
 			for index, stage in zip(positions, segment_stages):
@@ -1138,5 +1144,8 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
+				wall_seconds = round(wall_seconds, 3)
+				if "timings" in state.artifacts:
+					state.artifacts["timings"].append({"step": stage.name, "wall_seconds": wall_seconds})
 				_log_time(stage.name, state.source_window, f"{wall_seconds:.3f} s")
 		return state

@@ -45,9 +45,9 @@ padded window buffer, including halo rows; with finite halos, overlapping rows
 contribute to each neighboring window's history. Re-segmenting with `n_iter > 1`
 has no contraction guarantee and can drift when residuals have opposite signs.
 These histories are required evidence for assessing that behavior.
-Read them through `RunResult.artifacts["window_results"][i]["artifacts"]` or
-the runner's `--json-output`. `recon_run.yaml` records resolved configuration
-and window geometry; it does not store these diagnostic histories.
+Read them through `RunResult.artifacts["window_results"][i]["artifacts"]`.
+These diagnostic histories stay in the Python result. The JSON Lines record
+lists outputs and timings. `recon_run.yaml` records configuration and geometry.
 
 ## Consuming a material-table export
 

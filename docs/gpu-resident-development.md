@@ -369,8 +369,8 @@ measures its budget. That is 8 bytes per coarse pixel of half the rows, about
 720 MB for an 11,632-column plane at binnings 8, 4, 2 and 1. It is rebuilt
 when the plane shape, binnings, angular samples or precisions change.
 `precision: float32` computes coordinates and weights in float32 and holds
-no angle table. Each window logs its plan at `INFO` on standard error, which
-keeps the runner's `--json-output` parseable: slices, columns, lateral pad,
+no angle table. Each window logs its plan at `INFO` (stdout by default).
+The plan includes slices, columns, lateral pad,
 views, the Fourier grid size (`pdim`), gridding mode, inverse FFT, gain and
 whether the plan was
 built or reused. The final

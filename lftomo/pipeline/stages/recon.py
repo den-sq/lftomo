@@ -107,10 +107,13 @@ class GridrecStage(Stage):
 			raise ValueError(f"gridrec requires {theta_count} one-dimensional projection angles")
 		return angles
 
+	def _center_source(self, artifacts):
+		return self.params.center if self.params.center is not None else artifacts.get("center")
+
 	def _center(
 		self, state: PipelineState, slice_count: int, input_y: slice,
 	) -> float | np.ndarray:
-		center = self.params.center if self.params.center is not None else state.artifacts.get("center")
+		center = self._center_source(state.artifacts)
 		if center is None:
 			raise ValueError("recon.gridrec requires a center parameter or center artifact")
 		values = np.asarray(center, dtype=np.float32)

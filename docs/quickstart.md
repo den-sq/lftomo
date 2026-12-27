@@ -128,22 +128,21 @@ reads projections. It prints one line per run:
 run 0 [f6623d9703a3767a]: /path/to/recon
 ```
 
-While it runs, it writes `TIME` lines to stderr: one for each Stage in each
+The logger writes `TIME` lines to stdout by default, one for each Stage in each
 window, one for each fused span of Stages (bounded sinogram or CUDA), naming its
 Stages, and one when each window completes, with an estimate of the time left
 for the remaining windows of the current pass. Each line gives the window, the
 elapsed seconds, and the process's resident memory (RSS). A read that takes
-every Nth projection shows the step, as in `Theta 0:7:3`. A Stage name longer
-than the 20-character `STEP` column is given in full at the start of the
-statement. With an automatic center (a `center` Stage other than
+every Nth projection shows the step, as in `Theta 0:7:3`. The `STEP` column
+expands to fit long names. With an automatic center (a `center` Stage other than
 `center.manual`), each window first runs the Stages up to the center to find
 it, then runs the whole pipeline, so those Stages have two lines per window; in
 the second run the center Stage is named `<name>.prepass_artifact`:
 
 ```text
-TIME  |normalize.weighted  |00:00:02.716146|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 1.331 s; RSS 0.16 GiB"
-TIME  |BOUNDED_SINOGRAM    |00:00:02.742220|0006.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 0.021 s; stripe.vo_sort 0.021 s worker time; RSS 0.16 GiB"
-TIME  |window 1/2          |00:00:02.769556|0007.00GB|0133.00GB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s; RSS 0.16 GiB"
+TIME  |normalize.weighted  |2026-12-27T10:30:02.716146-05:00|00:00:02.716146|0000.16GiB|0133.27GiB|"Theta 0:3 Y 0:2 X 0:4 1.331 s"
+TIME  |BOUNDED_SINOGRAM    |2026-12-27T10:30:02.742220-05:00|00:00:02.742220|0000.16GiB|0133.27GiB|"Theta 0:3 Y 0:2 X 0:4 0.021 s; stripe.vo_sort 0.021 s worker time"
+TIME  |window 1/2          |2026-12-27T10:30:02.769556-05:00|00:00:02.769556|0000.16GiB|0133.27GiB|"Theta 0:3 Y 0:2 X 0:4 done; 1.4 s elapsed, ETA 1.4 s"
 ```
 
 A CUDA span's line ends with each Stage's GPU time, `GPU <stage> <seconds> s, …`:
@@ -158,8 +157,9 @@ configured, such as one with `enabled: false`, is not run and has no `TIME`
 line. While the run is planned, an `INFO` line named `Plan` gives the run, the
 Stage's index and name, and says it is not executed.
 
-`recon/` then contains one float32 TIFF per reconstructed row (`01080.tif`, …)
-and `recon_run.yaml`, a run record (not a pipeline file). Its `resolved_recon`
+`recon/` then contains one float32 TIFF per reconstructed row (`01080.tif`, …),
+a [JSON Lines run record](library.md#run-record) updated after every window,
+and the `recon_run.yaml` manifest. Its `resolved_recon`
 section is the `Recon` that produced the slices, with every `Recon` field filled
 in, and `streaming_segments` records the directional window plans used. Saved on its
 own as a YAML file, `resolved_recon` reruns the same pipeline, but the window
@@ -169,7 +169,7 @@ detector height even when an output row selection is requested. Legacy
 alpha Paganin still follows its Y window and padding extent, which can change
 its numerical result. See [windowed streaming](windowed-streaming.md).
 
-Useful options: `--json-output` prints machine-readable run summaries;
+`--json-output PATH` also appends the run record to a file of your choice.
 `--window-rows N` streams the volume through windows of N detector rows to bound
 memory; `--window-theta N` controls projection batches for phase retrieval
 (defaults to `--window-rows`);

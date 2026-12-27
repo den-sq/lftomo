@@ -1,6 +1,5 @@
 """Required phase diagnostics survive the real runner and its JSON boundary."""
 
-import json
 from pathlib import Path
 
 import h5py
@@ -9,7 +8,7 @@ import pytest
 
 from lftomo.config import Recon, Scan
 from lftomo.pipeline import WindowConfig
-from lftomo.runner import _json_result, run_reconstruction
+from lftomo.runner import _read_run_record, run_reconstruction
 from tests.fixtures.phase_multimaterial import compact_multimaterial_case
 
 
@@ -50,7 +49,7 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 	pipeline_path = tmp_path / "pipeline.yaml"
 	pipeline_path.write_text(recon.to_yaml(), encoding="utf-8")
 	result, = run_reconstruction(
-		pipeline_path, scan_path, window_config=WindowConfig(rows=2),
+		pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2),
 	)
 	assert "Extent-sensitive" in caplog.text
 	assert "phase.multimaterial" in caplog.text
@@ -71,8 +70,8 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 			assert window_results[0]["artifacts"][key] is not window_results[1]["artifacts"][key]
 		assert np.any(reference[f"{prefix}_correction_norms"] > 0)
 
-	# Exercise the same summary adapter used by the runner's --json-output.
-	document = json.loads(json.dumps(_json_result(result), allow_nan=False))
-	for actual, retained in zip(document["artifacts"]["window_results"], window_results, strict=True):
-		for key in ("correction_norms", "label_change"):
-			assert actual["artifacts"][key] == retained["artifacts"][key]
+	entries = list(_read_run_record(result.artifacts["run_record"]))
+	assert [entry["event"] for entry in entries] == ["start", "window", "window", "complete"]
+	for entry in entries[1:-1]:
+		assert "artifacts" not in entry
+		assert entry["timings"][-1]["step"] == "phase.multimaterial"

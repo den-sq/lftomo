@@ -22,7 +22,7 @@ def main() -> None:
 	for result in results:
 		print(result.index, result.candidate_key[:16], result.output_path)
 		print("  parameters:", result.parameters)
-		print("  run record:", result.artifacts.get("recon_run"))
+		print("  run record:", result.artifacts["run_record"])
 		print("  slices:", sorted(p.name for p in Path(result.output_path).glob("*.tif")))
 
 
@@ -55,9 +55,45 @@ gives one per candidate. Each `RunResult` has:
 | `parameters` | The swept parameter values chosen for this run (empty for a plain pipeline) |
 | `output_path` | Directory the slices were written to |
 | `resolved_recon` | The resolved `Recon` as a dict, with every `Recon` field filled in. `Recon.model_validate()` accepts it and its `to_yaml()` output reruns the same pipeline. Window settings are not part of it: pass the same `window_config` again to reproduce the run (its `metadata.streaming_dataset` records the plan that was used) |
-| `artifacts` | Run artifacts, including `output_files`, `center` (the centers used), `calibration_resolution` (which flat/dark source was used), `recon_run` (path of the run record), `window_results`, and shared-memory accounting (`measured_shared_memory_bytes`, `allocation_events`, and `shared_memory_check`, the bytes the pre-run `/dev/shm` check counted; see [Windowed streaming](windowed-streaming.md)) |
+| `artifacts` | Run artifacts, including `output_files`, `center` (the centers used), `calibration_resolution` (which flat/dark source was used), `run_record` (JSON Lines path), `recon_run` (YAML manifest path when output is configured), `window_results`, and shared-memory accounting (`measured_shared_memory_bytes`, `allocation_events`, and `shared_memory_check`, the bytes the pre-run `/dev/shm` check counted; see [Windowed streaming](windowed-streaming.md)) |
 
-`lftomo-run --json-output` prints the same fields as JSON.
+## Run record
+
+After preflight, each candidate creates `recon_run.jsonl` in the output directory
+or beside a volume file. If that name is taken, or if there is no output path,
+the name includes a unique suffix. Runs without an output path write in the
+working directory. The CLI reports the path on its `run N [key]` line.
+
+`lftomo-run --json-output PATH` (Python keyword `json_output=path`) also appends
+the same lines to a file you choose, in candidate order. Reusing that file
+preserves earlier runs. Give concurrent invocations distinct paths. Each line
+is flushed and synced to disk before the writer continues.
+
+Read the `event` field of each JSON object in order.
+
+- `start` gives the index, candidate key, parameters, output path, calibration
+  source, shared-memory check and intended `recon_run` manifest path (null
+  without an output path).
+- `window` gives the sweep's first Stage index (`stage_index_offset`), scan
+  `extent` by axis as `[start, stop, step]` with exclusive stop, `output_files`,
+  `center` and `timings`. Each step or fused span has `wall_seconds`. Span
+  members have `worker_seconds` or `gpu_seconds`. The numbers use the same
+  precision as the operator lines. A shared CUDA stream is marked `shared_stream`.
+- Only `complete` signals success. A caught failure adds `failed` with the error
+  type and message. After a kill there may be no terminal entry. Ignore an
+  unterminated final line when reading, and choose a fresh destination before
+  appending more runs to avoid joining two partial records.
+
+```python
+import json
+
+with result.artifacts["run_record"].open("rb") as stream:
+    for line in stream:
+        if line.endswith(b"\n"):
+            entry = json.loads(line)
+            if entry["event"] == "window":
+                print(entry["extent"], entry["output_files"])
+```
 
 ## Optional controls
 
