@@ -43,11 +43,7 @@ from lftomo.runner import (
 from lftomo.util.window import TomoWindow
 from tests.support import time_lines as _time_lines
 from tests.support import prefer_theta as _prefer_theta
-from tests.support import shm_preflight as _shm_preflight, peak_parts as _peak_parts
-
-
-def write_yaml(path, value):
-	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
+from tests.support import shm_preflight as _shm_preflight, peak_parts as _peak_parts, write_yaml
 
 
 def test_center_prepass_retains_durable_diagnostic_outputs():
@@ -910,7 +906,7 @@ def test_shared_memory_covers_multimaterial_filter_and_work(tmp_path, monkeypatc
 @pytest.mark.system
 def test_shared_memory_covers_tiff_and_persistent_band_shift_planes(tmp_path, monkeypatch):
 	from lftomo.pipeline import WindowConfig
-	from tests.calibration.test_beam_band_shift import _fixture
+	from tests.support import band_shift_fixture as _fixture
 
 	projections, _, scan, bundle = _fixture(tmp_path)
 	for index, image in enumerate(projections):

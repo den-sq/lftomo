@@ -1,13 +1,11 @@
 """Stages that change nothing as configured are validated and planned, but not run."""
 
 from dataclasses import replace
-from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 import tifffile as tf
-import yaml
 
 from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
@@ -31,6 +29,7 @@ from lftomo.pipeline.validation import _fused_reconstruction_start
 from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 from tests.sample_data import attach_source_geometry, synthetic_scan
+from tests.support import write_yaml as _write_yaml
 
 CPU = Backend(name="numpy")
 GPU = Backend(name="numpy", supports_gpu=True)
@@ -404,10 +403,6 @@ def test_a_plan_is_the_plan_without_the_stages_that_change_nothing(chain, domain
 		assert _fused_reconstruction_start(stages, reconstruction) == kept[
 			_fused_reconstruction_start([stages[index] for index in kept], kept.index(reconstruction))
 		]
-
-
-def _write_yaml(path: Path, value):
-	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
 
 
 @pytest.mark.system
