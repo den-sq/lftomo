@@ -6,9 +6,11 @@ import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
+	Backend,
 	BufferAction,
 	BufferSpec,
 	DataDomain,
+	MaterializationKind,
 	PipelineRunContext,
 	WindowConfig,
 	validate_pipeline,
@@ -313,6 +315,54 @@ def test_reconstruction_crop_keeps_full_physical_allocation_in_plan():
 	assert recon_step.output_buffer.shape.X == 1
 	assert recon_step.allocation_buffer.shape.X == 4
 	assert recon_event.bytes == 2 * 4 * 4 * np.dtype(np.float32).itemsize
+
+
+@pytest.mark.parametrize("stage_type", [GridrecStage])
+def test_planning_rejects_a_lateral_pad_that_more_than_doubles_the_fourier_grid(stage_type):
+	scan = _scan(columns=20)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
+
+	def plan(pad):
+		stages = [
+			TIFFStackReadStage(order="projection"), WeightedNormalizeStage(), NegativeLogStage(),
+			stage_type(center=10, circle_mask=False, lateral_pad=pad),
+		]
+		return validate_pipeline(stages, scan, Backend(name="numpy", supports_gpu=True),
+			dataset=dataset, source_window=window, mode="complete")
+
+	# 20 columns use a 32-point grid, which a pad of 22 doubles to 64 points.
+	assert plan(22).steps[-1].output_buffer.shape.X == 20
+	with pytest.raises(ValueError, match="lateral_pad 23 more than doubles the 32-point Fourier grid.*at most 22"):
+		plan(23)
+
+
+@pytest.mark.parametrize("order", ["projection", "sinogram"])
+@pytest.mark.parametrize("pad", [0, 7])
+def test_plan_sizes_the_padded_sinograms_cpu_gridrec_copies(order, pad):
+	scan = _scan(projections=10, rows=3, columns=20)
+	dataset = resolve_streaming_plan([], scan)
+	window = dataset.full_window()
+	# Edge buffers removed from the input leave 17 of the 20 columns to reconstruct and pad.
+	trimmed = dict(edge_buffer_left=2, edge_buffer_right=1, edge_buffer_input=True)
+
+	def recon_copies(stage_type, **params):
+		stages = [TIFFStackReadStage(order=order), WeightedNormalizeStage(), NegativeLogStage(),
+			stage_type(center=8, circle_mask=False, lateral_pad=pad, **params)]
+		plan = validate_pipeline(stages, scan, Backend(name="numpy", supports_gpu=True),
+			dataset=dataset, source_window=window, mode="complete")
+		return plan.steps[-1].materializations
+
+	if order == "sinogram" and not pad:
+		# Whole sinogram-order rows are already TomoPy's contiguous input.
+		assert recon_copies(GridrecStage) == ()
+	else:
+		# TomoPy's contiguous float32 sinograms: 3 rows and 10 views of the 17 columns, plus the pad on each side.
+		# TomoPy copies unpadded projections itself; the Stage makes a padded copy.
+		(copy,) = recon_copies(GridrecStage, **trimmed)
+		assert copy.kind is MaterializationKind.TOMOPY_BOUNDARY
+		assert copy.hidden is not bool(pad)
+		assert copy.bytes == 3 * 10 * (17 + 2 * pad) * np.dtype(np.float32).itemsize
 
 
 def test_engine_alias_is_refused_when_normalized_capacity_is_too_small():
