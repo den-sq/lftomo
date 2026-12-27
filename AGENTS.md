@@ -114,6 +114,9 @@ Read `docs/window-model.md` first. If this file and that page disagree, the page
 
 ### Logging and progress events
 
+- Send operator output through `log.write`, write machine-readable output to
+  files, report experiment progress through the span events and `ProgressEvent`,
+  and use `warnings` for Python deprecations.
 - `lftomo.util.log.Logger`/`LOG` are the human and operator logging seam.
   `lftomo.experiment.events.ProgressEvent` and `ProgressEventWriter` are the
   structured durable progress seam. They are complementary, not
