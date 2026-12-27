@@ -1,3 +1,6 @@
+import mmap
+import os
+
 import h5py
 import numpy as np
 import pytest
@@ -57,6 +60,74 @@ def _run(state, *stages):
 		return result.with_array(
 			LocalArray(np.asarray(result.working_array).copy(), result.working_array.shape),
 		)
+
+
+@pytest.mark.skipif(not hasattr(os, "posix_fadvise"), reason="requires file-range advice")
+def test_y_sweep_prefetches_only_the_following_physical_strip(tmp_path, monkeypatch):
+	from lftomo.pipeline.stages.read import _KEPT_ROWS
+	from lftomo.util import io
+
+	size = 512
+	data = np.arange(5 * size * size, dtype=np.uint16).reshape(5, size, size)
+	path = tmp_path / "scan.h5"
+	_write(path, data)
+	config = StageConfig(kind="read", algorithm="hdf5_dxchange", params={
+		"theta_start": 1, "theta_stride": 2, "y_stop": 129,
+	})
+	stage = create_stage(config)
+	state = _state(path, 5, size, config)
+	state.dataset = resolve_streaming_plan(
+		[stage, BilateralFilterStage(diameter=17)], state.scan, WindowConfig(rows=64),
+	)
+	state.artifacts[_KEPT_ROWS] = None
+	with h5py.File(path) as handle:
+		offset = handle["exchange/data"].id.get_offset()
+	reads, advice = [], []
+	direct = h5py.Dataset.read_direct
+
+	def observe(dataset, target, source_sel, dest_sel):
+		reads.append((source_sel[1], dataset.file.id.get_access_plist().get_sieve_buf_size()))
+		return direct(dataset, target, source_sel, dest_sel)
+
+	def advise(source, runs, flag, *, background=False):
+		assert source == path
+		if runs:
+			advice.append((flag, runs, background))
+
+	monkeypatch.setattr(h5py.Dataset, "read_direct", observe)
+	monkeypatch.setattr(io, "advise_runs", advise)
+	windows = list(state.dataset)
+	with PipelineRunContext() as context:
+		state.storage = context.storage
+		for window, following in zip(windows, windows[1:] + [None]):
+			state.source_window = window
+			stage._following = following
+			result = stage.run(state)
+			np.testing.assert_array_equal(
+				np.asarray(result.working_array)[window.internal.index], data[window.index],
+			)
+			state.artifacts = result.artifacts
+			context.storage.retire(result.working_array)
+	# A clipped first halo, sixteen retained rows, then a shorter final
+	# window whose layout requires its entire strip to be read again.
+	row = data.strides[1]
+	assert reads == [(slice(0, 72, 1), 72 * row), (slice(72, 136, 1), 80 * row),
+		(slice(120, 137, 1), 17 * row)]
+	assert [flag for flag, _, _ in advice] == ["dontneed", "willneed"] * 2 + ["dontneed"]
+	for i, (first, height) in enumerate(((72, 80), (120, 17))):
+		_, dropped, _ = advice[2 * i]
+		_, prefetched, background = advice[2 * i + 1]
+		assert background
+		assert prefetched == [(offset + angle * data.strides[0] + first * row, height * row)
+			for angle in (1, 3)]
+		for future, length in prefetched:
+			assert any(start + size == future // mmap.PAGESIZE * mmap.PAGESIZE for start, size in dropped)
+			assert all(start + size <= future or start >= future + length for start, size in dropped)
+			if i == 1:
+				# The second sieve read up to row 152. Its tail past the last
+				# strip must also go, preserving the shared boundary page.
+				tail = (future + length + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
+				assert any(start == tail and start + size >= future + 32 * row for start, size in dropped)
 
 
 @pytest.mark.parametrize("other_pin", [False, True])

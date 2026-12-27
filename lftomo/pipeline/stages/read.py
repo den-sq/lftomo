@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import mmap
+import os
 from pathlib import Path
+from threading import Thread
 from typing import Literal
 
 import numpy as np
@@ -31,7 +34,7 @@ from lftomo.pipeline.core import (
 )
 from lftomo.pipeline.domains import DataDomain
 from lftomo.storage import ManagedBuffer, _RETENTION_PIN
-from lftomo.util.shapes import DataShape, GenericOrder, ProjOrder, SinoOrder, X
+from lftomo.util.shapes import DataShape, GenericOrder, Proj, ProjOrder, SinoOrder, Theta, X
 from lftomo.util.window import TomoDataSet, TomoWindow
 
 
@@ -129,6 +132,8 @@ class SourceMetadata:
 	dtype: np.dtype
 	angles: np.ndarray
 	acquisition_indices: np.ndarray
+	source_files: tuple[Path, ...] | None = None
+	source_page_offset: int | None = None
 
 
 def _validated_source_metadata(
@@ -195,13 +200,22 @@ def probe_source_metadata(scan, stage: Stage) -> SourceMetadata:
 
 		if not isinstance(source, TIFFStackProjections):
 			raise TypeError("read.tiff_stack requires TIFFStackProjections scan metadata")
+		from lftomo.util.io import _tiff_stack_page_offset
+
 		files = stage._source_files(source)
 		with tf.TiffFile(files[0]) as handle:
 			page = handle.pages[0]
 			count = len(files) if len(files) > 1 else len(handle.pages)
-			return _validated_source_metadata(
+			metadata = _validated_source_metadata(
 				scan, stage, shape=(count, *page.shape), dtype=page.dtype,
 			)
+		if len(files) == 1:
+			return metadata
+		# Every window reads this listing, and reads a file of the first file's
+		# size at the checked offset without opening its header.
+		return replace(
+			metadata, source_files=tuple(files), source_page_offset=_tiff_stack_page_offset(files),
+		)
 	raise TypeError(f"unsupported read stage for source probing: {stage.name}")
 
 
@@ -238,6 +252,70 @@ def _read_window(state: PipelineState, window: TomoWindow | None = None) -> Tomo
 		pad=window.pad_before + type(zero).param_max(-window.pos, zero),
 		pad_after=window.pad_after + type(zero).param_max(window.shape + window.pos - state.dataset.physical_shape, zero),
 	)
+
+
+def _strip_bytes(window: TomoWindow, dataset: TomoDataSet) -> int:
+	"""One projection's physical strip, excluding generated detector edges."""
+
+	return window.shape.extract(Proj).nbytes(dataset.dtype)
+
+
+def _advise_rows(
+	state: PipelineState, data, window: TomoWindow, rows: TomoWindow,
+	following: TomoWindow | None, retain: bool,
+) -> Thread | None:
+	"""Release consumed pages and fetch the next Y window's fresh strip.
+
+	HDF5 can read a whole sieve past the start of the fresh rows even
+	when the retained overlap shortened the selection. Leave that tail
+	and the page straddling the next selection in cache.
+	"""
+
+	from lftomo.util.io import advise_runs, selection_runs
+
+	offset = data.id.get_offset()
+	if offset is None or not hasattr(os, "posix_fadvise"):
+		return None
+	dataset = state.dataset
+
+	def runs(selection):
+		return selection_runs(
+			selection.index, shape=dataset.physical_shape, dtype=data.dtype, offset=offset,
+		)
+
+	used = runs(rows)
+	if not used:
+		return None
+	ahead = []
+	end = offset + data.id.get_storage_size()
+	if following is not None:
+		next_read = _read_window(state, following.with_pad())
+		shared = _shared_rows(window, next_read) if retain else None
+		fresh = next_read if shared is None else shared[2]
+		if fresh is not None:
+			size = _strip_bytes(next_read, dataset)
+			ahead = [(start, min(size, end - start)) for start, _ in runs(fresh)]
+
+	# Linux ignores partial pages for DONTNEED. Keep the first page of the
+	# next read, including when the next window must reread its overlap.
+	page = mmap.PAGESIZE
+	sieve = data.file.id.get_access_plist().get_sieve_buf_size()
+	drop = []
+	for i, (address, length) in enumerate(used):
+		start = address // page * page
+		stop = (min(address + max(length, sieve), end) + page - 1) // page * page
+		if ahead:
+			future, size = ahead[i]
+			# The current sieve can extend beyond a short final strip.
+			tail = (future + size + page - 1) // page * page
+			if tail < stop:
+				drop.append((tail, stop - tail))
+			stop = min(stop, future // page * page)
+		if stop > start:
+			drop.append((start, stop - start))
+	path = state.scan.projections.path
+	advise_runs(path, drop, "dontneed")
+	return advise_runs(path, ahead, "willneed", background=True)
 
 
 def _fill_generated_edges(target: np.ndarray, kept: TomoWindow, layout: type[DataShape]) -> None:
@@ -412,6 +490,13 @@ class HDF5DxchangeReadStage(_ReadStage):
 	"""Read projections and optional calibration fields from dxchange HDF5."""
 
 	name = "read.hdf5_dxchange"
+	_following: TomoWindow | None = None
+	_prefetch: Thread | None = None
+
+	def _wait_for_prefetch(self):
+		if self._prefetch is not None:
+			self._prefetch.join()
+			self._prefetch = None
 
 	contract = _output_contract(
 		"projection", required_metadata=("projections.path", "projections.data_path"),
@@ -514,7 +599,20 @@ class HDF5DxchangeReadStage(_ReadStage):
 		dataset = state.dataset
 		layout = self.contract.produces
 
-		with h5py.File(source.path, "r") as handle:
+		self._wait_for_prefetch()
+		by_row = (
+			layout is ProjOrder and dataset.step.names == ("Y",) and len(dataset.frange) > 1
+			and read_window.shape.X == dataset.physical_shape.X
+		)
+		if by_row:
+			# The padded destination splits a strip into many short runs.
+			# Give HDF5 enough space to gather them with one read per angle.
+			access = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
+			access.set_sieve_buf_size(_strip_bytes(read_window, dataset))
+			handle = h5py.File(h5py.h5f.open(os.fsencode(source.path), h5py.h5f.ACC_RDONLY, fapl=access))
+		else:
+			handle = h5py.File(source.path, "r")
+		with handle:
 			if source.data_path not in handle:
 				raise ValueError(
 					f"dxchange projection dataset {source.data_path!r} is missing from {source.path}"
@@ -534,7 +632,12 @@ class HDF5DxchangeReadStage(_ReadStage):
 			read_strategy = "direct" if direct else "bounded_scratch"
 			if rows is not None and direct:
 				data.read_direct(target, source_sel=rows.index, dest_sel=rows.internal.index)
-				_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
+				if by_row:
+					self._prefetch = _advise_rows(
+						state, data, read_window, rows, self._following, request.alias_retained is not None,
+					)
+				else:
+					_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
 			elif rows is not None:
 				selected_count = read_window.internal.shape.Theta
 				chunk = min(32, selected_count)
@@ -580,7 +683,8 @@ class TIFFStackReadStage(_ReadStage):
 
 	class Params(StageParams):
 		order: Literal["projection", "sinogram"] = "projection"
-		threads: int | None = None
+		workers: int | None = Field(default=None, gt=0)
+		"""The most worker processes that read a window's files; by default every worker of the run."""
 		y_start: int = 0
 		y_stop: int | None = None
 		theta_start: int = 0
@@ -612,22 +716,93 @@ class TIFFStackReadStage(_ReadStage):
 		return files
 
 	def run(self, state: PipelineState) -> PipelineState:
-		from lftomo.util.io import distribute_tiff_read, distribute_tiff_sinogram_read
+		started = self._start_read(state)
+		if started.futures:
+			started.executor._collect(started.futures)
+		return _keep_rows(_bind_source_state(state, started.memory), started.request, started.read_window)
+
+	def _start_read(self, state: PipelineState) -> _StartedRead:
+		"""Allocate the window's raw buffer and start reading it.
+
+		With the run's process executor, worker processes read contiguous shares
+		of the window's files into the shared buffer, at most ``workers`` of them,
+		and generate their projections' edges; ``run`` waits for them. Without
+		one, as when a Stage runs on a storage backend outside a run context,
+		this process reads the files in order before returning: Stages start no
+		pools or threads of their own.
+		"""
+		from lftomo.util.io import _tiff_read_sources
 
 		if state.backend.name != "numpy":
 			raise TypeError("TIFFStackReadStage currently requires the NumPy backend")
 		if not isinstance(state.scan.projections, TIFFStackProjections):
 			raise TypeError("read.tiff_stack requires TIFFStackProjections scan metadata")
 
-		files = self._source_files(state.scan.projections)
+		dataset = state.dataset
+		files = dataset.source_files
+		if files is None:
+			files = self._source_files(state.scan.projections)
 		read_window = _read_window(state)
 		layout = self.contract.produces
+		# In a sweep that keeps rows (#180), the declared buffer already holds the
+		# rows this window shares with the last read; only ``rows`` are read.
 		memory, rows, request = self._allocate_read(state, read_window)
-		kwargs = {} if self.params.threads is None else {"thread_max": self.params.threads}
-		if rows is not None:
-			if layout is ProjOrder:
-				distribute_tiff_read(files, memory, rows, **kwargs)
-			else:
-				distribute_tiff_sinogram_read(files, memory, rows, **kwargs)
-		_fill_generated_edges(memory.array(), read_window.internal, layout)
-		return _keep_rows(_bind_source_state(state, memory), request, read_window)
+		started = dict(window=state.source_window, memory=memory, request=request, read_window=read_window)
+		if rows is None:
+			_fill_generated_edges(memory.array(), read_window.internal, layout)
+			return _StartedRead(**started)
+		physical_shape, sources, swap = _tiff_read_sources(files, memory, rows, dataset.source_page_offset)
+		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
+		if executor is None or not isinstance(memory, ManagedBuffer):
+			_read_tiff_share(memory, rows, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources, swap)
+			return _StartedRead(**started)
+		count = min(self.params.workers or executor.max_workers, executor.max_workers, len(sources))
+		bounds = [len(sources) * share // count for share in range(count + 1)]
+		futures = executor._submit(_read_tiff_share, (
+			(memory, rows, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop], swap)
+			for start, stop in zip(bounds, bounds[1:])
+		))
+		return _StartedRead(**started, futures=futures, executor=executor)
+
+
+@dataclass(frozen=True)
+class _StartedRead:
+	"""A window's raw buffer and the worker tasks still reading into it."""
+
+	window: TomoWindow
+	memory: ManagedBuffer
+	request: OutputRequest
+	read_window: TomoWindow
+	futures: tuple = ()
+	executor: object = None
+
+	def abandon(self) -> None:
+		"""Stop reading a window that will not run: the caller is failing."""
+
+		if self.futures:
+			self.executor._abandon(self.futures)
+
+
+def _read_tiff_share(
+	memory, rows: TomoWindow, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources,
+	swap: bool = False,
+) -> None:
+	"""Read one share of a window's files into the held buffer and generate their projections' edges.
+
+	``projections`` holds the buffer's Theta positions of ``sources``. Only the
+	rows of ``rows``, a rescope of ``read_window`` that may leave out rows the
+	buffer already holds, are read. Rows are copied as stored; with ``swap``
+	the files are in the other byte order, so the rows read are swapped in
+	place before each projection's edges are made from the read window's own
+	rows and columns.
+	"""
+	from lftomo.util.io import _read_tiff_files
+
+	_read_tiff_files(memory, rows, physical_shape, projections, sources)
+	layout = type(memory.shape)
+	held = memory.array()[projections.slice_index(memory.shape)]
+	if swap:
+		read_rows, columns = rows.internal.axis_slice("Y"), rows.internal.axis_slice("X")
+		read = held[:, read_rows, columns] if layout is ProjOrder else held[read_rows, :, columns]
+		read.byteswap(inplace=True)
+	_fill_generated_edges(held, read_window.internal, layout)
