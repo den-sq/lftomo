@@ -44,7 +44,17 @@ def _stage(kind, algorithm, **params):
 _CHANGES_NOTHING = {
 	"zero-distortion": ("geometry", "detector_distortion", {"center_px": 31.5, "coefficients": [0, 0, 0]}),
 	"no-distortion-coefficients": ("geometry", "detector_distortion", {"center_px": 31.5, "coefficients": []}),
+	"zero-cuda-distortion": ("geometry", "detector_distortion", {
+		"center_px": 31.5, "coefficients": [0, 0, 0, 0], "device": "cuda",
+	}),
+	"disabled-cuda-distortion": ("geometry", "detector_distortion", {
+		"center_px": 31.5, "coefficients": [.5, 1e-2, 1e-4], "enabled": False, "device": "cuda",
+	}),
 	"zero-skew": ("geometry", "affine_skew", {"degrees": 0.0}),
+	"negative-zero-cuda-skew": ("geometry", "affine_skew", {"degrees": -0.0, "detector_context": True, "device": "cuda"}),
+	"disabled-cuda-skew": ("skew_correct", "cv2_affine", {
+		"degrees": 1.5, "enabled": False, "detector_context": True, "device": "cuda",
+	}),
 	"disabled-zinger": ("filter", "zinger", {"enabled": False}),
 	"disabled-bilateral": ("filter", "bilateral", {"enabled": False, "diameter": 5}),
 	"disabled-cuda-zinger": ("filter", "zinger", {"enabled": False, "device": "cuda"}),

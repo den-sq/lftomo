@@ -57,6 +57,24 @@ def test_skew_stage_rotates_each_projection(monkeypatch):
 	np.testing.assert_array_equal(result.working_array, 2)
 
 
+@pytest.mark.integration
+def test_cuda_detector_cubic_matches_installed_opencv_on_strided_input():
+	cv2 = pytest.importorskip("cv2")
+	cupy = pytest.importorskip("cupy")
+	from lftomo.prep.affine_cuda import bind_cubic_warp
+	from lftomo.util.shapes import Proj
+
+	# Fractional coordinates, physical edges and a noncontiguous device view
+	# exercise both interpolation-table and pointer-stride mistakes.
+	plane = np.random.default_rng(805).uniform(.2, 1.2, (35, 137)).astype(np.float32)[:, 1:-1]
+	matrix = cv2.getRotationMatrix2D((80.5, -18), 1.25, 1.)
+	expected = cv2.warpAffine(plane, matrix, plane.shape[::-1],
+		flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+	device = cupy.asarray(np.pad(plane, ((0, 0), (1, 1))))[:, 1:-1]
+	actual = bind_cubic_warp(matrix, Proj(*plane.shape))(device)
+	np.testing.assert_allclose(cupy.asnumpy(actual), expected, atol=1e-6, rtol=1e-6)
+
+
 def test_movement_stage_interpolates_shift_across_projections(monkeypatch):
 	config = StageConfig(
 		kind="geometry",
@@ -214,7 +232,11 @@ def _distortion_config(**params):
 @pytest.mark.parametrize("config", [
 	_distortion_config(coefficients=[0, 0, 0]),
 	_distortion_config(enabled=False),
-], ids=["zero", "disabled"])
+	# Asking for CUDA work that changes nothing needs no GPU.
+	_distortion_config(coefficients=[0, 0, 0, 0], device="cuda"),
+	_distortion_config(enabled=False, device="cuda"),
+	StageConfig(kind="geometry", algorithm="affine_skew", params={"detector_context": True, "device": "cuda"}),
+], ids=["zero", "disabled", "zero-cuda", "disabled-cuda", "zero-skew-cuda"])
 @pytest.mark.parametrize("run_context", [False, True], ids=["direct", "executor"])
 def test_zero_or_disabled_detector_geometry_is_identity_on_a_cpu_backend(config, run_context):
 	from lftomo.pipeline import validate_pipeline
@@ -305,8 +327,11 @@ def test_detector_distortion_matches_analytic_remap_of_smooth_signal(layout):
 	)
 
 
-def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edges():
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edges(device):
 	pytest.importorskip("cv2")
+	if device == "cuda":
+		pytest.importorskip("cupy")
 	import lftomo.pipeline as pipeline
 	from lftomo.pipeline.stages import PaganinFilterStage
 	from tests.pipeline.test_streaming import _scan
@@ -318,7 +343,7 @@ def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edge
 	stage.run(attach_source_geometry(LocalArray(reference, ProjOrder(*reference.shape)), scan, Recon(pipeline=[])))
 
 	# Downstream Paganin context makes the distortion write generated rows and columns.
-	stage = create_stage(_distortion_config())
+	stage = create_stage(_distortion_config(device=device))
 	dataset = pipeline.resolve_streaming_plan([stage, PaganinFilterStage(alpha=2)], scan, pipeline.WindowConfig(rows=8))
 	window = next(window for window in dataset if window.pos.Y == 0)
 	held = window.with_pad()
@@ -339,16 +364,19 @@ def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edge
 	inside = writes.internal
 	np.testing.assert_allclose(
 		values[:, inside.axis_slice("Y"), inside.axis_slice("X")], reference[:, rows][:, :, columns],
-		rtol=0, atol=0,
+		rtol=0 if device == "cpu" else 1e-6, atol=0 if device == "cpu" else 1e-6,
 	)
 	outside = np.ones(values.shape, bool)
 	outside[:, inside.axis_slice("Y"), inside.axis_slice("X")] = False
 	np.testing.assert_array_equal(values[outside], before[outside])
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
 @pytest.mark.parametrize("columns", [(16, 40), (0, 24), (40, 64)])
-def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(columns):
+def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(device, columns):
 	pytest.importorskip("cv2")
+	if device == "cuda":
+		pytest.importorskip("cupy")
 	import lftomo.pipeline as pipeline
 	from tests.pipeline.test_streaming import _scan
 
@@ -360,7 +388,7 @@ def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(co
 	)
 
 	# The selected columns are corrected from planned neighbors beyond the selection.
-	stage = create_stage(_distortion_config())
+	stage = create_stage(_distortion_config(device=device))
 	whole = TomoWindow.from_bounds(scan.projection_shape(), dtype=np.float32)
 	selection = whole.with_crop(X(columns[0]), X(64 - columns[1]))
 	dataset = pipeline.resolve_streaming_plan([stage], scan, pipeline.WindowConfig(), source_window=selection)
@@ -377,3 +405,241 @@ def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(co
 	np.testing.assert_allclose(
 		values[:, :, window.internal.axis_slice("X")], reference[:, :, slice(*columns)], rtol=0, atol=1e-5,
 	)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_cuda_detector_distortion_matches_cpu(layout):
+	pytest.importorskip("cupy")
+	pytest.importorskip("cv2")
+	projections = np.random.default_rng(588).uniform(.2, 1.2, (3, 6, 64)).astype(np.float32)
+	working = projections if layout is ProjOrder else projections.transpose(1, 0, 2).copy()
+	expected = working.copy()
+	Pipeline([create_stage(_distortion_config())]).run(_state(expected, _distortion_config(), layout))
+	config = _distortion_config(device="cuda")
+	with PipelineRunContext(max_workers=2) as context:
+		buffer = context.storage.allocate(layout(*working.shape), working.dtype)
+		buffer.array()[...] = working
+		state = _state(working, config, layout)
+		state.working_array, state.storage, state.executor = buffer, context.storage, context.executor
+		result = Pipeline(
+			[create_stage(config)], backend=Backend(name="numpy", supports_gpu=True), initial_layout=layout,
+		).run(state)
+
+		assert result.working_array is buffer
+		assert not np.array_equal(buffer.array(), working)
+		np.testing.assert_allclose(buffer.array(), expected, rtol=1e-6, atol=1e-6)
+
+
+def _detector_chain(device, **params):
+	return _cuda_chain(create_stage(_distortion_config(device=device, **params)))
+
+
+def _cuda_chain(middle):
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+
+	return [ZingerFilterStage(device="cuda"), middle, PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage()]
+
+
+def _cuda_plan(stages):
+	from lftomo.pipeline import validate_pipeline
+	from tests.pipeline.test_phase_chains import _scan
+
+	return validate_pipeline(
+		stages, _scan(), Backend(name="numpy", supports_gpu=True),
+		initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+	)
+
+
+@pytest.mark.parametrize("device,segments", [
+	("cuda", [(0, 4, "CUDA_PROJECTION")]),
+	("cpu", [(0, 1, "CUDA_PROJECTION"), (1, 2, "SEQUENTIAL"), (2, 4, "CUDA_PROJECTION")]),
+])
+def test_cuda_detector_distortion_joins_adjacent_cuda_projection_kernels(device, segments):
+	plan = _cuda_plan(_detector_chain(device))
+
+	assert [(item.start, item.stop, item.kind.name) for item in plan.segments] == segments
+
+
+def _no_op_stage(algorithm, **params):
+	kind = "filter" if algorithm == "zinger" else "phase" if algorithm == "paganin_filter" else "geometry"
+	return lambda: create_stage(StageConfig(kind=kind, algorithm=algorithm, params=params))
+
+
+# Stages that change nothing as configured. The CUDA kernels of the disabled
+# zinger, skew and Paganin would still change the data if they ran.
+_NO_OP_MIDDLES = {
+	"zero-distortion": _no_op_stage(
+		"detector_distortion", **{**_DISTORTION, "coefficients": [0, 0, 0, 0], "device": "cuda"},
+	),
+	"disabled-distortion": _no_op_stage("detector_distortion", **{**_DISTORTION, "enabled": False, "device": "cuda"}),
+	"zero-skew": _no_op_stage("affine_skew", degrees=0, detector_context=True, device="cuda"),
+	"disabled-skew": _no_op_stage("affine_skew", degrees=1.5, enabled=False, detector_context=True, device="cuda"),
+	"disabled-zinger": _no_op_stage("zinger", enabled=False, device="cuda"),
+	"disabled-paganin": _no_op_stage("paganin_filter", alpha=2, enabled=False, device="cuda"),
+	"zero-movement": _no_op_stage("movement", y=0, x=0),
+}
+
+
+@pytest.mark.parametrize("middle", _NO_OP_MIDDLES.values(), ids=_NO_OP_MIDDLES.keys())
+def test_a_stage_that_changes_nothing_does_not_split_a_cuda_projection_span(middle):
+	stage = middle()
+	plan = _cuda_plan(_cuda_chain(stage))
+
+	assert [(item.start, item.stop, item.kind.name, item.stage_names) for item in plan.segments] == [
+		(0, 4, "CUDA_PROJECTION", ("filter.zinger", "phase.paganin_filter", "phase.negative_log")),
+	]
+	# The Stage keeps its validated step, which reports that it will not run.
+	assert [step.index for step in plan.steps] == [0, 1, 2, 3]
+	message = f"1:{stage.name} changes nothing as configured; it is planned but not executed"
+	assert plan.steps[1].warnings == (message,)
+	assert message in plan.warnings
+
+
+def test_a_disabled_negative_log_lets_the_next_one_end_a_cuda_projection_span():
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+
+	plan = _cuda_plan([
+		ZingerFilterStage(device="cuda"), PaganinFilterStage(alpha=2, device="cuda"),
+		NegativeLogStage(enabled=False), NegativeLogStage(),
+	])
+
+	assert [(item.start, item.stop, item.kind.name, item.stage_names) for item in plan.segments] == [
+		(0, 4, "CUDA_PROJECTION", ("filter.zinger", "phase.paganin_filter", "phase.negative_log")),
+	]
+
+
+@pytest.mark.integration
+def test_cuda_detector_chain_matches_cpu_in_one_projection_span():
+	pytest.importorskip("cupy")
+	pytest.importorskip("cv2")
+	from lftomo.pipeline.planning import ExecutionKind
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+	from tests.pipeline.test_phase_chains import _scan
+
+	rng = np.random.default_rng(588)
+	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
+	working[:, 5, 20] = 3
+	expected = working.copy()
+	config = StageConfig(kind="phase", algorithm="negative_log")
+
+	def state(values, **kwargs):
+		return attach_source_geometry(values, _scan(), Recon(pipeline=[config]),
+			domain=DataDomain.TRANSMISSION, **kwargs)
+
+	Pipeline(
+		[ZingerFilterStage(), create_stage(_distortion_config()), PaganinFilterStage(alpha=2), NegativeLogStage()],
+		initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+	).run(state(LocalArray(expected, ProjOrder(*expected.shape))))
+	events = []
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(ProjOrder(*working.shape), working.dtype)
+		handle.array()[...] = working
+		result = Pipeline(
+			_detector_chain("cuda"), backend=Backend(name="numpy", supports_gpu=True),
+			initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION, execution_observer=events.append,
+		).run(state(handle, storage=context.storage, executor=context.executor))
+		np.testing.assert_allclose(handle.array(), expected, rtol=2e-6, atol=2e-6)
+
+	assert result.domain is DataDomain.ATTENUATION
+	assert len(events) == 2 and events[-1].span.kind is ExecutionKind.CUDA_PROJECTION
+	assert {r.metric: r.value for r in events[-1].resource_observations} == {
+		"host_to_device": working.nbytes, "device_to_host": working.nbytes,
+	}
+
+
+def _run_cuda_chain(stages, events, observed):
+	from tests.pipeline.test_phase_chains import _scan
+
+	rng = np.random.default_rng(588)
+	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
+	working[:, 5, 20] = 3
+	config = StageConfig(kind="phase", algorithm="negative_log")
+	with PipelineRunContext() as context:
+		handle = context.storage.allocate(ProjOrder(*working.shape), working.dtype)
+		handle.array()[...] = working
+		Pipeline(
+			stages, backend=Backend(name="numpy", supports_gpu=True), initial_layout=ProjOrder,
+			initial_domain=DataDomain.TRANSMISSION, execution_observer=events.append,
+			observer=lambda phase, index, *_: observed.append((phase, index)),
+		).run(attach_source_geometry(handle, _scan(), Recon(pipeline=[config]), domain=DataDomain.TRANSMISSION,
+			storage=context.storage, executor=context.executor))
+		return handle.array().copy()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("middle", _NO_OP_MIDDLES.values(), ids=_NO_OP_MIDDLES.keys())
+def test_a_stage_that_changes_nothing_leaves_a_cuda_chain_unchanged_in_one_span(middle):
+	pytest.importorskip("cupy")
+	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
+	from lftomo.pipeline.telemetry import ExecutionSpanPhase
+
+	without = _run_cuda_chain(
+		[ZingerFilterStage(device="cuda"), PaganinFilterStage(alpha=2, device="cuda"), NegativeLogStage()], [], [],
+	)
+	events, observed = [], []
+	actual = _run_cuda_chain(_cuda_chain(middle()), events, observed)
+
+	np.testing.assert_array_equal(actual, without)
+	completed = [event for event in events if event.phase is ExecutionSpanPhase.COMPLETED]
+	assert [(
+		event.span.kind.name, tuple(member.index for member in event.span.members),
+		event.span.member_start, event.span.member_stop,
+	) for event in completed] == [("CUDA_PROJECTION", (0, 2, 3), 0, 4)]
+	# One upload and one download of the projections.
+	assert {item.metric: item.value for item in completed[0].resource_observations} == {
+		"host_to_device": actual.nbytes, "device_to_host": actual.nbytes,
+	}
+	assert observed == [(phase, index) for phase in ("started", "completed") for index in (0, 2, 3)]
+
+
+def _cuda_kernels_then(*after, paganin=True):
+	"""A CUDA zinger, and Paganin unless ``paganin`` is false, followed by the ``after`` Stages."""
+
+	from lftomo.pipeline.stages import PaganinFilterStage, ZingerFilterStage
+
+	def stages():
+		kernels = [ZingerFilterStage(device="cuda")]
+		if paganin:
+			kernels.append(PaganinFilterStage(alpha=2, device="cuda"))
+		return [*kernels, *(stage() for stage in after)]
+	return stages
+
+
+def _disabled_negative_log():
+	from lftomo.pipeline.stages import NegativeLogStage
+
+	return NegativeLogStage(enabled=False)
+
+
+# CUDA kernels, then Stages that change nothing, before an enabled negative log.
+_BEFORE_A_LOG = {
+	"disabled-log": _cuda_kernels_then(_disabled_negative_log),
+	"zero-movement": _cuda_kernels_then(_NO_OP_MIDDLES["zero-movement"]),
+	"zero-distortion": _cuda_kernels_then(_NO_OP_MIDDLES["zero-distortion"]),
+	"zero-skew": _cuda_kernels_then(_NO_OP_MIDDLES["zero-skew"]),
+	# Turning off the only Paganin filter of a CUDA chain.
+	"disabled-paganin": _cuda_kernels_then(_NO_OP_MIDDLES["disabled-paganin"], paganin=False),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("head", _BEFORE_A_LOG.values(), ids=_BEFORE_A_LOG.keys())
+def test_a_negative_log_after_stages_that_change_nothing_ends_the_cuda_span(head):
+	pytest.importorskip("cupy")
+	from lftomo.pipeline.stages import NegativeLogStage
+	from lftomo.pipeline.telemetry import ExecutionSpanPhase
+
+	stages = [*head(), NegativeLogStage()]
+	kept = tuple(index for index, stage in enumerate(stages) if not stage.contract.no_op)
+	without = _run_cuda_chain([stage for stage in [*head(), NegativeLogStage()] if not stage.contract.no_op], [], [])
+	events = []
+	actual = _run_cuda_chain(stages, events, [])
+
+	# The log runs on the device in the span, as it does without the Stages that change nothing. Before they
+	# were skipped it ran on the CPU, which can differ in the last bit.
+	np.testing.assert_array_equal(actual, without)
+	assert len(kept) < len(stages)
+	assert [(
+		event.span.kind.name, tuple(member.index for member in event.span.members),
+	) for event in events if event.phase is ExecutionSpanPhase.COMPLETED] == [("CUDA_PROJECTION", kept)]
