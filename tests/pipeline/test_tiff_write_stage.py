@@ -4,27 +4,19 @@ import numpy as np
 import pytest
 import tifffile as tf
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import LocalArray, NumpyBackend, Pipeline
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.util.io import np_convert
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, output, config, sample_id="sample-a"):
 	return attach_source_geometry(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1.0,
-			n_projections=3,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1.0),
-			acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(3, pixel_size_um=1.0),
 		recon=Recon(pipeline=[config], output_path=output, metadata={"sample_id": sample_id}),
 	)
 

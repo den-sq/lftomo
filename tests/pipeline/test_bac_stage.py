@@ -4,7 +4,7 @@ import pytest
 import sys
 from types import ModuleType
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import Backend, LocalArray, DataDomain, PRESERVE, Pipeline
 from lftomo.pipeline.stages import (
 	BronnikovAidedCorrectionFilterStage, BronnikovAidedCorrectionStage,
@@ -13,22 +13,14 @@ from lftomo.pipeline.stages import (
 from lftomo.util.shapes import ProjOrder, SinoOrder
 from lftomo.pipeline.stages.phase import BACNonFiniteError
 from lftomo.storage import PipelineRunContext
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, config, layout=SinoOrder, **geometry):
 	shape = layout(*array.shape)
 	return attach_source_geometry(
 		working_array=LocalArray(array, shape),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1,
-			n_projections=shape.Theta,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=shape.Theta, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(shape.Theta),
 		recon=Recon(pipeline=[config]),
 		**geometry,
 	)

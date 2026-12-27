@@ -2,7 +2,6 @@ from pathlib import Path
 from types import SimpleNamespace
 import json
 import os
-import re
 import shutil
 import tempfile
 import threading
@@ -42,9 +41,9 @@ from lftomo.runner import (
 	run_reconstruction,
 )
 from lftomo.util.window import TomoWindow
-from tests.pipeline.test_directional_streaming import directional_scan  # noqa: F401
-from tests.pipeline.test_execution_telemetry import _time_lines
-from tests.pipeline.test_streaming import _prefer_theta
+from tests.support import time_lines as _time_lines
+from tests.support import prefer_theta as _prefer_theta
+from tests.support import shm_preflight as _shm_preflight, peak_parts as _peak_parts
 
 
 def write_yaml(path, value):
@@ -619,46 +618,6 @@ def test_shared_memory_preflight_does_not_assume_linux_mount_on_other_platforms(
 		raise AssertionError("/dev/shm is Linux-specific")
 	monkeypatch.setattr(mem_module.os, "statvfs", unexpected_probe)
 	mem_module.SharedNPManager.check_capacity(1)
-
-
-def _shm_preflight(monkeypatch):
-	"""Record each checked peak; set ``room["available"]`` to fake free /dev/shm bytes."""
-
-	import lftomo.runner as runner_module
-	import lftomo.util.mem as mem_module
-
-	peaks, room = [], {"available": None}
-	monkeypatch.setattr(mem_module, "platform", "linux")
-	statvfs = mem_module.os.statvfs
-
-	def space(path):
-		if path != "/dev/shm" or room["available"] is None:
-			return statvfs(path)
-		return SimpleNamespace(f_bavail=room["available"], f_frsize=1)
-	monkeypatch.setattr(mem_module.os, "statvfs", space)
-	check_capacity = runner_module.SharedNPManager.check_capacity
-
-	def record_capacity(peak):
-		peaks.append(peak)
-		check_capacity(peak)
-
-	monkeypatch.setattr(runner_module.SharedNPManager, "check_capacity", staticmethod(record_capacity))
-	return peaks, room
-
-
-def _peak_parts(message):
-	"""Byte counts that a shared-memory error names as parts of its peak."""
-
-	patterns = {
-		"planned": "of planned shared buffers",
-		"overlap": "that overlapping windows keep live",
-		"intermediate": "of intermediate files",
-		"retained": "of them retained by earlier candidates",
-	}
-	return {
-		key: int(match.group(1)) for key, pattern in patterns.items()
-		if (match := re.search(rf"(\d+) bytes \([\d.]+ MiB\) {pattern}", message))
-	}
 
 
 def _skip_if_tmp_path_shares_dev_shm(tmp_path):
@@ -1314,7 +1273,7 @@ def test_interrupted_run_preserves_completed_windows(tmp_path, directional_scan)
 @pytest.mark.integration
 def test_gpu_cli_records_cuda_gridrec_outputs_and_logs_plan(tmp_path):
 	from tests.fixtures.tier1 import flat_dark_frames, projection_stack
-	from tests.pipeline.test_gridrec_stage import _cuda_engine
+	from tests.support import cuda_gridrec_engine as _cuda_engine
 
 	_cuda_engine()
 	size, theta, columns = 4, 24, 31

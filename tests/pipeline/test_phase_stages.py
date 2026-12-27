@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	LocalArray,
 	DataDomain,
@@ -20,22 +20,13 @@ from lftomo.pipeline.stages import (
 	create_stage,
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, config):
 	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1.0,
-			ssd_cm=10.0,
-			n_projections=array.shape[1],
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1.0),
-			acquisition=Acquisition(n_projections=array.shape[1], rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(array.shape[1], pixel_size_um=1.0, ssd_cm=10.0),
 		recon=Recon(pipeline=[config]),
 	)
 

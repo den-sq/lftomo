@@ -4,7 +4,7 @@ from uuid import uuid4
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	Backend,
 	DataDomain,
@@ -30,7 +30,7 @@ from lftomo.prep.flat import weighted_normalize
 from lftomo.util.mem import SharedNPArray
 from lftomo.util.shapes import GenericOrder, ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 class PassThroughStage(Stage):
@@ -44,15 +44,8 @@ class PassThroughStage(Stage):
 
 
 def _scan(flat_fields, *, rows=2, columns=2, projections=3):
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1.0,
-		ssd_cm=10.0,
-		n_projections=projections,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.0, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=projections, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
+	return synthetic_scan(
+		projections, rows=rows, columns=columns, pixel_size_um=1.0, ssd_cm=10.0,
 		metadata={"flat_fields": flat_fields},
 	)
 

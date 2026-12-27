@@ -7,7 +7,7 @@ import weakref
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import DataDomain, ExecutionKind, LocalArray, Pipeline, PipelineRunContext, PipelineState
 from lftomo.pipeline import WindowConfig, validate_pipeline
 from lftomo.pipeline.core import Backend
@@ -16,24 +16,11 @@ from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.validation import _fused_reconstruction_start
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
-from tests.pipeline.test_directional_streaming import directional_scan  # noqa: F401
-from tests.pipeline.test_streaming import _write_yaml
+from tests.support import write_yaml as _write_yaml
+from tests.sample_data import synthetic_scan
+from tests.support import vo_gridrec_stages as _stages
 
 GPU = Backend(name="numpy", supports_gpu=True)
-
-
-def _stages(vo=("cuda", "cuda", "cuda"), recon="gridrec_cuda", **recon_params):
-	dead, large, sort = vo
-	recon_params = {"circle_mask": False, "lateral_pad": 9, **recon_params}
-	if recon == "gridrec":
-		recon_params = {"circle_mask": False, "ncore": 1}
-	return [create_stage(config) for config in (
-		StageConfig(kind="stripe", algorithm="vo_dead", params={"size": 5, "device": dead}),
-		StageConfig(kind="stripe", algorithm="vo_large", params={"size": 5, "device": large}),
-		StageConfig(kind="stripe", algorithm="vo_sort", params={"size": 5, "device": sort}),
-		StageConfig(kind="center", algorithm="manual", params={"value_px": 15.25, "tilt": .05}),
-		StageConfig(kind="recon", algorithm=recon, params=recon_params),
-	)]
 
 
 def _rings():
@@ -45,12 +32,7 @@ def _rings():
 
 def _geometry(theta=48, rows=5, columns=32):
 	physical = ProjOrder(theta, rows, columns)
-	scan = Scan(
-		energy_keV=20, pixel_size_um=1, n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	scan = synthetic_scan(theta, rows=rows, columns=columns)
 	dataset = TomoDataSet.from_range(
 		CTFov(theta, 180, 1), physical, Y(rows), dtype=np.float32,
 		angles=np.linspace(0, np.pi, theta, endpoint=False),
@@ -460,7 +442,7 @@ def test_capacity_check_covers_the_window_written_during_the_next_fused_span(
 	pytest.importorskip("cupy")
 	pytest.importorskip("gridrec_gpu")
 	from lftomo.runner import run_reconstruction
-	from tests.test_runner import _peak_parts, _shm_preflight
+	from tests.support import peak_parts as _peak_parts, shm_preflight as _shm_preflight
 
 	peaks, room = _shm_preflight(monkeypatch)
 	config = WindowConfig(rows=6) if axis == "Y" else WindowConfig(rows=6, theta=4, axis="Theta")

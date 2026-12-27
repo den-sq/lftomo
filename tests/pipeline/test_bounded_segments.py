@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	LocalArray,
 	DataDomain,
@@ -17,16 +17,11 @@ from lftomo.pipeline import (
 from lftomo.pipeline.stages import VoDeadStripeStage, VoSortStripeStage
 from lftomo.pipeline.execution import run_bounded_sinogram_segment
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def scan_config(theta=12):
-	return Scan(
-		energy_keV=20, pixel_size_um=1, n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(theta)
 
 
 def state(array, layout):

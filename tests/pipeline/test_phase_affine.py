@@ -19,7 +19,7 @@ from lftomo.prep.phase import phase_fft_window, phase_pad, phase_unpad, retrieve
 from lftomo.storage import ManagedBuffer
 from lftomo.util.shapes import Proj, ProjOrder, SinoOrder
 from lftomo.util.window import DataRef, TomoWindow
-from tests.pipeline.test_process_dispatch import _recon, _scan
+from tests.support import dispatch_recon as _recon, dispatch_scan as _scan
 from tests.sample_data import attach_source_geometry
 
 

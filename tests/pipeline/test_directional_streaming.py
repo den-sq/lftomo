@@ -12,44 +12,8 @@ from lftomo.pipeline.stages import (
 )
 from lftomo.runner import load_recon, load_scan, run_reconstruction
 from lftomo.util.shapes import Y
-from tests.fixtures.tier1 import flat_dark_frames, projection_stack, shepp_logan
-from tests.pipeline.test_streaming import _prefer_theta, _write_yaml
-
-
-@pytest.fixture
-def directional_scan(tmp_path):
-	pytest.importorskip("tomopy")
-	size, theta = 16, 13
-	flats, darks = flat_dark_frames(size=size, n_flats=2, gain=10000, dark_level=20)
-	# Form detector counts from positive transmission and measured-field units.
-	# The existing phantom varies in Y, X and angle, exposing misplaced chunks.
-	transmission = np.exp(-0.7 * projection_stack(size=size, n_projections=theta))
-	projections = darks[0] + transmission * (flats[0] - darks[0])
-	# TomoPy 1.15.3 gridrec reads past its correction table at power-of-two
-	# output widths. Keep the same phantom and physical center while excluding
-	# its last detector column, so these checks isolate streaming behavior.
-	columns = size - 1
-	projections, flats, darks = (
-		values[..., :columns] for values in (projections, flats, darks)
-	)
-	data_path = tmp_path / "scan.h5"
-	with h5py.File(data_path, "w") as handle:
-		handle.create_dataset("exchange/data", data=np.rint(projections).astype(np.uint16))
-		handle.create_dataset("exchange/data_white", data=flats)
-		handle.create_dataset("exchange/data_dark", data=darks)
-	scan_path = tmp_path / "scan.yaml"
-	_write_yaml(scan_path, {
-		"energy_keV": 20, "pixel_size_um": 1, "ssd_cm": 10,
-		"n_projections": theta, "degrees_per_fov": 180,
-		"detector": {"pixel_size_um": 1, "rows": size, "columns": columns},
-		"acquisition": {"n_projections": theta, "rotation_end_deg": 180},
-		"projections": {
-			"format": "hdf5_dxchange", "path": str(data_path),
-			"data_path": "exchange/data", "white_path": "exchange/data_white",
-			"dark_path": "exchange/data_dark",
-		},
-	})
-	return scan_path
+from tests.fixtures.tier1 import shepp_logan
+from tests.support import prefer_theta as _prefer_theta, write_yaml as _write_yaml
 
 
 def _pipeline(tmp_path, phase="slope", *, read_params=None, before_phase=(), after_phase=(), process_workers=1):

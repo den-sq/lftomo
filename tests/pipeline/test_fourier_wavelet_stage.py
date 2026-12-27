@@ -1,11 +1,11 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import FourierWaveletStripeStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import SinoOrder
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def test_registered_fourier_wavelet_stage_filters_tier1_striped_sinogram():
@@ -19,12 +19,7 @@ def test_registered_fourier_wavelet_stage_filters_tier1_striped_sinogram():
 	})
 	state = attach_source_geometry(
 		working_array=LocalArray(working, SinoOrder(*working.shape)),
-		scan=Scan(
-			energy_keV=20, pixel_size_um=1, n_projections=32, degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=32, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(32),
 		recon=Recon(pipeline=[config]),
 	)
 

@@ -1,10 +1,9 @@
 import builtins
-import json
 
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	LocalArray,
 	DataDomain,
@@ -20,20 +19,12 @@ from lftomo.pipeline import (
 from lftomo.storage import TypedBuffer
 from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
+from tests.support import time_lines as _time_lines
 
 
 def _scan(theta=6, rows=3, columns=8):
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1,
-		ssd_cm=10,
-		n_projections=theta,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(theta, rows=rows, columns=columns, ssd_cm=10)
 
 
 def _recon():
@@ -222,16 +213,6 @@ def test_failure_and_interruption_retain_span_context(stage, phase, error_type):
 	assert terminal.span.members[0].stage_name == stage.name
 	assert terminal.error_type == error_type
 	assert terminal.coordinator_wall_seconds is not None
-
-
-def _time_lines(output):
-	"""(step, statement) of each operator TIME line written by the canonical Logger."""
-
-	return [
-		(fields[1].strip(), json.loads(fields[6]))
-		for fields in (line.split("|", 6) for line in output.splitlines())
-		if len(fields) == 7 and fields[0].strip() == "TIME"
-	]
 
 
 class _AfterStage(_PassStage):

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import Backend, LocalArray, DataDomain, Pipeline, PipelineRunContext
 from lftomo.pipeline.stages import (
 	AffineSkewMovementStage,
@@ -14,23 +14,7 @@ from lftomo.pipeline.stages import (
 from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from lftomo.util.window import TomoWindow
 from tests.sample_data import attach_source_geometry
-
-
-def _state(array, config, layout=SinoOrder):
-	shape = layout(*array.shape)
-	return attach_source_geometry(
-		working_array=LocalArray(array, shape),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1,
-			n_projections=shape.Theta,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=shape.Theta, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
-		recon=Recon(pipeline=[config]),
-	)
+from tests.support import geometry_state as _state
 
 
 def test_skew_stage_rotates_each_projection(monkeypatch):
@@ -334,7 +318,7 @@ def test_windowed_detector_distortion_matches_whole_detector_and_copies_its_edge
 		pytest.importorskip("cupy")
 	import lftomo.pipeline as pipeline
 	from lftomo.pipeline.stages import PaganinFilterStage
-	from tests.pipeline.test_streaming import _scan
+	from tests.support import streaming_scan as _scan
 
 	scan = _scan(rows=40, columns=64, theta=2)
 	source = np.random.default_rng(592).uniform(.2, 1.2, (2, 40, 64)).astype(np.float32)
@@ -378,7 +362,7 @@ def test_detector_distortion_of_a_column_selection_matches_the_whole_detector(de
 	if device == "cuda":
 		pytest.importorskip("cupy")
 	import lftomo.pipeline as pipeline
-	from tests.pipeline.test_streaming import _scan
+	from tests.support import streaming_scan as _scan
 
 	scan = _scan(rows=8, columns=64, theta=2)
 	source = np.random.default_rng(593).uniform(.2, 1.2, (2, 8, 64)).astype(np.float32)
@@ -443,7 +427,7 @@ def _cuda_chain(middle):
 
 def _cuda_plan(stages):
 	from lftomo.pipeline import validate_pipeline
-	from tests.pipeline.test_phase_chains import _scan
+	from tests.support import phase_chain_scan as _scan
 
 	return validate_pipeline(
 		stages, _scan(), Backend(name="numpy", supports_gpu=True),
@@ -515,7 +499,7 @@ def test_cuda_detector_chain_matches_cpu_in_one_projection_span():
 	pytest.importorskip("cv2")
 	from lftomo.pipeline.planning import ExecutionKind
 	from lftomo.pipeline.stages import NegativeLogStage, PaganinFilterStage, ZingerFilterStage
-	from tests.pipeline.test_phase_chains import _scan
+	from tests.support import phase_chain_scan as _scan
 
 	rng = np.random.default_rng(588)
 	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
@@ -549,7 +533,7 @@ def test_cuda_detector_chain_matches_cpu_in_one_projection_span():
 
 
 def _run_cuda_chain(stages, events, observed):
-	from tests.pipeline.test_phase_chains import _scan
+	from tests.support import phase_chain_scan as _scan
 
 	rng = np.random.default_rng(588)
 	working = rng.uniform(.6, .9, (3, 16, 64)).astype(np.float32)
