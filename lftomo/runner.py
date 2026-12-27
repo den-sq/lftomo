@@ -64,9 +64,8 @@ from lftomo.pipeline.planning import (
 )
 from lftomo.pipeline.runtime import collect_libtomo_identity
 from lftomo.pipeline.streaming import StreamingSegment, WindowPlanError, resolve_streaming_segments
-from lftomo.pipeline.execution import _RESIDENT_HANDOFF
 from lftomo.pipeline.validation import _declarations, _fused_reconstruction_start
-from lftomo.storage import FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
+from lftomo.storage import CudaBuffer, FileBackedNPArray, ManagedBuffer, _RETENTION_PIN, buffer_view
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
@@ -548,8 +547,14 @@ def _retire_window_state(state: PipelineState, keep: dict[str, Any] | None = Non
 	handles = [state.working_array]
 	handles.extend(state.artifacts.values())
 	# Persistent artifacts are retired when they are replaced or the segment ends.
-	seen = {value.name for value in (keep or {}).values() if isinstance(value, ManagedBuffer)}
+	seen = {
+		value.name for value in (keep or {}).values()
+		if isinstance(value, ManagedBuffer) and not isinstance(value, CudaBuffer)
+	}
 	for value in handles:
+		if isinstance(value, CudaBuffer):
+			value.close()
+			continue
 		if not isinstance(value, ManagedBuffer) or value.name in seen:
 			continue
 		seen.add(value.name)
@@ -821,11 +826,9 @@ def _run_streaming_pipeline(
 				if handoff:
 					state = planned(0, handoff).run(state)
 				settle_pending(writing=True)
-				state.artifacts[_RESIDENT_HANDOFF] = True
-				try:
-					state = planned(handoff, len(prefix_stages)).run(state)
-				finally:
-					state.artifacts.pop(_RESIDENT_HANDOFF, None)
+				prefix = planned(handoff, len(prefix_stages))
+				prefix._resident_output = True
+				state = prefix.run(state)
 			take_kept_rows(state)
 			carry(state)
 			settle_pending(writing=True)
@@ -835,7 +838,7 @@ def _run_streaming_pipeline(
 				execution_observer=execution_observer,
 				stage_index_offset=stage_index_offset + reconstruction_start,
 				**input_options(state),
-				dataset=dataset, source_window=window,
+				dataset=dataset, source_window=state.source_window,
 			)
 			if publish_window is None:
 				# Reconstruct and write this window while the next one gathers and

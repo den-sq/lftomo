@@ -20,6 +20,7 @@ from lftomo.pipeline.core import (
 	BoundedWorkRequest,
 	BufferSpec,
 	_allocate_buffer,
+	_publish_output,
 	PipelineState,
 	ProjectionStage,
 	Stage,
@@ -28,7 +29,7 @@ from lftomo.pipeline.core import (
 	collect_bounded_work,
 )
 from lftomo.pipeline.dispatch import DispatchKind
-from lftomo.storage import ManagedBuffer, StorageBackend, TypedBuffer, buffer_view
+from lftomo.storage import CudaBuffer, ManagedBuffer, StorageBackend, TypedBuffer, buffer_view
 from lftomo.util.log import LOG, log
 from lftomo.util.process import watch_parent_exit
 from lftomo.util.shapes import DataRange, DataShape, IntIter, Proj, ProjOrder, ReconOrder, SinoOrder, Theta, Y, YSlice
@@ -354,26 +355,12 @@ class _ResidentRows(_DeviceRows):
 		if refill is not None:
 			self.transfers.wait_event(refill)
 		with self.transfers:
-			self.row(index)[...] = self.hosts[index]
+			self.row(index)[...] = self.hosts[index].array()
 		return self.transfers.record()
 
 
 # Rows of one device block: a Gridrec pair, so one block uploads while the other computes.
 _BLOCK_ROWS = 2
-
-# Set by the runner on a window's state when its CUDA projection span hands its rows straight to the CUDA
-# sinogram span after it. The projection span then leaves _RESIDENT_ROWS on the state instead of downloading.
-_RESIDENT_HANDOFF = "_cuda_resident_handoff"
-_RESIDENT_ROWS = "_cuda_resident_rows"
-
-
-@dataclass
-class _ResidentProjectionRows:
-	"""A projection span's returned rows kept on the device: ``array`` is (Theta, rows, X) over ``region``,
-	the window of those rows and columns in the host buffer's coordinates."""
-
-	array: Any
-	region: TomoWindow
 
 
 class _Inline:
@@ -497,10 +484,8 @@ def run_cuda_sinogram_segment(
 		row_spec = BufferSpec(replace(writes.shape.to(SinoOrder), Y=1), state.working_array.dtype)
 		row = row_spec.shape.extract(YSlice)
 		requests = collect_bounded_work(kernels, row_spec)
-		rows = list(_work_states(state, "Y", stage=stage))
-		resident = state.artifacts.pop(_RESIDENT_ROWS, None)
-		if resident is not None:
-			resident = _resident_sources(resident, state, stage, writes)
+		resident = isinstance(state.working_array, CudaBuffer)
+		rows = list(_device_work_states(state, stage) if resident else _work_states(state, "Y", stage=stage))
 		with ExitStack() as leases:
 			leases.enter_context(timer)
 			planes = {item.artifact_key: leases.enter_context(allocator.cuda_workspace(
@@ -535,8 +520,9 @@ def run_cuda_sinogram_segment(
 			row_blocks = [leases.enter_context(allocator.cuda_workspace(
 				replace(row_spec.shape, Y=block_rows), row_spec.dtype,
 			)).array() for _ in range(blocks)]
-			device_rows = _ResidentRows(resident, row_blocks, transfers, compute) if resident is not None else _DeviceRows(
-				[host for host, _ in rows], row_blocks,
+			sources = [view for view, _ in rows]
+			device_rows = _ResidentRows(sources, row_blocks, transfers, compute) if resident else _DeviceRows(
+				sources, row_blocks,
 				[leases.enter_context(allocator.cuda_host_workspace(row, row_spec.dtype)).array() for _ in range(2)],
 				transfers, compute, uploads,
 			)
@@ -595,39 +581,28 @@ def run_cuda_sinogram_segment(
 				state = pairs.finish(state)
 				downloaded = pairs.downloads.nbytes
 			# Rows handed over on the device crossed no bus. The resident rows go back to the pool when the span returns.
-			uploaded = 0 if resident is not None else device_rows.nbytes
+			uploaded = 0 if resident else device_rows.nbytes
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
 		if timing_observer is not None:
 			timing_observer(timer.samples(), timer.shared)
 	except BaseException as error:
+		if isinstance(state.working_array, CudaBuffer):
+			state.working_array.close()
 		if failure_observer is not None:
 			failure_observer(stage, error)
 		raise
 	return state
 
 
-def _resident_sources(resident: _ResidentProjectionRows, state: PipelineState, stage: Stage, writes: TomoWindow):
-	"""Device views of the sinogram span's rows in a projection span's resident rows, in the span's row order.
-
-	A row and its columns are those ``_work_states`` takes from the host buffer; the projection span returned
-	the rows and columns its next Stage reads, so they must lie within its region.
-	"""
-
-	region = resident.region
-	rows = region.axis_slice("Y")
-	x = writes.axis_slice("X")
-	start_x = region.axis_slice("X").start
-	if x.start < start_x or x.stop > region.axis_slice("X").stop:
-		raise ValueError("the CUDA sinogram span reads columns its projection span did not keep on the device")
-	columns = slice(x.start - start_x, x.stop - start_x)
-	sources = []
+def _device_work_states(state: PipelineState, stage: Stage):
+	"""Give the fused stripe kernels device views in the same Y assignments as host execution."""
+	columns = stage._window(state).internal.axis_slice("X")
 	for work_range in _work_ranges(state, "Y", stage=stage):
-		y = work_range.start.Y
-		if not rows.start <= y < rows.stop:
-			raise ValueError("the CUDA sinogram span reads a row its projection span did not keep on the device")
-		sources.append(resident.array[:, y - rows.start, columns])
-	return sources
+		row_state = copy(state)
+		row_state.work_range = work_range
+		index = state.layout.point_index(Y=work_range.start.Y, X=columns)
+		yield state.working_array[index], row_state
 
 
 # Device bytes for one batch of CUDA projection planes, at an estimated 64
@@ -658,8 +633,8 @@ def _projection_batches(indices: Iterable[int], size: int) -> Iterator[tuple[int
 
 def _stream_cuda_projections(
 	state: PipelineState, source: np.ndarray, target: np.ndarray, reads: TomoWindow, returns: TomoWindow, *,
-	process: Callable, checkpoint=None, resident: bool = False,
-) -> tuple[int, int, Any]:
+	process: Callable, checkpoint=None, resident: CudaBuffer | None = None,
+) -> tuple[int, int]:
 	"""Process the assigned projections on device in batches; return transferred bytes.
 
 	``source`` and ``target`` are host arrays in the state's layout; ``target``
@@ -673,8 +648,8 @@ def _stream_cuda_projections(
 	copy stream, while later batches are processed; the rest of ``target``
 	keeps what it held. The host waits for a batch only to reuse its slots,
 	two batches later, and for the last two at the end. With ``resident``,
-	``returns`` stays on the device instead, in a (Theta, rows, X) array
-	returned third, and nothing comes down.
+	the destination is a compact working buffer in the input layout and
+	no rows come down.
 
 	Device allocations stay on the current stream, whose CuPy pool arena
 	later spans and stages reuse. The copy streams are non-blocking, so they
@@ -684,7 +659,7 @@ def _stream_cuda_projections(
 
 	indices = list(state.work_indices("Theta"))
 	if not indices:
-		return 0, 0, None
+		return 0, 0
 	held = state.source_window.with_pad().int_iter("Theta")
 	canvas, region = reads.internal, returns.internal
 	budget = min(_CUDA_BATCH_BYTES, _device_budget() // 2)
@@ -698,7 +673,10 @@ def _stream_cuda_projections(
 	in_place = target is source
 	theta = state.layout.axis_of("Theta")
 	source = np.moveaxis(source, theta, 0)[:, canvas.axis_slice("Y"), canvas.axis_slice("X")]
-	target = np.moveaxis(target, theta, 0)[:, region.axis_slice("Y"), region.axis_slice("X")]
+	if resident is None:
+		target = np.moveaxis(target, theta, 0)[:, region.axis_slice("Y"), region.axis_slice("X")]
+	else:
+		target = cupy.moveaxis(resident.array(), theta, 0)
 	allocator = state.storage if state.storage is not None else StorageBackend
 	compute = cupy.cuda.get_current_stream()
 	upstream, downstream = cupy.cuda.Stream(non_blocking=True), cupy.cuda.Stream(non_blocking=True)
@@ -710,8 +688,6 @@ def _stream_cuda_projections(
 		# Order both first uploads here. Later batches wait in finish(slot).
 		upstream.wait_event(compute.record())
 		work = None if in_place else leases.enter_context(allocator.cuda_workspace(planes, dtype)).array()
-		# The resident rows outlive the span, so they come from the pool, not a lease.
-		kept = cupy.empty(target.shape, dtype) if resident else None
 		down = [] if resident else [leases.enter_context(allocator.cuda_workspace(written, dtype)).array() for _ in range(2)]
 		# Page-locked slots, leased as the sinogram span leases its staging; CuPy's
 		# pinned pool keeps them for the next window's span until the run ends.
@@ -747,7 +723,7 @@ def _stream_cuda_projections(
 						pos=Theta(held[start]), shape=Theta(held[stop - 1] + 1 - held[start]),
 					))
 					if resident:
-						kept[start:stop] = result[selected]
+						target[start:stop] = result[selected]
 					else:
 						down[slot][:count] = result[selected]
 						downstream.wait_event(compute.record())
@@ -762,11 +738,11 @@ def _stream_cuda_projections(
 		finally:
 			for stream in (upstream, compute, downstream):
 				stream.synchronize()
-	return transferred[0], transferred[1], kept
+	return transferred[0], transferred[1]
 
 
 def run_cuda_projection_segment(
-	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None,
+	state: PipelineState, stages: Sequence[Stage], *, checkpoint=None, _resident: bool = False,
 	failure_observer=None, transfer_observer=None, timing_observer=None,
 ) -> PipelineState:
 	"""Process batches of device projections through the planned filter and point stages.
@@ -782,6 +758,7 @@ def run_cuda_projection_segment(
 	from lftomo.pipeline.validation import _cuda_projection_source
 
 	stage = stages[0]
+	resident = None
 	try:
 		source = stage
 		# A planned CUDA normalizer writes its planes from the raw upload.
@@ -827,9 +804,12 @@ def run_cuda_projection_segment(
 
 		# The rows the Stage after the span reads: those its last member writes.
 		returns = stages[-1]._window(state)
-		resident = bool(state.artifacts.get(_RESIDENT_HANDOFF))
+		# Keep the returned region live before sizing the transient batches.
+		if _resident:
+			allocator = state.storage if state.storage is not None else StorageBackend
+			resident = allocator._cuda_buffer(returns.internal.shape.to(state.layout), target.dtype)
 		with timer:
-			uploaded, downloaded, kept = _stream_cuda_projections(
+			uploaded, downloaded = _stream_cuda_projections(
 				state, host, target, reads, returns, process=process, checkpoint=checkpoint, resident=resident,
 			)
 		if finish is not None:
@@ -838,13 +818,19 @@ def run_cuda_projection_segment(
 		for stage, kernel, _, _ in bound:
 			if hasattr(kernel, "finish"):
 				kernel.finish(state)
-		if kept is not None:
-			state.artifacts[_RESIDENT_ROWS] = _ResidentProjectionRows(kept, returns.internal)
+		if resident is not None:
+			# The compact buffer begins at the first returned sample. Preserve
+			# scan coordinates and discard only the padding already consumed.
+			state = _publish_output(state, resident)
+			zero = returns.pad_before.make_with(0)
+			state.source_window = replace(returns, pad_before=zero, pad_after=zero)
 		if transfer_observer is not None:
 			transfer_observer(uploaded, downloaded)
 		if timing_observer is not None:
 			timing_observer(timer.samples(), timer.shared)
 	except BaseException as error:
+		if resident is not None:
+			resident.close()
 		if failure_observer is not None:
 			failure_observer(stage, error)
 		raise
