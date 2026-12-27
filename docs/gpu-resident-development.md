@@ -1,5 +1,37 @@
 # CUDA execution and storage
 
+## Installing the optional Gridrec engine
+
+You supply the `gridrec-gpu` source archive for `recon.gridrec_cuda`.
+The CUDA backend of `stripe.fw` (`device: cuda`) uses the same installation.
+CPU runs need neither CuPy nor the engine. The tested archive is version
+0.13.0, revision `3b692bd`.
+
+Activate the Python environment you use for lftomo. If it already has a
+working CuPy installation, keep it. Otherwise, install **one** build that
+matches your CUDA version.
+
+| CUDA version | Command |
+| --- | --- |
+| 12.x | `python -m pip install cupy-cuda12x` |
+| 13.x | `python -m pip install cupy-cuda13x` |
+
+Install the supplied archive in that environment, substituting its local
+path for the example below. Omit the `[cuda12]` extra. It can install
+`cupy-cuda12x` alongside `cupy-cuda13x`, and both provide the `cupy` module.
+
+```bash
+python -m pip install ./gridrec_gpu-0.13.0.zip
+```
+
+For an **offline installation**, have NumPy, your CuPy build and
+`setuptools>=64` installed first. Use this command instead so pip uses the
+local build tools and skips the package index.
+
+```bash
+python -m pip install --no-index --no-build-isolation ./gridrec_gpu-0.13.0.zip
+```
+
 ## Managed projection execution
 
 The beam model accepts measured pre/post gains and darks. See the endpoint
@@ -224,9 +256,10 @@ span reports the row upload as `sinogram_data` and the plane download as
 
 ## CUDA Gridrec
 
-With the optional CuPy-backed `gridrec_gpu` package installed, select
-`recon.gridrec_cuda`. It needs version 0.13.0 or newer, whose plan owns its
-cuFFT plans; with an older one the stage stops and names that version.
+Select `recon.gridrec_cuda` after
+[installing the optional Gridrec engine](#installing-the-optional-gridrec-engine).
+The stage requires `gridrec-gpu` 0.13.0 or newer so the engine owns its
+cuFFT plans. With an older engine, the stage stops and reports its version.
 The stage inherits the Gridrec angle, center, filter, `lateral_pad` and
 output-geometry contracts; see [reconstruction conventions](reconstruction-conventions.md#lateral-padding).
 Its defaults select tensor gridding, a pruned inverse FFT and
