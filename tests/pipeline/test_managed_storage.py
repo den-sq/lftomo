@@ -780,3 +780,31 @@ def test_cuda_artifacts_are_rebuilt_per_signature_and_end_with_the_run_context()
 		del second
 		assert built[1]() is not None
 	assert built[1]() is None
+
+
+@pytest.mark.integration
+def test_shorter_raw_window_releases_prior_registration_and_failure_releases_last(monkeypatch):
+	runtime = pytest.importorskip("cupy").cuda.runtime
+	if not runtime.deviceGetAttribute(runtime.cudaDevAttrHostRegisterSupported, runtime.getDevice()):
+		pytest.skip("CUDA host registration unavailable")
+	unregister = runtime.hostUnregister
+	released = []
+
+	def release(ptr):
+		unregister(ptr)
+		released.append(ptr)
+
+	monkeypatch.setattr(runtime, "hostUnregister", release)
+	with pytest.raises(RuntimeError, match="abort reconstruction"), PipelineRunContext() as context:
+		storage = context.storage
+		raw = storage.allocate(ProjOrder(5, 8, 64), np.uint16, role="raw_staging")
+		mapping = storage._cuda_upload_source(raw)
+		first = mapping.array().ctypes.data
+		storage.retire(raw)
+		last = storage.allocate(ProjOrder(5, 3, 64), np.uint16, role="raw_staging", reuse_from=("raw_staging",))
+		assert last.name == raw.name
+		second = storage._cuda_upload_source(last).array().ctypes.data
+		assert released == [first]
+		assert runtime.pointerGetAttributes(second).type == runtime.memoryTypeHost
+		raise RuntimeError("abort reconstruction")
+	assert released == [first, second]

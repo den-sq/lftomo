@@ -211,6 +211,7 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 		self._events: list[dict] = []
 		self._minimum_capacities: dict[str, int] = {}
 		self._ledger_lock = threading.RLock()
+		self._registered_upload = None
 
 		self.__mem_queue = []
 		for mem in queue_mem or ():
@@ -218,6 +219,57 @@ class SharedNPManager(SharedMemoryManager, StorageBackend):
 				self.__mem_queue.append([mem[0][0], mem[0][1]] + list(mem[1:]))
 			else:
 				self.__mem_queue.append([mem[0], mem[1]])
+
+	def _release_upload(self):
+		held = self._registered_upload
+		if held is not None:
+			from cupy.cuda import runtime
+
+			runtime.hostUnregister(held.array().ctypes.data)
+			self._registered_upload = None
+			held.close()
+
+	def release_cuda_artifacts(self) -> None:
+		try:
+			self._release_upload()
+		finally:
+			super().release_cuda_artifacts()
+
+	def _cuda_upload_source(self, buffer):
+		"""Register at most one coordinator mapping of the current raw segment.
+
+		Reclaiming a retained buffer opens a new virtual address. CUDA needs
+		a stable one across uploads, so hold a non-owning attachment to those
+		same pages until replacement or run exit. The projection span drains
+		the copy stream before returning. This does not pin an alias role.
+		"""
+		if (not isinstance(buffer, SharedNPArray) or buffer.role != "raw_staging"
+				or buffer.has_views or buffer.name not in self._physical
+				or getattr(self, "pipeline_executor", None) is None):
+			return None
+		held = self._registered_upload
+		if held is not None:
+			if held.name == buffer.name and held.shape == buffer.shape and held.dtype == buffer.dtype:
+				return held
+			self._release_upload()
+
+		from cupy.cuda import runtime
+
+		if not runtime.deviceGetAttribute(runtime.cudaDevAttrHostRegisterSupported, runtime.getDevice()):
+			return None
+		mapping = SharedNPArray(buffer.name, buffer.shape, buffer.dtype)
+		try:
+			runtime.hostRegister(mapping.array().ctypes.data, mapping.size(), 0)
+		except runtime.CUDARuntimeError as error:
+			mapping.close()
+			# CUDA memory allocation, operating system, or unsupported registration.
+			# Other statuses can signal an earlier asynchronous kernel failure.
+			if error.status not in (2, 304, 801):
+				raise
+			log.write("CUDA upload", f"Using pinned staging after host registration failed: {error}", LOG.WARN)
+			return None
+		self._registered_upload = mapping
+		return mapping
 
 	def SharedNPArray(self, shape: DataShape, dtype: np.dtype, *create_with: tuple[DataShape, np.dtype]):
 		full_set = [(shape, dtype)] + list(create_with)

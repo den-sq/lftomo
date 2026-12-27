@@ -57,8 +57,7 @@ The span processes runs of up to `K` consecutive assigned projections
 together. `K` is as many projections as fit a 2 GiB device budget at 64 bytes
 per read-canvas sample, at most half the free device memory (counting CuPy's
 cached blocks, within `CUPY_GPU_MEMORY_LIMIT`), and at most the window's
-assigned projections; for an AAA588 Theta window, whose read canvas
-is 90 x 11,905 samples, it is 31. The span owns the upload, each batch's
+assigned projections. The span owns the upload, each batch's
 kernel chain and the download, with a CUDA normalizer at its head as without
 one. It takes the plane shapes and each batch's projections from the head
 Stage's read window, and the downloaded region from its last member's write
@@ -70,6 +69,18 @@ dtype and, for a normalizer, one working block. Kernels and their temporaries
 run on the current CuPy stream, so later spans and stages reuse the same pool
 arena. The two non-blocking copy streams can upload and download batches
 while the next batch is computed. The host waits before reusing a slot.
+
+For a CUDA normalizer reading a complete, contiguous, native-endian
+projection-order raw buffer, the shared-memory manager registers one mapping
+of the existing pages with CUDA. Each upload uses a slice of that mapping.
+Reclaiming the same segment with the same shape and dtype reuses the
+registration. The manager unregisters before replacing the mapping and at
+run exit. This locks the whole raw window in host memory and eliminates the
+two host upload slots. It leaves the device upload and datatype conversion
+unchanged. Layout conversion, byte swapping, partial canvases and unavailable
+registration use the two pinned staging slots. Downloads still use pinned
+staging when the rows do not stay resident. The run context releases the
+cached staging pages on exit.
 
 Every member applies to a `(K, Y, X)` block with the result each plane would
 have alone: the zinger median is 1 x 3 x 3, distortion and skew remap each
@@ -219,6 +230,16 @@ reuse the allocation. Gridrec replaces the device buffer with its completed
 reconstruction. Span telemetry shows zero projection download bytes and
 zero sinogram upload bytes. Other consumers receive the usual host output.
 
+### Reading the next window
+
+The run worker processes read shares of the TIFF stack so kernel launches
+can use the coordinator’s interpreter lock. When the read feeds a CUDA projection span, each
+window's read Stage starts the next window's read before it waits for its
+own, so the workers read window n + 1 while the coordinator issues window n's
+span. One more raw window is held in shared memory, which the shared-memory
+capacity check counts. See [windowed streaming](windowed-streaming.md) for
+the sweeps that qualify and for errors.
+
 ## Managed sinogram execution
 
 The Vo dead, large, sorting and ordered-family stages and `stripe.fw` accept
@@ -348,7 +369,7 @@ measures its budget. That is 8 bytes per coarse pixel of half the rows, about
 720 MB for an 11,632-column plane at binnings 8, 4, 2 and 1. It is rebuilt
 when the plane shape, binnings, angular samples or precisions change.
 `precision: float32` computes coordinates and weights in float32 and holds
-nothing; on AAA588 the field moves by at most 2e-9. Each window logs its plan at `INFO` on standard error, which
+no angle table. Each window logs its plan at `INFO` on standard error, which
 keeps the runner's `--json-output` parseable: slices, columns, lateral pad,
 views, the Fourier grid size (`pdim`), gridding mode, inverse FFT, gain and
 whether the plan was
