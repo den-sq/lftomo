@@ -40,7 +40,8 @@ arena. The two non-blocking copy streams can upload and download batches
 while the next batch is computed. The host waits before reusing a slot.
 
 Every member applies to a `(K, Y, X)` block with the result each plane would
-have alone: the zinger median is 1 x 3 x 3, float32 Paganin transforms four planes at a time, float64 Paganin
+have alone: the zinger median is 1 x 3 x 3, distortion and skew remap each
+plane, float32 Paganin transforms four planes at a time, float64 Paganin
 transforms each plane with the earlier transform pair, and negative log is a
 point operation. Edge rows and columns are generated per plane. A float32
 Paganin remainder of fewer than four planes is padded with zero planes, so
@@ -56,6 +57,48 @@ Set `filter.zinger.params.device` to `cuda` to run the transmission median
 on device. If it follows CUDA beam-band normalization, both stages use the
 same device planes through generated-edge handling. The host calibration bundle
 and its prepared maps remain the run-owned calibration source.
+
+For cubic skew about global detector row zero, set `detector_context: true`
+and `device: cuda` on `geometry.affine_skew`. This mode plans the physical
+neighbors required by the angle, global pivot, and downstream context, and
+replicates the physical detector edge. Select the same context with CPU for a
+reference. The CUDA kernel uses float32 detector data and binds cubic weights
+using the installed OpenCV implementation once per window. Consecutive skew,
+alpha Paganin and negative log operate in the same lease. The last stage's
+write region, the rows the next Stage reads, is downloaded.
+
+`geometry.detector_distortion` undoes a fixed horizontal detector (lens)
+distortion. Each row is corrected independently:
+`corrected(row, u) = measured(row, u + d(u))`, where
+`d(u) = sum_k coefficients[k] * (u - center_px) ** k` in physical detector
+columns. The stage plans the physical neighbor columns needed for its largest
+displacement. Interpolation uses OpenCV's cubic kernel (`a = -0.75`) and
+repeats the physical detector edge. Generated rows and columns in the write
+region are copies of the corrected detector edge. Zero coefficients or
+`enabled: false` leave the data unchanged on any backend. Such a stage, like
+skew at zero degrees, requires no GPU even with `device: cuda`. It
+[changes nothing](api-pipeline.md#stages-that-change-nothing), so it is
+validated and planned but not executed. CUDA stages on either side of it form
+one span with one upload and one download. The same holds for a disabled zinger,
+skew or Paganin with `device: cuda`. Their CUDA kernels do not check `enabled`,
+but the kernel of a stage that changes nothing is never bound.
+
+The CPU stage remaps each written row with `cv2.remap` into a per-worker row
+and copies it back in place. OpenCV's x map (the physical source column of
+each read-canvas column) and its zero y map are published once per read canvas
+as the `detector_distortion_map` artifact. With `device: cuda`, the stage binds
+OpenCV's cubic weights to the x map once per window. It then shares the
+projection lease with adjacent CUDA projection stages such as zinger, skew,
+alpha Paganin and negative log. CUDA requires float32 data.
+
+```yaml
+- kind: geometry
+  algorithm: detector_distortion
+  params:
+    center_px: 5903.7
+    coefficients: [0, 0, 1.8e-7, 2.0e-10]
+    device: cuda
+```
 
 ### Weighted normalization
 
