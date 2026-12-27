@@ -43,9 +43,17 @@ same filter. Historical ad-hoc producers commonly used a mask ratio of `0.95`,
 so parity configurations must record that value rather than relying on the
 Stage default.
 
+`recon.gridrec_cuda` defaults to `legacy_gain: true`, the radial gain of
+stock libtomo's gridrec (`environment-legacy.yml`). `legacy_gain: false`
+gives the engine's gain-free image, which is what the corrected densq1 build
+of `environment.yml` produces. The radial gain changes the image away from
+the rotation axis, so compare the two Stages only with the setting that
+matches the installed build; `lftomo.pipeline.runtime.collect_libtomo_identity`
+reports it.
+
 ## Lateral padding
 
-`recon.gridrec` accepts `lateral_pad`: the number of
+`recon.gridrec` and `recon.gridrec_cuda` accept `lateral_pad`: the number of
 columns added on each side of every reconstructed sinogram, each a copy of
 the nearest edge column. The default is 0. Padding is for local tomography,
 where the specimen extends past the detector. Without it, the truncated edges
@@ -58,7 +66,8 @@ view.
   it.
 - The output frame does not change. TomoPy is asked for the
   `num_gridx` x `num_gridy` frame of the unpadded width. That frame is exactly
-  the middle of the padded frame. `edge_buffer_left`, `edge_buffer_right` and
+  the middle of the padded frame. The CUDA engine reconstructs the same
+  offsets from the rotation axis. `edge_buffer_left`, `edge_buffer_right` and
   `output_width` then crop as they do without padding.
 - Padding enlarges Gridrec's Fourier grid. The grid is the smallest power of
   two, at least 16, that is no narrower than the padded sinogram. A pad that
@@ -74,4 +83,11 @@ view.
   than without padding. The plan lists it among the Stage's
   materializations, not hidden, with its size in `bytes`: rows x views x
   (columns + 2 x pad) x 4. For 32 rows of 10,494 views and 11,632 columns, a
-  pad of 4,096 makes that 24.8 GiB.
+  pad of 4,096 makes that 24.8 GiB. The CUDA Stage pads inside the engine
+  and does not make a padded copy; it stages one slice pair of unpadded rows
+  at a time.
+
+With padding, the two Stages agree as closely as without it. TomoPy 1.15.3's
+gridrec reconstructs two slices at a time with the first slice's center.
+Per-slice centers therefore match the CUDA Stage, which gives each slice its
+own center, only when TomoPy places each slice in its own chunk.

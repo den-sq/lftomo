@@ -12,6 +12,7 @@ nav:
    - Buildout: Buildout.md
  - Operations:
    - Recon-data runner: recon-data-runner.md
+   - CUDA execution and storage: gpu-resident-development.md
    - Calibration bundles: calibration-bundles.md
    - Candidate spaces: candidate-spaces.md
    - Stripe-chain invariant: stripe-chain-regression.md

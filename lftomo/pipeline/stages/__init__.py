@@ -28,6 +28,7 @@ from .phase import (
 	PaganinStage,
 )
 from .read import HDF5DxchangeReadStage, TIFFStackReadStage
+from .gridrec_cuda import GridrecCudaStage
 from .recon import (
 	AstraCudaStage,
 	BPCudaStage,
@@ -93,6 +94,7 @@ STAGE_REGISTRY = {
 	"recon.fbp_cuda": FBPCudaStage,
 	"recon.fp_cuda": FPCudaStage,
 	"recon.gridrec": GridrecStage,
+	"recon.gridrec_cuda": GridrecCudaStage,
 	"recon.sart_cuda": SARTCudaStage,
 	"recon.sirt_cuda": SIRTCudaStage,
 	"stripe.all_of_the_stripe": AllOfTheStripeStage,
@@ -172,6 +174,7 @@ __all__ = [
 	"FBPCudaStage",
 	"FPCudaStage",
 	"GridrecStage",
+	"GridrecCudaStage",
 	"HelicalIndexRemapStage",
 	"HDF5VolumeWriteStage",
 	"NPYVolumeWriteStage",

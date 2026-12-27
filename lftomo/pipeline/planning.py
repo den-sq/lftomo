@@ -401,37 +401,48 @@ def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleRe
 	return column[-1]
 
 
-def _overlapped_streaming_peak(plans, sweeps, *, phase: int) -> int:
-	"""Shared-memory peak of directional sweeps whose final sweep overlaps windows.
+def _overlapped_streaming_peak(
+	plans, sweeps, *, phase: tuple[int, bool],
+) -> int:
+	"""Shared-memory peak of directional sweeps whose windows overlap.
 
-	Replay the earlier sweeps as ``reserve_streaming_buffers`` does, and the
-	final one as ``_run_streaming_pipeline`` overlaps its windows: window N's
-	events from ``phase``, its reconstruction phase, run in a thread while
-	window N+1 runs its prepass and earlier events, and the runner retires
-	window N after both. The threads may take turns after any event, and
-	differently in each window, so follow every order and take the largest peak.
+	Replay as in ``reserve_streaming_buffers`` until the final sweep.
+	Its windows overlap as in ``_run_streaming_pipeline``. Window
+	N's events from ``phase[0]``, its reconstruction phase, run in a thread
+	while window N+1 runs its prepass and earlier events. The runner retires
+	window N after both, or, after a fused CUDA span (``phase[1]``), keeps it
+	while it is written and retires it after window N+2's earlier events. The
+	threads may take turns after any event, and differently in each window, so
+	follow every order and take the largest peak.
 	"""
 
 	replay = _ScheduleReplay(plans)
 	for runs in sweeps[:-1]:
 		replay.sweep(runs)
+	start, fused = phase
 	states = {replay.key(): replay}
-	thread = None
+	thread, done = None, 0
 	for count, prepass, schedule in sweeps[-1]:
 		main = [
 			*(("held", event) for event in prepass), ("held", None),
-			*(("window", event) for event in schedule if event.stage_index < phase),
+			*(("window", event) for event in schedule if event.stage_index < start),
 		]
-		current = [("running", event) for event in schedule if event.stage_index >= phase]
-		states = _overlap_run(states, count, main, thread, current)
-		thread = current
-	# The last reconstruction.
-	states = _interleavings(states, [], thread)
+		current = [("running", event) for event in schedule if event.stage_index >= start]
+		states = _overlap_run(states, count, main, thread, current, fused=fused, done=done)
+		thread, done = current, done + count
+	# The last reconstruction, while the window before it may still be written.
+	states = _interleavings(states, [("writing", None)] if fused and done >= 2 else [], thread)
 	return max(state.total for state in _advance(states, ("running", None)).values())
 
 
-def _overlap_run(states, count, main, thread, current):
-	"""Skip repeated states only while the same allocations are requested."""
+def _overlap_run(states, count, main, thread, current, *, fused=False, done=0):
+	"""Skip repeated states only while the same allocations are requested.
+
+	``done`` windows of the sweep ran before this run. After a fused span the
+	previous window moves from ``running`` to ``writing`` and is retired after
+	the main thread's events of the window after next.
+	"""
+	moves = {"running": "writing", "window": "running"} if fused else {"window": "running"}
 	index, seen = 0, {}
 	while index < count:
 		if index >= 2:
@@ -449,14 +460,16 @@ def _overlap_run(states, count, main, thread, current):
 				if index == count:
 					break
 		# Window N's gather and filters race window N-1's reconstruction thread;
-		# the runner retires N-1 once both have ended.
-		states = _interleavings(states, main, thread or [])
-		if thread is not None:
+		# after them, the runner retires N-2 while N-1 may still reconstruct
+		# (fused), or N-1 once its thread has ended.
+		steps = main + ([("writing", None)] if fused and done + index >= 2 else [])
+		states = _interleavings(states, steps, thread or [])
+		if thread is not None and not fused:
 			states = _advance(states, ("running", None))
 		thread = current
 		moved: dict[tuple, _ScheduleReplay] = {}
 		for state in states.values():
-			state.windows = {"running" if slot == "window" else slot: live for slot, live in state.windows.items()}
+			state.windows = {moves.get(slot, slot): live for slot, live in state.windows.items()}
 			_keep(moved, state)
 		states = moved
 		index += 1
@@ -537,9 +550,11 @@ def build_allocation_schedule(
 
 		Each member binds its persistent artifacts. A CUDA normalizer at the
 		head allocates its output and stages its flat-field scratch while the
-		raw input is live. Device workspaces and page-locked staging are outside
+		raw input is live; a CUDA Gridrec at the end allocates its
+		reconstruction. Device workspaces and page-locked staging are outside
 		shared memory.
 		"""
+		from lftomo.pipeline.stages.gridrec_cuda import GridrecCudaStage
 		from lftomo.pipeline.validation import _cuda_projection_source
 
 		members = [position for position in range(start, stop) if not stages[position].contract.no_op]
@@ -549,7 +564,7 @@ def build_allocation_schedule(
 					position, artifact.role, artifact.buffer_spec, artifact._reuse_from,
 					proof="artifact_requests", artifact_key=artifact.artifact_key,
 				)
-		head = members[0]
+		head, tail = members[0], members[-1]
 		request = steps[head].output_request
 		if _cuda_projection_source(stages[head]) and request is not None:
 			context = inputs[head]
@@ -561,6 +576,9 @@ def build_allocation_schedule(
 			publish(head, request)
 			for item in work:
 				retire(head, item.role)
+		request = steps[tail].output_request
+		if isinstance(stages[tail], GridrecCudaStage) and request is not None:
+			publish(tail, request)
 
 	if initial_buffer is not None:
 		publish(-1, _intermediate_request(initial_buffer))
