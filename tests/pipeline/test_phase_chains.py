@@ -4,7 +4,7 @@ from types import ModuleType
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	Backend,
 	LocalArray,
@@ -28,19 +28,7 @@ from lftomo.pipeline.stages import (
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder
 from tests.sample_data import attach_source_geometry
-
-
-def _scan():
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1.0,
-		ssd_cm=10.0,
-		n_projections=3,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.0),
-		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+from tests.support import phase_chain_scan as _scan
 
 
 def _fixture(layout):

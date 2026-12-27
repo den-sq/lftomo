@@ -4,24 +4,16 @@ import sys
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	DaskArrayStub, DaskStubBackend, LocalArray, NumpyBackend, Pipeline, Stage, StageContract,
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def scan_config():
-	return Scan(
-		energy_keV=24,
-		pixel_size_um=1.3,
-		n_projections=3,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(3, pixel_size_um=1.3, energy_keV=24)
 
 
 def recon_config():

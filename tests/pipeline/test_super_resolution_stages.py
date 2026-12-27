@@ -6,26 +6,18 @@ import numpy as np
 import pytest
 
 import lftomo.pipeline.stages.super_resolve as super_resolve_module
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import LocalArray, Pipeline, PipelineRunContext
 from lftomo.pipeline.stages import DRHTStage, HelicalIndexRemapStage, LDMStage, STAGE_REGISTRY, create_stage
 from lftomo.pipeline.stages.super_resolve import _DRHT_SCRATCH_NAMES
 from lftomo.util.shapes import SinoOrder
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, config, mask):
 	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1,
-			n_projections=array.shape[1],
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=array.shape[1], rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(array.shape[1]),
 		recon=Recon(pipeline=[config]),
 		artifacts={"availability_mask": mask},
 	)

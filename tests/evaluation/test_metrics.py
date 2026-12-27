@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import tifffile as tf
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.evaluation import (
 	AggregationConfig,
 	EvaluationArtifact,
@@ -22,19 +22,11 @@ from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PRESERVE
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
 from lftomo.reference import NumericalTolerance, compare_slice
 from lftomo.util.shapes import ReconOrder
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _scan(slices=3, size=24):
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1,
-		n_projections=8,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=slices, columns=size),
-		acquisition=Acquisition(n_projections=8, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(8, rows=slices, columns=size)
 
 
 def _state(array, *, artifacts=None):

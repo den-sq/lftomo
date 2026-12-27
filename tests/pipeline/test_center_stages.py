@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import yaml
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import LocalArray, Pipeline, PipelineState
 from lftomo.pipeline.stages import (
 	EntropyLocalCenterStage,
@@ -19,21 +19,13 @@ from lftomo.pipeline.stages import (
 )
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, configs):
 	return attach_source_geometry(
 		working_array=LocalArray(array, SinoOrder(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1,
-			n_projections=array.shape[1],
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=array.shape[1], rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(array.shape[1]),
 		recon=Recon(pipeline=configs),
 	)
 
@@ -90,13 +82,7 @@ def test_manual_tilt_uses_source_rows_when_gridrec_crops_halo(monkeypatch, layou
 	working = np.ones(shape.as_tuple(), dtype=np.float32)
 	state = PipelineState(
 		LocalArray(working, shape),
-		Scan(
-			energy_keV=20, pixel_size_um=1,
-			n_projections=physical.Theta, degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1, rows=physical.Y, columns=physical.X),
-			acquisition=Acquisition(n_projections=physical.Theta, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		synthetic_scan(physical.Theta, rows=physical.Y, columns=physical.X),
 		Recon(pipeline=[]), source_window=window,
 		dataset=TomoDataSet.from_range(
 			CTFov(physical.Theta, 180, 1), physical, Y(physical.Y),

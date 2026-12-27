@@ -8,7 +8,7 @@ from lftomo.config import StageConfig
 from lftomo.pipeline.stages import create_stage
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 from lftomo.util.window import TomoWindow
-from tests.pipeline.test_geometry_stages import _state
+from tests.support import geometry_state as _state
 
 
 @pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
@@ -55,7 +55,7 @@ def test_unused_y_padding_does_not_change_window_rows(layout, kind, algorithm, p
 def test_stage_reads_and_writes_follow_the_planned_window():
 	from lftomo.config import Recon
 	from lftomo.pipeline.stages import PaganinFilterStage, ZingerFilterStage
-	from tests.pipeline.test_streaming import _scan
+	from tests.support import streaming_scan as _scan
 	from tests.sample_data import attach_source_geometry
 
 	scan = _scan(rows=2048, columns=9, theta=2)

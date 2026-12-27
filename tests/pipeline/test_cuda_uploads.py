@@ -9,7 +9,7 @@ from lftomo.pipeline import execution
 from lftomo.storage import StorageBackend
 from lftomo.util.shapes import ProjOrder, SinoOrder, YSlice
 from tests.fixtures.tier1 import projection_stack
-from tests.pipeline.test_stripe_chain_regression import _state
+from tests.support import stripe_chain_state as _state
 
 
 pytestmark = pytest.mark.integration

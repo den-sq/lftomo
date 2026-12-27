@@ -12,14 +12,7 @@ import time
 import numpy as np
 import pytest
 
-from lftomo.config import (
-	Acquisition,
-	Detector,
-	Recon,
-	Scan,
-	StageConfig,
-	TIFFStackProjections,
-)
+from lftomo.config import Recon, StageConfig
 from lftomo.experiment import (
 	CodeIdentity,
 	ConfigurationIdentity,
@@ -46,7 +39,7 @@ from lftomo.util.shapes import ProjOrder, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 class SourceStage(Stage):
@@ -217,16 +210,7 @@ class BlockingPrefixStage(Stage):
 
 
 def scan():
-	return Scan(
-		energy_keV=24,
-		pixel_size_um=1.3,
-		ssd_cm=20,
-		n_projections=8,
-		degrees_per_fov=180,
-		detector=Detector(rows=3, columns=16, pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=8, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(8, rows=3, columns=16, pixel_size_um=1.3, energy_keV=24, ssd_cm=20)
 
 
 def state(configs, values):

@@ -6,28 +6,20 @@ import h5py
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, ConeGeometry, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import ConeGeometry, Recon, StageConfig
 from lftomo.pipeline import LocalArray, Pipeline
 from lftomo.pipeline.stages import (
 	HDF5VolumeWriteStage, NPYVolumeWriteStage, NeuroglancerWriteStage, STAGE_REGISTRY, create_stage,
 )
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, config, output):
 	return attach_source_geometry(
 		working_array=LocalArray(array, ReconOrder(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=0.7,
-			n_projections=3,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=0.7),
-			acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(3, pixel_size_um=0.7),
 		recon=Recon(pipeline=[config], output_path=output),
 	)
 

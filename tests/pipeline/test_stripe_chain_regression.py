@@ -7,14 +7,11 @@ import time
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import (
-	LocalArray,
 	DataDomain,
 	ExecutionKind,
 	Pipeline,
 	PipelineRunContext,
-	PipelineState,
 	PRESERVE,
 )
 from lftomo.pipeline.stages import (
@@ -28,18 +25,7 @@ from lftomo.pipeline.stages import (
 from lftomo.runner import load_recon
 from lftomo.util.shapes import ProjOrder, SinoOrder
 from tests.sample_data import attach_source_geometry
-
-
-def _scan(theta: int, rows: int = 6, columns: int = 32) -> Scan:
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1,
-		n_projections=theta,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+from tests.support import stripe_chain_scan as _scan, stripe_chain_state as _state
 
 
 def _fixture(theta: int = 32, rows: int = 6, columns: int = 32) -> np.ndarray:
@@ -48,18 +34,6 @@ def _fixture(theta: int = 32, rows: int = 6, columns: int = 32) -> np.ndarray:
 	data[:, :, columns // 3] *= 4
 	data[:, :, columns // 2] *= 0.1
 	return data
-
-
-def _state(array: np.ndarray, layout: type, **geometry) -> PipelineState:
-	theta = array.shape[0] if layout is ProjOrder else array.shape[1]
-	rows = array.shape[1] if layout is ProjOrder else array.shape[0]
-	return attach_source_geometry(
-		working_array=LocalArray(array, layout(*array.shape)),
-		scan=_scan(theta, rows, array.shape[2]),
-		recon=Recon(pipeline=[StageConfig(kind="test")]),
-		domain=DataDomain.ATTENUATION,
-		**geometry,
-	)
 
 
 def _pipeline(stages, layout, *, workers=1):

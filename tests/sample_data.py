@@ -2,11 +2,28 @@ from pathlib import Path
 
 import numpy as np
 
+from lftomo.config import Acquisition, Detector, Scan, TIFFStackProjections
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y, ImgSlice
 from lftomo.util.window import DataRef, TomoDataSet, CTFov, TomoWindow
 
 
 DATA_INPUT = Path(__file__).parents[1] / "data" / "input"
+
+
+def synthetic_scan(n_projections, *, rows=None, columns=None, pixel_size_um=1, energy_keV=20, degrees=180, **fields):
+	"""A TIFF-stack scan over ``degrees`` for tests that need a valid scan and no data.
+
+	Detector ``rows`` and ``columns`` and extra Scan fields such as ``ssd_cm`` or ``metadata`` are passed only when
+	given, so the scan equals the literal it replaces, including which fields are set.
+	"""
+	extents = {name: value for name, value in (("rows", rows), ("columns", columns)) if value is not None}
+	return Scan(
+		energy_keV=energy_keV, pixel_size_um=pixel_size_um, n_projections=n_projections, degrees_per_fov=degrees,
+		detector=Detector(pixel_size_um=pixel_size_um, **extents),
+		acquisition=Acquisition(n_projections=n_projections, rotation_end_deg=degrees),
+		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
+		**fields,
+	)
 
 
 def attach_source_geometry(

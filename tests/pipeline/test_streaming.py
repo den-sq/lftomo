@@ -1,5 +1,4 @@
 from dataclasses import replace
-from pathlib import Path
 
 import h5py
 import numpy as np
@@ -8,7 +7,7 @@ import tifffile as tf
 import yaml
 from scipy.fft import next_fast_len
 
-from lftomo.config import Acquisition, Detector, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import StageConfig
 from lftomo.pipeline import (
 	PadRequirement,
 	Stage,
@@ -39,16 +38,8 @@ from lftomo.util.converter import CONVERTER
 from lftomo.util.shapes import ProjOrder, Theta, X, Y
 from lftomo.util.window import DataRef, TomoDataSet, TomoWindow
 from tests.fixtures.tier1 import projection_stack
-
-
-def _scan(rows=12, columns=8, theta=4):
-	return Scan(
-		energy_keV=20, pixel_size_um=1, ssd_cm=10,
-		n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+from tests.sample_data import synthetic_scan
+from tests.support import streaming_scan as _scan, write_yaml as _write_yaml
 
 
 class _FullYStage(Stage):
@@ -199,13 +190,7 @@ def test_paganin_rejects_invalid_padding_counts(count):
 @pytest.mark.parametrize("rows", [154, 155, 256, 471, 472, 2160])
 def test_phase_pad_rounds_default_decay_lengths_for_each_window_height(rows):
 	pixel_um, ssd_cm, energy = 0.637, 8.1795, 20
-	scan = Scan(
-		energy_keV=energy, pixel_size_um=pixel_um, ssd_cm=ssd_cm,
-		n_projections=4, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=pixel_um, rows=2160, columns=8),
-		acquisition=Acquisition(n_projections=4, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	scan = synthetic_scan(4, rows=2160, columns=8, pixel_size_um=pixel_um, energy_keV=energy, ssd_cm=ssd_cm)
 
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=rows),
@@ -503,17 +488,6 @@ def test_disabled_slope_phase_keeps_default_direction():
 		[PaganinStage(slope=1e-9, enabled=False)], _scan(), WindowConfig(rows=3),
 	)
 	assert segment.axis == "Y"
-
-
-def _prefer_theta(monkeypatch, stage_type):
-	contract_for = stage_type.contract_for.__func__
-	monkeypatch.setattr(stage_type, "contract_for", classmethod(
-		lambda cls, params: replace(contract_for(cls, params), preferred_window_axis="Theta"),
-	))
-
-
-def _write_yaml(path: Path, value):
-	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
 
 
 @pytest.mark.system

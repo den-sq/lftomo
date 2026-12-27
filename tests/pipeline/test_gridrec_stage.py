@@ -6,6 +6,7 @@ from lftomo.pipeline import LocalArray, Pipeline, PipelineState
 from lftomo.pipeline.stages import GridrecStage, STAGE_REGISTRY, create_stage
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
+from tests.support import cuda_gridrec_engine as _cuda_engine
 
 
 def _state(array, config, artifacts=None, layout=ProjOrder):
@@ -152,14 +153,6 @@ def test_gridrec_rejects_missing_or_wrong_length_center(monkeypatch):
 	state.artifacts["center"] = [2.0]
 	with pytest.raises(ValueError, match="one value for each of 2 slices"):
 		stage.run(state)
-
-
-def _cuda_engine():
-	cp = pytest.importorskip("cupy")
-	engine = pytest.importorskip("gridrec_gpu")
-	if int(cp.cuda.Device().compute_capability) < 75:
-		pytest.skip("repeatable tensor Gridrec requires sm_75 or newer")
-	return engine
 
 
 def _reconstruct(sinograms, layout, algorithm, **params):

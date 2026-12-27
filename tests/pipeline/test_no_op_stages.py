@@ -1,15 +1,13 @@
 """Stages that change nothing as configured are validated and planned, but not run."""
 
 from dataclasses import replace
-from pathlib import Path
 
 import h5py
 import numpy as np
 import pytest
 import tifffile as tf
-import yaml
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	Backend,
 	BufferSpec,
@@ -30,7 +28,8 @@ from lftomo.pipeline.telemetry import ExecutionSpanPhase
 from lftomo.pipeline.validation import _fused_reconstruction_start
 from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
+from tests.support import write_yaml as _write_yaml
 
 CPU = Backend(name="numpy")
 GPU = Backend(name="numpy", supports_gpu=True)
@@ -89,12 +88,7 @@ _CHANGES_SOMETHING = {
 
 
 def _scan(shape=PHYSICAL):
-	return Scan(
-		energy_keV=20, pixel_size_um=1.0, ssd_cm=10.0, n_projections=shape.Theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.0, rows=shape.Y, columns=shape.X),
-		acquisition=Acquisition(n_projections=shape.Theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(shape.Theta, rows=shape.Y, columns=shape.X, pixel_size_um=1.0, ssd_cm=10.0)
 
 
 def _padded_state(buffer, **kwargs):
@@ -337,7 +331,7 @@ def test_a_pipeline_of_stages_that_change_nothing_runs_nothing():
 def _vo_chain(*inserted):
 	"""CUDA Vo Stages, a manual center and CUDA Gridrec, with Stages inserted at the given positions."""
 
-	from tests.pipeline.test_cuda_sinogram_span import _stages
+	from tests.support import vo_gridrec_stages as _stages
 
 	stages = _stages()
 	for position, stage in sorted(inserted, key=lambda item: -item[0]):
@@ -409,10 +403,6 @@ def test_a_plan_is_the_plan_without_the_stages_that_change_nothing(chain, domain
 		assert _fused_reconstruction_start(stages, reconstruction) == kept[
 			_fused_reconstruction_start([stages[index] for index in kept], kept.index(reconstruction))
 		]
-
-
-def _write_yaml(path: Path, value):
-	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
 
 
 @pytest.mark.system

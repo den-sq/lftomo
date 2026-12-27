@@ -9,7 +9,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
 from lftomo.pipeline import LocalArray, DataDomain, Pipeline, PipelineRunContext
 from lftomo.pipeline.core import ProjectionStage, Stage, StageContract
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
@@ -37,32 +36,7 @@ from lftomo.pipeline.stages import (
 from lftomo.storage import ManagedBuffer
 from lftomo.util.shapes import Proj, ProjOrder, ReconOrder, SinoOrder, Theta, X, Y
 from tests.sample_data import attach_source_geometry
-
-
-def _scan(theta=6, rows=2, columns=8):
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1,
-		ssd_cm=10,
-		n_projections=theta,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		metadata={"flat_fields": np.stack([
-			np.full((rows, columns), 20, np.float32),
-			np.full((rows, columns), 40, np.float32),
-			np.zeros((rows, columns), np.float32),
-			np.zeros((rows, columns), np.float32),
-		])},
-	)
-
-
-def _recon(output_path=None):
-	return Recon(
-		pipeline=[StageConfig(kind="test")], output_path=output_path,
-		process_workers=2,
-	)
+from tests.support import dispatch_scan as _scan, dispatch_recon as _recon
 
 
 def _write_forever(buffer):

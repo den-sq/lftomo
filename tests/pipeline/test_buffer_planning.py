@@ -4,7 +4,7 @@ import h5py
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, Scan, StageConfig
 from lftomo.pipeline import (
 	Backend,
 	BufferAction,
@@ -38,8 +38,8 @@ from lftomo.runner import run_reconstruction
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.shapes import ProjOrder, SinoOrder, X
 from tests.fixtures.tier1 import shepp_logan
-from tests.pipeline.test_streaming import _prefer_theta, _write_yaml
-from tests.sample_data import attach_source_geometry
+from tests.support import prefer_theta as _prefer_theta, write_yaml as _write_yaml
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _scan(*, projections: int = 10, rows: int = 2, columns: int = 4) -> Scan:
@@ -49,17 +49,7 @@ def _scan(*, projections: int = 10, rows: int = 2, columns: int = 4) -> Scan:
 		np.zeros((rows, columns), dtype=np.float32),
 		np.zeros((rows, columns), dtype=np.float32),
 	])
-	return Scan(
-		energy_keV=20,
-		pixel_size_um=1,
-		ssd_cm=10,
-		n_projections=projections,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=projections, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		metadata={"flat_fields": flats},
-	)
+	return synthetic_scan(projections, rows=rows, columns=columns, ssd_cm=10, metadata={"flat_fields": flats})
 
 
 def _recon(*, aliasing: bool = True, engine_aliasing: bool = True) -> Recon:

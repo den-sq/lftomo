@@ -3,23 +3,19 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from lftomo.config import Acquisition, Detector, Scan, TIFFStackProjections
 from lftomo.pipeline import DataDomain, MaterializationKind, validate_pipeline
 from lftomo.pipeline.stages import create_stage
 from lftomo.runner import load_recon
 from lftomo.util.shapes import ProjOrder, SinoOrder
+from tests.sample_data import synthetic_scan
 
 
 ROOT = Path(__file__).parents[2]
 
 
 def scan_config(theta=1969, rows=140, columns=64):
-	return Scan(
-		energy_keV=24, pixel_size_um=0.5, ssd_cm=3,
-		n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=0.5, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
+	return synthetic_scan(
+		theta, rows=rows, columns=columns, pixel_size_um=0.5, energy_keV=24, ssd_cm=3,
 		metadata={"flat_fields": np.ones((1,), dtype=np.float32)},
 	)
 

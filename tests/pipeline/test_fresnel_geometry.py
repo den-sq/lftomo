@@ -10,7 +10,7 @@ from lftomo.pipeline.stages import HelicalIndexRemapStage, PaganinFilterStage
 from lftomo.pipeline.stages import phase
 from lftomo.pipeline.stages.filter import ZingerFilterStage
 from lftomo.util.shapes import ProjOrder
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state():
@@ -55,13 +55,7 @@ def test_phase_filter_and_padding_derive_from_the_same_cone_geometry(monkeypatch
 
 @pytest.fixture
 def owner_phase_scan():
-	return Scan(
-		energy_keV=20, pixel_size_um=0.65, ssd_cm=8.6,
-		n_projections=3, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=0.65, rows=2160, columns=2560),
-		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(3, rows=2160, columns=2560, pixel_size_um=0.65, ssd_cm=8.6)
 
 
 @pytest.mark.parametrize(("requirement", "expected"), [

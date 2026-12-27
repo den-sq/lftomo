@@ -17,7 +17,7 @@ import numpy as np
 import psutil
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, Scan, StageConfig
 from lftomo.pipeline import DataDomain, Pipeline, Stage, StageContract
 from lftomo.pipeline.core import BoundedWorkRequest, BufferSpec, ProjectionStage, StageParams
 from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
@@ -26,19 +26,11 @@ from lftomo.util.mem import FileBackedNPArray, SharedNPArray, SharedNPManager
 from lftomo.util.shapes import ImgSlice, ProjOrder, SinoOrder
 
 
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _scan(theta=2) -> Scan:
-	return Scan(
-		energy_keV=24,
-		pixel_size_um=1.3,
-		n_projections=theta,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(theta, pixel_size_um=1.3, energy_keV=24)
 
 
 def _recon() -> Recon:

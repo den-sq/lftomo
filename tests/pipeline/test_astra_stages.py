@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import Backend, Pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import AstraCudaStage, STAGE_REGISTRY, create_stage
@@ -18,21 +18,13 @@ ALGORITHMS = {
 	"cgls_cuda": ("CGLS_CUDA", True),
 	"em_cuda": ("EM_CUDA", True),
 }
-from tests.sample_data import attach_source_geometry
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def _state(array, config, backend=None, layout=ProjOrder):
 	return attach_source_geometry(
 		working_array=LocalArray(array, layout(*array.shape)),
-		scan=Scan(
-			energy_keV=20,
-			pixel_size_um=1,
-			n_projections=3,
-			degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+		scan=synthetic_scan(3),
 		recon=Recon(pipeline=[config]),
 		backend=backend or Backend("cuda", supports_gpu=True),
 	)
