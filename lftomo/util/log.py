@@ -2,8 +2,10 @@ from datetime import datetime
 from enum import IntFlag
 from operator import ior
 from functools import reduce
+import json
 from pathlib import Path
-from sys import stdout, exc_info
+from sys import stdout
+import traceback
 from typing import TextIO
 
 import click
@@ -52,7 +54,7 @@ class Logger:
 			self.__logs = log_files
 		else:
 			self.__logs = {
-				"general": (Path(f"imaging_log_{self.script_start}.txt"), ~(LOG.INFO or LOG.DEBUG))
+				"general": (Path(f"imaging_log_{self.script_start}.txt"), ~(LOG.INFO | LOG.DEBUG))
 			}
 		self.__pid = psutil.Process().pid
 
@@ -65,7 +67,7 @@ class Logger:
 
 			:param out: Stream to write to.  If not passed, will write to default log screens and files.
 		"""
-		header_message = f'{"TYPE":6}|{"STEP":20}|   TIMESTAMP   |MEM USAGE|MEM FREE | STATEMENT '
+		header_message = f'{"TYPE":6}|{"STEP":20}|{"TIMESTAMP":^32}|{"ELAPSED":^15}|{"RSS":^10}|{"AVAIL":^10}| STATEMENT '
 		self.__special_write(header_message, out)
 
 	def footer(self, out=None, error=None):
@@ -77,12 +79,17 @@ class Logger:
 
 	def __log_message(self, step: str, statement: str = '', log_level: LOG = LOG.TIME):
 		styled_type = click.style(f'{log_level.name:6}', log_level.color)
+		now = datetime.now()
+		elapsed = now - self.script_start
+		hours, seconds = divmod(elapsed.days * 86400 + elapsed.seconds, 3600)
+		minutes, seconds = divmod(seconds, 60)
 		message = (f'{styled_type}'
-				f'|{step[:20]:20}'
-				f'|{str(datetime.now() - self.script_start).zfill(15)}'
-				f'|{psutil.Process().memory_info().vms // 1024 ** 3:07.2f}GB'
-				f'|{psutil.virtual_memory().available // 1024 ** 3:07.2f}GB'
-				f'|"{statement}"')
+				f'|{step:20}'
+				f'|{now.astimezone().isoformat(timespec="microseconds")}'
+				f'|{hours:02d}:{minutes:02d}:{seconds:02d}.{elapsed.microseconds:06d}'
+				f'|{psutil.Process().memory_info().rss / 1024 ** 3:07.2f}GiB'
+				f'|{psutil.virtual_memory().available / 1024 ** 3:07.2f}GiB'
+				f'|{json.dumps(str(statement))}')
 		return message
 
 	def __special_write(self, message, out=None):
@@ -112,9 +119,11 @@ class Logger:
 
 			Data is written in the format
 
-			TYPE  :       STEP         |   TIMESTAMP   |MEM USE |MEM FREE| STATEMENT
+			TYPE | STEP | TIMESTAMP | ELAPSED | RSS | AVAIL | STATEMENT
 
-			With timestamp being time since script start, and memory in MB.
+			Timestamp is ISO 8601 with UTC offset. Elapsed time since script start is
+			H:MM:SS.ffffff with unbounded hours. RSS and available memory are in GiB.
+			The statement is a JSON string and may contain pipes. Split on the first six.
 
 			Logs can be written into two places, based on thresholding (see set_logger):
 				(1) stdout/stderr (base logging).
@@ -124,14 +133,13 @@ class Logger:
 			:param statement: Any (string-formattable) value to write to log.
 			:param log_level: Type (based on DEBUG) of log to write, determining color and whether to write.
 			:param out: Stream to write to, instead of defined logging streams.
-			:param write_tb: Whether to write an (unformatted) traceback dump to log(s) in addition to logging statement.
+			:param write_tb: Whether to append the formatted traceback to the statement.
 			"""
 		for func in self.__attached_funcs:
 			func(step, self.__pid)
 
 		if write_tb:
-			_, _, last_traceback = exc_info()
-			statement += f'-tb-{last_traceback}'
+			statement = f'{statement}\n{traceback.format_exc()}'
 
 		log_line = self.__log_message(step, statement, log_level)
 

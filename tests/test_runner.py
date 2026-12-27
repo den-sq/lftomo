@@ -403,8 +403,8 @@ def test_a_stage_that_changes_nothing_has_one_plan_line_and_no_time_lines(tmp_pa
 
 	err = capsys.readouterr().err
 	plans = [
-		fields[5].strip().strip('"') for fields in (line.split("|", 5) for line in err.splitlines())
-		if len(fields) == 6 and fields[0].strip() == "INFO" and fields[1].strip() == "Plan"
+		json.loads(fields[6]) for fields in (line.split("|", 6) for line in err.splitlines())
+		if len(fields) == 7 and fields[0].strip() == "INFO" and fields[1].strip() == "Plan"
 	]
 	assert plans == ["run 0: 2:filter.zinger changes nothing as configured; it is not executed"]
 	lines = _time_lines(err)
