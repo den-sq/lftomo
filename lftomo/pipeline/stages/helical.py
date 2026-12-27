@@ -58,7 +58,7 @@ class HelicalIndexRemapStage(Stage):
 	def contract_for(cls, params: Params) -> StageContract:
 		return replace(
 			cls.contract, requires_row_identity=params.enabled,
-			requires_full_axes=("Y",) if params.enabled else (),
+			requires_full_axes=("Y",) if params.enabled else (), no_op=not params.enabled,
 		)
 
 	def _pitch(self, state: PipelineState) -> float:

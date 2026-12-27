@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import threading
+import time
 from typing import Any, Callable
 
 import click
@@ -53,6 +54,7 @@ from lftomo.pipeline import (
 	resolve_streaming_plan,
 	validate_pipeline,
 )
+from lftomo.pipeline.core import _log_time
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.core import _StageInput, allocate_output
@@ -596,6 +598,7 @@ def _run_streaming_pipeline(
 	row_reader = None
 	if incoming is None and stages and isinstance(stages[0], HDF5DxchangeReadStage):
 		row_reader = copy(stages[0])
+	started = time.perf_counter()
 	declared = _artifact_keys(buffer_plan.steps)
 	# Persistent artifacts of the latest window, carried into the next one.
 	carried: dict[str, Any] = {}
@@ -645,6 +648,11 @@ def _run_streaming_pipeline(
 		})
 		aggregated.update(window_artifacts)
 		_retire_window_state(state, carried)
+
+		done, total = len(window_records), len(dataset.frange)
+		elapsed = time.perf_counter() - started
+		_log_time(f"window {done}/{total}", window,
+			f"done; {elapsed:.1f} s elapsed, ETA {elapsed * (total - done) / done:.1f} s")
 
 	def settle_pending():
 		# The pending window's reconstruction stays allocated until its slices
@@ -975,6 +983,16 @@ def _plan_intermediate_storage(
 	return result
 
 
+def _log_skipped_stages(run_index: int, stages, plan) -> None:
+	"""Say once that each Stage that changes nothing is skipped; it has no TIME line or events."""
+	for stage, step in zip(stages, plan.steps, strict=True):
+		if stage.contract.no_op:
+			log.write(
+				"Plan", f"run {run_index}: {step.index}:{stage.name} changes nothing as configured; it is not executed",
+				LOG.INFO, out=sys.stderr,
+			)
+
+
 def _window_artifacts(plan, stages, dataset, scan, initial_artifacts):
 	"""Resolve only the handoffs through the last persistent buffer producer."""
 
@@ -997,7 +1015,7 @@ def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
 	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
-) -> int:
+) -> tuple[int, dict[str, Any]]:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
 	The manager keeps every shared segment until the run ends, so the peak is
@@ -1005,7 +1023,8 @@ def _check_shared_memory(
 	keep live. A custom executor's whole selection has no center prepass and
 	no overlap. Intermediate files on the same tmpfs also remain until the run
 	ends, as do the ``retained_bytes`` of earlier candidates. Return the
-	intermediate bytes retained on it after this run.
+	intermediate bytes retained on it after this run, and the bytes counted
+	for the run report's ``shared_memory_check``.
 	"""
 
 	sweeps = []
@@ -1023,11 +1042,13 @@ def _check_shared_memory(
 		buffer_plans, sweeps, phase=phase_start,
 	) - planned)
 	intermediate = 0
+	on_shm = False
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	boundaries = _intermediate_boundaries(segments, buffer_plans)
 	if boundaries:
 		try:
-			if os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev:
+			on_shm = os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev
+			if on_shm:
 				intermediate = sum(boundary["estimated_file_bytes"] for boundary in boundaries)
 		except OSError as error:
 			log.write(
@@ -1036,8 +1057,14 @@ def _check_shared_memory(
 				"intermediate files are left out of the shared-memory peak.",
 				LOG.WARN, out=sys.stderr,
 			)
+	# The bytes this check counts, as the run report's ``shared_memory_check`` records them.
+	files = intermediate + retained_bytes
+	check = {
+		"planned": planned, "overlap": overlap, "intermediate": files,
+		"total": planned + overlap + files, "intermediate_on_shm": on_shm,
+	}
 	try:
-		SharedNPManager.check_capacity(planned + overlap + intermediate + retained_bytes)
+		SharedNPManager.check_capacity(check["total"])
 	except MemoryError as error:
 		def amount(count):
 			return f"{count} bytes ({count / 1024**2:.1f} MiB)"
@@ -1045,7 +1072,6 @@ def _check_shared_memory(
 		parts = [f"{amount(planned)} of planned shared buffers"]
 		if overlap:
 			parts.append(f"{amount(overlap)} that overlapping windows keep live")
-		files = intermediate + retained_bytes
 		if files:
 			parts.append(
 				f"{amount(files)} of intermediate files under {root}"
@@ -1056,7 +1082,7 @@ def _check_shared_memory(
 			"reduce them: put --intermediate-root on another filesystem or narrow the "
 			"y_start/y_stop selection" if files else ""
 		)) from None
-	return retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes
+	return (retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes), check
 
 
 def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
@@ -1169,6 +1195,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			source_window=largest,
 			workers=workers,
 		)
+		_log_skipped_stages(run.index, stages, complete_plan)
 		buffer_plans = []
 		resolved_segments = []
 		previous = None
@@ -1217,7 +1244,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 					)
 			buffer_plans.append(plan)
 			resolved_segments.append(replace(segment, dataset=dataset))
-		retained = _check_shared_memory(
+		retained, initial_artifacts["shared_memory_check"] = _check_shared_memory(
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
 			scan=run_scan, initial_artifacts=initial_artifacts,

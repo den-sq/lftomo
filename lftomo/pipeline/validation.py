@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Sequence
 
 from lftomo.pipeline.core import Backend, BufferSpec, NumpyBackend, Stage, _StageInput
 from lftomo.pipeline.domains import DataDomain
@@ -72,6 +72,17 @@ class BackendCompatibilityError(PipelineValidationError):
 
 class MutationForkError(PipelineValidationError):
 	"""Raised when a fork assumes a shared prefix after upstream mutation."""
+
+
+def _executed(stages: Sequence[Stage], index: int) -> int:
+	"""First position from ``index`` whose Stage runs; execution skips no-op Stages."""
+	while index < len(stages) and stages[index].contract.no_op:
+		index += 1
+	return index
+
+
+def _executed_names(stages: Sequence[Stage], start: int, stop: int) -> tuple[str, ...]:
+	return tuple(stage.name for stage in stages[start:stop] if not stage.contract.no_op)
 
 
 def _has_path(obj: Any, dotted_path: str) -> bool:
@@ -270,6 +281,10 @@ def validate_pipeline(
 			)
 
 		step_warnings: list[str] = []
+		if contract.no_op:
+			message = f"{stage_name} changes nothing as configured; it is planned but not executed"
+			step_warnings.append(message)
+			warnings.append(message)
 		preferred = contract.preferred_layout
 		if input_layout is not None and preferred is not None and input_layout is not preferred:
 			message = (
@@ -334,6 +349,11 @@ def validate_pipeline(
 		stage = stages[index]
 		step = steps[index]
 		contract = stage.contract
+		# A no-op Stage gets no segment of its own, and spans are planned as if
+		# it were absent: one may cover its position without running it.
+		if contract.no_op:
+			index += 1
+			continue
 		bounded = (
 			step.input_layout is ProjOrder
 			and ProjOrder in contract.bounded_views_from
@@ -352,9 +372,9 @@ def validate_pipeline(
 			index += 1
 			continue
 		stop = index + 1
-		while stop < len(stages):
-			next_stage = stages[stop]
-			next_step = steps[stop]
+		while (following := _executed(stages, stop)) < len(stages):
+			next_stage = stages[following]
+			next_step = steps[following]
 			next_contract = next_stage.contract
 			if not (
 				next_step.input_layout is ProjOrder
@@ -367,10 +387,10 @@ def validate_pipeline(
 				and callable(getattr(next_stage, "run_sinogram", None))
 			):
 				break
-			stop += 1
+			stop = following + 1
 		segments.append(PlanSegment(
 			start=index, stop=stop, kind=ExecutionKind.BOUNDED_SINOGRAM,
-			stage_names=tuple(item.name for item in stages[index:stop]),
+			stage_names=_executed_names(stages, index, stop),
 		))
 		index = stop
 
