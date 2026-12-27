@@ -221,7 +221,7 @@ zero sinogram upload bytes. Other consumers receive the usual host output.
 
 ## Managed sinogram execution
 
-The Vo dead, large, sorting and ordered-family stages accept
+The Vo dead, large, sorting and ordered-family stages and `stripe.fw` accept
 `device: cuda`. Adjacent enabled CUDA stripe stages use a `CUDA_SINOGRAM` span; only
 [stages that change nothing](api-pipeline.md#stages-that-change-nothing) may
 stand between them. The coordinator
@@ -233,6 +233,15 @@ also allocate native CuPy temporaries, about 12 rows' worth at the largest.
 The span reports sinogram transfer bytes. GPU and CPU sorting may assign tied
 ranks differently, and their floating-point reductions can differ. Validate
 numerical and reconstructed image effects on the intended data.
+
+`stripe.fw` defaults to CPU. Its CUDA path uses `gridrec_gpu.prep.fw` on
+float32 rows with symmetric wavelet extension (`zero_pad: false`). The Stage
+chooses the decomposition level from the original row. With `theta_mirror: true`
+it reuses a single leased device canvas, reflects the angles, scales sigma by
+the extended length ratio and keeps the original half, as on CPU. The engine's
+own angle padding is disabled. Its wavelet coefficients and FFTs are temporary
+device allocations. CUDA and PyWavelets use different floating-point operations,
+so compare reconstruction differences on the intended scan.
 
 The backend leases up to two device blocks of two rows each. The
 coordinator accounts for cached CuPy allocations, the pool limit and
