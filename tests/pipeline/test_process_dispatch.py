@@ -390,7 +390,7 @@ def test_real_bac_process_threads_follow_worker_budget_without_raising_user_limi
 
 @pytest.mark.system
 def test_process_bac_filter_then_negative_log_matches_coupled_stage(
-	tmp_path, monkeypatch,
+	tmp_path, monkeypatch, request,
 ):
 	package = tmp_path / "hotopy"
 	package.mkdir()
@@ -409,6 +409,9 @@ class BronnikovAidedCorrection:
 	monkeypatch.syspath_prepend(str(tmp_path))
 	monkeypatch.delitem(sys.modules, "hotopy.holo", raising=False)
 	monkeypatch.delitem(sys.modules, "hotopy", raising=False)
+	# delitem records nothing for an absent module, so the fake imported below
+	# would outlive this test. Drop it first; monkeypatch then restores any real one.
+	request.addfinalizer(lambda: [sys.modules.pop(name, None) for name in ("hotopy.holo", "hotopy")])
 	values = np.full((4, 8, 8), 0.8, dtype=np.float32)
 	values[:, 2:6, 2:6] = 0.4
 	scan = _scan(theta=4, rows=8, columns=8)
