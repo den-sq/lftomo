@@ -922,8 +922,8 @@ class Pipeline:
 					source_window=state.source_window,
 					unavailable_observations=tuple(unavailable),
 				))
-			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION):
-				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment
+			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
+				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment, run_cuda_sinogram_segment
 
 				expected_layout = state.layout
 				expected_domain = state.domain
@@ -949,19 +949,28 @@ class Pipeline:
 							self.observer("failed", stage_indices[id(stage)], stage, error, state.source_window)
 
 					resources = ()
-					if segment.kind is ExecutionKind.CUDA_PROJECTION:
+					if segment.kind in (ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
 						def report_transfers(uploaded, downloaded):
 							from lftomo.pipeline.telemetry import ObservationAttribution, ResourceObservation
 							nonlocal resources
-							scope = "projection_data"
+							scope = "projection_data" if segment.kind is ExecutionKind.CUDA_PROJECTION else "sinogram_data"
+							# A span ending in a reconstruction downloads only the reconstructed planes.
+							returned = (
+								"reconstruction_data" if segment_stages[-1].contract.produces_domain is DataDomain.RECON
+								else scope
+							)
 							resources = tuple(ResourceObservation(
 								name, count, "bytes", data, ObservationAttribution.OBSERVED,
 							) for name, count, data in (
-								("host_to_device", uploaded, scope), ("device_to_host", downloaded, scope),
+								("host_to_device", uploaded, scope), ("device_to_host", downloaded, returned),
 							))
 
+						run_device_segment = (
+							run_cuda_projection_segment if segment.kind is ExecutionKind.CUDA_PROJECTION
+							else run_cuda_sinogram_segment
+						)
 						member_samples = tuple(() for _ in segment_stages)
-						state = run_cuda_projection_segment(
+						state = run_device_segment(
 							state, segment_stages, checkpoint=self.checkpoint, failure_observer=report_failure,
 							transfer_observer=report_transfers, timing_observer=capture_timings,
 						)
@@ -1040,6 +1049,8 @@ class Pipeline:
 					) + " worker time"
 				else:
 					processed = (
+						f"{len(segment_stages[0]._write_rows(state))} rows"
+						if segment.kind is ExecutionKind.CUDA_SINOGRAM else
 						f"{state.source_window.internal.with_pad().shape.Theta} projections"
 					)
 					gpu = ", ".join(

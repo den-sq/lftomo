@@ -101,6 +101,22 @@ def _executed_names(stages: Sequence[Stage], start: int, stop: int) -> tuple[str
 	return tuple(stage.name for stage in stages[start:stop] if not stage.contract.no_op)
 
 
+def _cuda_sinogram_kernel(stage: Stage) -> bool:
+	from lftomo.pipeline.stages.stripe import _VoStage
+
+	return isinstance(stage, _VoStage) and stage.contract.resources.requires_gpu
+
+
+def _cuda_sinogram_stop(stages: Sequence[Stage], index: int) -> int | None:
+	"""Span of consecutive CUDA Vo Stages, skipping no-op Stages."""
+	if not _cuda_sinogram_kernel(stages[index]):
+		return None
+	stop = index + 1
+	while (following := _executed(stages, stop)) < len(stages) and _cuda_sinogram_kernel(stages[following]):
+		stop = following + 1
+	return stop
+
+
 def _has_path(obj: Any, dotted_path: str) -> bool:
 	current = obj
 	for part in dotted_path.split("."):
@@ -404,6 +420,12 @@ def validate_pipeline(
 				_executed_names(stages, index, stop)))
 			index = stop
 			continue
+		stop = _cuda_sinogram_stop(stages, index)
+		if stop is not None:
+			segments.append(PlanSegment(index, stop, ExecutionKind.CUDA_SINOGRAM,
+				_executed_names(stages, index, stop)))
+			index = stop
+			continue
 		bounded = (
 			step.input_layout is ProjOrder
 			and ProjOrder in contract.bounded_views_from
@@ -427,7 +449,8 @@ def validate_pipeline(
 			next_step = steps[following]
 			next_contract = next_stage.contract
 			if not (
-				next_step.input_layout is ProjOrder
+				not _cuda_sinogram_kernel(next_stage)
+				and next_step.input_layout is ProjOrder
 				and ProjOrder in next_contract.bounded_views_from
 				and next_step.output_layout is next_step.input_layout
 				and next_step.output_domain is next_step.input_domain
