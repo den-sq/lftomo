@@ -1,4 +1,5 @@
 import builtins
+import json
 
 import numpy as np
 import pytest
@@ -221,9 +222,9 @@ def _time_lines(err):
 	"""(step, statement) of each operator TIME line written by the canonical Logger."""
 
 	return [
-		(fields[1].strip(), fields[5].strip().strip('"'))
-		for fields in (line.split("|", 5) for line in err.splitlines())
-		if len(fields) == 6 and fields[0].strip() == "TIME"
+		(fields[1].strip(), json.loads(fields[6]))
+		for fields in (line.split("|", 6) for line in err.splitlines())
+		if len(fields) == 7 and fields[0].strip() == "TIME"
 	]
 
 
@@ -250,8 +251,7 @@ def test_operator_log_has_one_time_line_per_stage_and_fused_span_per_window(caps
 	lines = _time_lines(capsys.readouterr().err)
 	for rows in ("Y 0:3", "Y 3:6"):
 		window = [(step, statement) for step, statement in lines if f" {rows} " in f" {statement}"]
-		# The Logger's STEP column holds 20 characters; the statement repeats a longer name whole.
-		assert [step for step, _statement in window] == ["BOUNDED_SINOGRAM", "test.pass", "test.after_the_fused"]
+		assert [step for step, _statement in window] == ["BOUNDED_SINOGRAM", "test.pass", _AfterStage.name]
 		assert window[2][1].startswith(f"{_AfterStage.name} Theta 0:6 {rows} X 0:8 ")
 		assert all(" s" in statement and "RSS" in statement for _step, statement in window)
 		fused = window[0][1]
