@@ -42,6 +42,8 @@ def _stage(kind, algorithm, **params):
 
 # Every configuration whose contract says it changes nothing.
 _CHANGES_NOTHING = {
+	"zero-distortion": ("geometry", "detector_distortion", {"center_px": 31.5, "coefficients": [0, 0, 0]}),
+	"no-distortion-coefficients": ("geometry", "detector_distortion", {"center_px": 31.5, "coefficients": []}),
 	"zero-skew": ("geometry", "affine_skew", {"degrees": 0.0}),
 	"disabled-zinger": ("filter", "zinger", {"enabled": False}),
 	"disabled-bilateral": ("filter", "bilateral", {"enabled": False, "diameter": 5}),
@@ -223,6 +225,50 @@ def _run(stages, working, *, domain=DataDomain.TRANSMISSION, executor=False, off
 	return output, pipeline.plan, spans, observed
 
 
+@pytest.mark.parametrize("executor", [False, True], ids=["direct", "executor"])
+def test_a_cpu_chain_runs_as_if_a_stage_that_changes_nothing_were_absent(executor):
+	working = _transmission()
+
+	def chain(*middle):
+		return [ZingerFilterStage(), *middle, PaganinFilterStage(alpha=2), NegativeLogStage()]
+
+	without, _plan, _spans, _observed = _run(chain(), working, executor=executor)
+	distortion = _stage("geometry", "detector_distortion", center_px=31.5, coefficients=[0, 0])
+	actual, plan, spans, observed = _run(chain(distortion), working, executor=executor, offset=10)
+
+	np.testing.assert_array_equal(actual, without)
+	assert [(item.start, item.stop, item.kind.name) for item in plan.segments] == [
+		(0, 1, "SEQUENTIAL"), (2, 3, "SEQUENTIAL"), (3, 4, "SEQUENTIAL"),
+	]
+	# Telemetry keeps the authored indices; Stage observers get the positions.
+	assert spans == [("SEQUENTIAL", (10,), 10, 11), ("SEQUENTIAL", (12,), 12, 13), ("SEQUENTIAL", (13,), 13, 14)]
+	assert observed == [(phase, index) for index in (0, 2, 3) for phase in ("started", "completed")]
+
+
+def test_a_stage_that_changes_nothing_leaves_the_allocation_schedule_unchanged():
+	def plan(stages):
+		state = attach_source_geometry(
+			LocalArray(_transmission(), PHYSICAL), _scan(), Recon(pipeline=[StageConfig(kind="test")]),
+		)
+		return validate_pipeline(
+			stages, state.scan, CPU, initial_layout=ProjOrder, initial_domain=DataDomain.TRANSMISSION,
+			initial_buffer=BufferSpec(PHYSICAL, np.dtype(np.float32)), dataset=state.dataset,
+			source_window=state.source_window, workers=2,
+		)
+
+	without = plan([ZingerFilterStage(), PaganinFilterStage(alpha=2), NegativeLogStage()])
+	actual = plan([
+		ZingerFilterStage(), _stage("geometry", "detector_distortion", center_px=31.5, coefficients=[0, 0]),
+		PaganinFilterStage(alpha=2), NegativeLogStage(),
+	])
+	authored = {-1: -1, 0: 0, 1: 2, 2: 3}
+
+	assert without.allocation_schedule
+	assert actual.allocation_schedule == tuple(
+		replace(event, stage_index=authored[event.stage_index]) for event in without.allocation_schedule
+	)
+
+
 def _attenuation():
 	rng = np.random.default_rng(588)
 	working = rng.uniform(.1, .5, (12, 6, 32)).astype(np.float32)
@@ -319,3 +365,83 @@ def test_a_plan_is_the_plan_without_the_stages_that_change_nothing(chain, domain
 	assert [(item.start, item.stop, item.kind, item.stage_names) for item in actual.segments] == [
 		(kept[item.start], kept[item.stop - 1] + 1, item.kind, item.stage_names) for item in without.segments
 	]
+
+
+def _write_yaml(path: Path, value):
+	path.write_text(yaml.safe_dump(value, sort_keys=False), encoding="utf-8")
+
+
+@pytest.mark.system
+def test_a_windowed_run_with_stages_that_change_nothing_matches_the_run_without_them(tmp_path, monkeypatch):
+	import tomopy
+	from lftomo.pipeline import WindowConfig
+	from lftomo.runner import run_reconstruction
+	from tests.fixtures.tier1 import projection_stack
+
+	monkeypatch.setattr(tomopy, "find_center_pc", lambda *args, **kwargs: 7.5)
+
+	def reconstruct(data, *args, **kwargs):
+		# A deterministic stand-in: TomoPy's gridrec is not bitwise reproducible from run to run.
+		kwargs["init_recon"][...] = np.repeat(np.asarray(data).mean(axis=0)[:, None, :], data.shape[2], axis=1)
+		return kwargs["init_recon"]
+
+	monkeypatch.setattr(tomopy, "recon", reconstruct)
+	rows, theta, columns = 6, 12, 16
+	data_path = tmp_path / "scan.h5"
+	with h5py.File(data_path, "w") as handle:
+		handle.create_dataset(
+			"exchange/data", data=20 + 20 * projection_stack(size=columns, n_projections=theta)[:, :rows, :],
+		)
+		handle.create_dataset("exchange/data_white", data=np.full((2, rows, columns), 100))
+		handle.create_dataset("exchange/data_dark", data=np.zeros((2, rows, columns)))
+	scan_path = tmp_path / "scan.yaml"
+	_write_yaml(scan_path, {
+		"energy_keV": 20, "pixel_size_um": 1, "ssd_cm": 10, "n_projections": theta, "degrees_per_fov": 180,
+		"detector": {"pixel_size_um": 1, "rows": rows, "columns": columns},
+		"acquisition": {"n_projections": theta, "rotation_end_deg": 180},
+		"projections": {
+			"format": "hdf5_dxchange", "path": str(data_path), "data_path": "exchange/data",
+			"white_path": "exchange/data_white", "dark_path": "exchange/data_dark",
+		},
+	})
+	no_op = {
+		2: {"kind": "filter", "algorithm": "zinger", "params": {"enabled": False}},
+		4: {"kind": "geometry", "algorithm": "detector_distortion", "params": {"center_px": 7.5, "coefficients": [0, 0]}},
+		5: {"kind": "phase", "algorithm": "paganin_filter", "params": {"alpha": 2, "enabled": False}},
+		7: {"kind": "geometry", "algorithm": "affine_skew", "params": {"degrees": 0.0}},
+		9: {"kind": "phase", "algorithm": "beta_scale", "params": {"enabled": False}},
+		12: {"kind": "geometry", "algorithm": "movement", "params": {"y": 0, "x": 0}},
+	}
+	pipeline = [
+		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {"order": "projection", "calibration_policy": "required"}},
+		{"kind": "normalize", "algorithm": "weighted"},
+		no_op[2],
+		{"kind": "filter", "algorithm": "zinger"},
+		no_op[4],
+		no_op[5],
+		{"kind": "phase", "algorithm": "negative_log"},
+		no_op[7],
+		{"kind": "stripe", "algorithm": "vo_sort"},
+		no_op[9],
+		{"kind": "stripe", "algorithm": "fw", "params": {"level": 1}},
+		{"kind": "center", "algorithm": "pc"},
+		no_op[12],
+		{"kind": "recon", "algorithm": "gridrec", "params": {"circle_mask": False}},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	]
+	runs = {}
+	for label, stages in (("with", pipeline), ("without", [item for item in pipeline if item not in no_op.values()])):
+		pipeline_path = tmp_path / f"{label}.yaml"
+		_write_yaml(pipeline_path, {"pipeline": stages})
+		for windows, config in (("whole", None), ("windowed", WindowConfig(rows=2))):
+			output = tmp_path / label / windows
+			result = run_reconstruction(pipeline_path, scan_path, output, window_config=config)[0]
+			slices = np.stack([tf.imread(output / f"slice_{row:03d}.tif") for row in range(rows)])
+			runs[label, windows] = slices, result.artifacts.get("window_results")
+
+	for windows in ("whole", "windowed"):
+		np.testing.assert_array_equal(runs["with", windows][0], runs["without", windows][0])
+	records = runs["with", "windowed"][1]
+	assert len(records) == 3
+	assert [item["center_artifacts"]["center"] for item in records] == [7.5] * 3
+	assert [item["center_artifacts"]["center"] for item in runs["without", "windowed"][1]] == [7.5] * 3
