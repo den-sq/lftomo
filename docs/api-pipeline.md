@@ -83,6 +83,13 @@ parameter remains the historical delta/beta filter coefficient; it is not the
 material-line intercept. Omitting `slope` preserves the existing arithmetic,
 FFT extent, and defaults exactly.
 
+Both `phase.paganin_filter` and `phase.paganin` accept `precision: float32`
+(the default) or `precision: float64`. The latter preserves the original
+full-spectrum Fourier transfer and double-precision complex transform pair.
+The default uses a half spectrum rounded once and single-precision real
+transforms. On the slope path the precision sets the denominator dtype.
+`phase.paganin_phase_absorption` retains float64.
+
 ```yaml
 - kind: phase
   algorithm: paganin
