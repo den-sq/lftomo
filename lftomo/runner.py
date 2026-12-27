@@ -111,18 +111,33 @@ class CalibrationResolution:
 		}
 
 
-def _output_metadata_root(output_path: Path) -> Path:
+def _output_metadata_root(output_path: Path | None) -> Path:
 	"""Place run metadata beside volume files or inside output directories."""
 
+	if output_path is None:
+		return Path.cwd()
 	return output_path.parent if output_path.suffix.lower() in {".h5", ".hdf5", ".npy"} else output_path
+
+
+@contextmanager
+def _preserve_logdir():
+	"""Leave the enclosing application's shared logger pointing at its own files."""
+
+	# Logger exposes only a setter. Read the existing directory once, including
+	# the relative default, so the caller's destination survives failed runs too.
+	previous = log._Logger__logs["general"][0].parent
+	try:
+		yield
+	finally:
+		log.set_logdir(previous)
 
 
 @contextmanager
 def _record_run(run, output_path: Path | None, initial_artifacts: dict, json_output: Path | None):
 	"""Append the same durable line to the run record and optional sweep destination."""
 
-	root = _output_metadata_root(output_path) if output_path is not None else Path.cwd()
-	root.mkdir(parents=True, exist_ok=True)
+	root = _output_metadata_root(output_path)
+	log.set_logdir(root)
 	manifest = root / "recon_run.yaml" if output_path is not None else None
 	if output_path is not None and json_output in (output_path, manifest, root / "bac_qc.json"):
 		raise ValueError(f"The JSON Lines destination conflicts with a run output: {json_output}")
@@ -1327,7 +1342,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			calibration_bundle: CalibrationBundleRef | None = None,
 			verify_calibration_hashes: bool = True,
 			window_config: WindowConfig | None = None,
-			source_window: TomoWindow | None = None, whole_selection: bool = False):
+			source_window: TomoWindow | None = None, whole_selection: bool = False,
+			_log_to_output: bool = False):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
 	from lftomo.pipeline.stages.read import _KEPT_ROWS, _retains_rows
 
@@ -1351,6 +1367,10 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		concrete = run.recon.model_copy(deep=True)
 		if len(runs) > 1 and concrete.output_path is not None:
 			concrete.output_path = concrete.output_path / run.output_key
+		# Streaming can warn during planning. A standalone dry run must not
+		# create output directories just to select a log target.
+		if _log_to_output:
+			log.set_logdir(_output_metadata_root(concrete.output_path))
 		# Capture the rerunnable candidate before calibration resolution removes
 		# source-selection directives from the executable copy.
 		resolved_document = concrete.model_dump(mode="json")
@@ -1389,6 +1409,8 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 	# Intermediate bytes that earlier candidates retain on /dev/shm.
 	retained = 0
 	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
+		if _log_to_output:
+			log.set_logdir(_output_metadata_root(concrete.output_path))
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
@@ -1493,6 +1515,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 	return prepared, workers
 
 
+@_preserve_logdir()
 def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | ResolvedScan,
 			output_path: str | Path | None = None, backend: Backend | None = None, *,
 			calibration_bundle: CalibrationBundleRef | None = None,
@@ -1516,7 +1539,7 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		recon, resolved_scan, backend, pipeline_root=resolved_pipeline_path.parent,
 		calibration_bundle=calibration_bundle, verify_calibration_hashes=verify_calibration_hashes,
 		window_config=window_config, source_window=source_window,
-		whole_selection=state_executor is not None,
+		whole_selection=state_executor is not None, _log_to_output=True,
 	)
 	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	libtomo = collect_libtomo_identity()
@@ -1678,8 +1701,11 @@ def main(pipeline_path: Path, scan_path: Path, output_path: Path | None,
 			retain_intermediates=retain_intermediates,
 		),
 	)
-	for result in results:
-		log.write("Run", f"run {result.index} [{result.candidate_key[:16]}]: {result.artifacts['run_record']}", LOG.STATUS)
+	with _preserve_logdir():
+		for result in results:
+			record = result.artifacts["run_record"]
+			log.set_logdir(record.parent)
+			log.write("Run", f"run {result.index} [{result.candidate_key[:16]}]: {record}", LOG.STATUS)
 
 
 if __name__ == "__main__":

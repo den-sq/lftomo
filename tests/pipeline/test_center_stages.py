@@ -59,7 +59,7 @@ def test_all_center_algorithms_are_registered():
 	],
 )
 def test_pinned_center_configs_create_registered_stages(path):
-	pipeline = yaml.safe_load(path.read_text())["pipeline"]
+	pipeline = yaml.safe_load((Path(__file__).parents[2] / path).read_text())["pipeline"]
 	config = StageConfig.model_validate(next(stage for stage in pipeline if stage["kind"] == "center"))
 
 	assert create_stage(config).name == f"center.{config.algorithm}"

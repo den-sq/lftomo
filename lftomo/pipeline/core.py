@@ -889,7 +889,6 @@ class Pipeline:
 				ExecutionSpanPhase,
 				LogicalStageMember,
 				MemberTiming,
-				WorkerTimingAggregate,
 			)
 			run_id = uuid.uuid4().hex
 		for ordinal, (segment, positions) in enumerate(segments):
@@ -924,6 +923,7 @@ class Pipeline:
 				))
 			if segment.kind in (ExecutionKind.BOUNDED_SINOGRAM, ExecutionKind.CUDA_PROJECTION, ExecutionKind.CUDA_SINOGRAM):
 				from lftomo.pipeline.execution import run_bounded_sinogram_segment, run_cuda_projection_segment, run_cuda_sinogram_segment
+				from lftomo.pipeline.telemetry import WorkerTimingAggregate
 
 				expected_layout = state.layout
 				expected_domain = state.domain
@@ -1014,6 +1014,11 @@ class Pipeline:
 						"Stage output buffer disagrees with its declared layout contract"
 					)
 				state.domain = expected_domain
+				worker = segment.kind is ExecutionKind.BOUNDED_SINOGRAM
+				aggregates = tuple(
+					WorkerTimingAggregate.from_samples(samples) if samples else None
+					for samples in member_samples
+				)
 				if self.execution_observer is not None:
 					device_basis = (
 						"CUDA event time per batch or row on the launching stream"
@@ -1021,17 +1026,11 @@ class Pipeline:
 					)
 					member_timings = tuple(MemberTiming(
 						member=member,
-						worker=(
-							None if not samples
-							else WorkerTimingAggregate.from_samples(samples)
-							if segment.kind is ExecutionKind.BOUNDED_SINOGRAM
-							else replace(WorkerTimingAggregate.from_samples(samples), basis=device_basis)
-						),
-						unavailable=(() if samples else (
-							"cuda_kernel_timing" if segment.kind is not ExecutionKind.BOUNDED_SINOGRAM
-							else "bounded_worker_timing",
+						worker=aggregate if worker or aggregate is None else replace(aggregate, basis=device_basis),
+						unavailable=(() if aggregate else (
+							"bounded_worker_timing" if worker else "cuda_kernel_timing",
 						)),
-					) for member, samples in zip(members, member_samples))
+					) for member, aggregate in zip(members, aggregates))
 					self.execution_observer(ExecutionSpanEvent(
 						phase=ExecutionSpanPhase.COMPLETED,
 						span=span,
@@ -1044,14 +1043,10 @@ class Pipeline:
 						),
 						unavailable_observations=tuple(unavailable),
 					))
-					totals = [item.worker.sum_seconds if item.worker else None for item in member_timings]
-				else:
-					totals = [sum(samples) if samples else None for samples in member_samples]
-				worker = segment.kind is ExecutionKind.BOUNDED_SINOGRAM
 				unit = "worker_seconds" if worker else "gpu_seconds"
 				timed_members = [
-					{"step": stage.name, unit: round(total, 3) if total is not None else None}
-					for stage, total in zip(segment_stages, totals)
+					{"step": stage.name, unit: round(aggregate.sum_seconds, 3) if aggregate else None}
+					for stage, aggregate in zip(segment_stages, aggregates)
 				]
 				durations = ", ".join(
 					f"{item['step']} {item[unit]:.3f} s" for item in timed_members if item[unit] is not None

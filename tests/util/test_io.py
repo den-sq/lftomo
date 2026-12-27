@@ -15,11 +15,7 @@ from lftomo.util.io import read_window, read_file, file_loader
 from lftomo.util.shapes import X, Y, DataRange, ProjOrder, XSlice
 from lftomo.util.mem import SharedNPArray, SharedNPManager
 from lftomo.util.window import TomoWindow, TomoDataSet, CTFov
-
-
-@pytest.fixture(autouse=True)
-def _test_logdir(tmp_path):
-	log.set_logdir(tmp_path / "logs")
+from tests.sample_data import DATA_INPUT
 
 
 def test_np_convert():
@@ -97,14 +93,14 @@ def test_get_file_set():
 	shape = ProjOrder
 
 	# Tiff Stack
-	file_list = list(Path("data/input/Sam19").iterdir())
+	file_list = list((DATA_INPUT / "Sam19").iterdir())
 	offset, stride, sources = get_file_set(file_list, shape)
 	assert stride == ProjOrder(0, 2048 * 2, 2)
 	assert sources == natsorted(file_list)
 	assert offset == 256
 
 	# Single Tiff
-	file_list = ["data/input/R3B_L3A_FP.tif"]
+	file_list = [str(DATA_INPUT / "R3B_L3A_FP.tif")]
 	offset, stride, sources = get_file_set(file_list, shape)
 	assert stride == ProjOrder(28800, 120 * 2, 2)
 	assert sources == file_list * 1124
@@ -144,10 +140,10 @@ def test_write_centers():
 
 @pytest.mark.integration
 def test_read_file():
-	source_files = list(Path("data/input/Sam19").iterdir())
+	source_files = list((DATA_INPUT / "Sam19").iterdir())
 	shape = ProjOrder(Theta=1501, Y=96, X=2048)
 	dtype = np.uint16
-	source_files = list(Path("data/input/Sam19").iterdir())
+	source_files = list((DATA_INPUT / "Sam19").iterdir())
 	thread_max = 36
 	tw = TomoWindow(shape, Y(0), Y(1024), Y(1), np.uint16, np.float32)
 
@@ -184,7 +180,7 @@ def test_read_file():
 def test_read_window():
 	shape = ProjOrder(Theta=1501, Y=96, X=2048)
 	dtype = np.uint16
-	source_files = list(Path("data/input/Sam19").iterdir())
+	source_files = list((DATA_INPUT / "Sam19").iterdir())
 	thread_max = 36
 	tw = TomoWindow(shape, Y(0), Y(1024), Y(1), np.uint16, np.float32)
 
@@ -209,13 +205,13 @@ def test_file_loader():
 	out_path = Path("data/output/fl_test/")
 	out_path.mkdir(parents=True, exist_ok=True)
 
-	tds = TomoDataSet.from_disk(Path("data/input/Sam19"), fov, ProjOrder, over, work_dtype=work_dtype)
+	tds = TomoDataSet.from_disk(DATA_INPUT / "Sam19", fov, ProjOrder, over, work_dtype=work_dtype)
 	tds_iter = iter(tds)
 
 	log.write("TDS Setup")
 
 	main, loader = Pipe()
-	fl = Process(target=file_loader, args=((loader, natsorted(Path("data/input/Sam19").iterdir()))))
+	fl = Process(target=file_loader, args=((loader, natsorted((DATA_INPUT / "Sam19").iterdir()))))
 	fl.start()
 
 	log.write("FL Started")

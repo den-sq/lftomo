@@ -500,6 +500,12 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 		Path(item["path"]) for item in results[0]["intermediates"]
 	}
 	for manifest, record in zip(results, records, strict=True):
+		operator_log, = record.parent.glob("imaging_log_*.txt")
+		lines = operator_log.read_text().splitlines()
+		assert any(line.startswith("TIME  |") for line in lines)
+		assert any("advisory only, proceeding" in line for line in lines)
+		summary, = [line for line in lines if line.startswith("STATUS|Run ")]
+		assert str(record) in summary
 		report = manifest["intermediate_storage"]
 		assert report["root"] == str(root.resolve())
 		assert report["available_bytes"] == 0
@@ -515,6 +521,7 @@ def test_intermediate_capacity_is_advisory_and_report_matches_coexisting_files(
 		assert len(output_files) == size
 		assert np.isfinite(tf.memmap(output_files[0], mode="r")).all()
 	message = cli_result.stdout
+	assert not list(tmp_path.glob("imaging_log_*.txt"))
 	assert "advisory only, proceeding" in message
 	assert str(root.resolve()) in message
 	assert f"peak coexisting bytes={report['estimated_peak_bytes']}" in message
@@ -1238,8 +1245,10 @@ def test_normalization_without_any_calibration_source_fails(tmp_path):
 		)
 
 
-def test_cli_records_each_run_without_an_output_directory(tmp_path, monkeypatch):
-	monkeypatch.chdir(tmp_path)
+def test_cli_records_each_run_without_an_output_directory(tmp_path):
+	from lftomo.util.log import log
+
+	log.set_logdir(tmp_path / "caller")
 	scan_path = tmp_path / "scan.yaml"
 	scan_path.write_text(hdf5_scan(tmp_path).to_yaml(), encoding="utf-8")
 	pipeline_path = tmp_path / "pipeline.yaml"
@@ -1259,11 +1268,17 @@ def test_cli_records_each_run_without_an_output_directory(tmp_path, monkeypatch)
 		assert window["output_files"] == []
 		assert fixed.read_bytes().endswith(path.read_bytes())
 	assert len(list(_read_run_record(fixed))) == 6
+	operator_log, = tmp_path.glob("imaging_log_*.txt")
+	assert all(str(path) in operator_log.read_text() for path in paths)
+	log.write("Caller", "after the sweep")
+	caller_log, = (tmp_path / "caller").glob("imaging_log_*.txt")
+	assert [step for step, _ in _time_lines(caller_log.read_text())] == ["Caller"]
 
 
 @pytest.mark.system
 def test_interrupted_run_preserves_completed_windows(tmp_path, directional_scan):  # noqa: F811
 	from lftomo.pipeline import WindowConfig
+	from lftomo.util.log import log
 
 	pipeline = _reconstruct_and_write(tmp_path / "pipeline.yaml", _NEGATIVE_LOG)
 	output = tmp_path / "output"
@@ -1278,6 +1293,9 @@ def test_interrupted_run_preserves_completed_windows(tmp_path, directional_scan)
 
 	with pytest.raises(KeyboardInterrupt):
 		run_reconstruction(pipeline, directional_scan, output, stage_observer=interrupt, window_config=WindowConfig(rows=8))
+	log.write("Caller", "after interruption")
+	caller_log, = tmp_path.glob("imaging_log_*.txt")
+	assert [step for step, _ in _time_lines(caller_log.read_text())] == ["Caller"]
 	start, window, failed = _read_run_record(path)
 	assert [entry["event"] for entry in (start, window, failed)] == ["start", "window", "failed"]
 	assert failed["error_type"] == "KeyboardInterrupt"

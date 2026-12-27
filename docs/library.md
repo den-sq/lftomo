@@ -63,11 +63,16 @@ After preflight, each candidate creates `recon_run.jsonl` in the output director
 or beside a volume file. If that name is taken, or if there is no output path,
 the name includes a unique suffix. Runs without an output path write in the
 working directory. The CLI reports the path on its `run N [key]` line.
+The operator log (`imaging_log_*.txt`) goes in the same directory as the
+automatic record, including for each candidate in a sweep. The runner selects
+that directory during planning so it can log warnings before execution.
 
 `lftomo-run --json-output PATH` (Python keyword `json_output=path`) also appends
 the same lines to a file you choose, in candidate order. Reusing that file
 preserves earlier runs. Give concurrent invocations distinct paths. Each line
 is flushed and synced to disk before the writer continues.
+An error encoding, writing or syncing the record at either destination fails
+the run. A failure to write a human-readable `TIME` line is nonfatal.
 
 Read the `event` field of each JSON object in order.
 

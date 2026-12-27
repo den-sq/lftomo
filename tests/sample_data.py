@@ -1,7 +1,12 @@
+from pathlib import Path
+
 import numpy as np
 
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y, ImgSlice
 from lftomo.util.window import DataRef, TomoDataSet, CTFov, TomoWindow
+
+
+DATA_INPUT = Path(__file__).parents[1] / "data" / "input"
 
 
 def attach_source_geometry(
@@ -63,4 +68,4 @@ def disk_dataset():
 	over = Y("24")
 	work_dtype = np.float32
 
-	return TomoDataSet.from_disk("data/input/Sam19/", fov, ProjOrder, over, None, work_dtype)
+	return TomoDataSet.from_disk(DATA_INPUT / "Sam19", fov, ProjOrder, over, None, work_dtype)

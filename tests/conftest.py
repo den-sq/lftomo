@@ -5,6 +5,15 @@ import pytest
 from tests.tier2 import DATASETS, tier2_path
 
 
+@pytest.fixture(autouse=True)
+def isolate_run_files(tmp_path, monkeypatch):
+	"""Keep no-output run records and the shared logger's files local to each test."""
+	from lftomo.util.log import log
+
+	monkeypatch.chdir(tmp_path)
+	log.set_logdir(tmp_path)
+
+
 def _integration_host_enabled():
 	"""Return whether this host should run lab-local integration tests."""
 
