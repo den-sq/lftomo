@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from io import BytesIO
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import TracebackType
 from typing import Any, Callable, Self
@@ -139,6 +140,22 @@ class LocalArray(TypedBuffer):
 			raise IndexError("advanced indices copy data and cannot represent a typed buffer view")
 		shape = basic_view_shape(self.shape, [view])
 		return type(self)(self._array[view], shape)
+
+
+class CudaBuffer(LocalArray, ManagedBuffer):
+	"""Coordinator-local CuPy storage. Device views retain the native allocation."""
+
+	def array(self):
+		return self._array
+
+	def __array__(self, dtype=None, copy=None):
+		raise TypeError("CUDA buffers require an explicit device-to-host transfer")
+
+	def __reduce__(self):
+		raise TypeError("CUDA buffers belong to the allocating process")
+
+	def close(self) -> None:
+		self._array = None
 
 
 class FileBackedNPArray(ManagedBuffer):
@@ -304,6 +321,60 @@ def select_buffer_alias(
 class StorageBackend(ABC):
 	"""Allocator used by a pipeline run for owned working storage."""
 
+	@staticmethod
+	@contextmanager
+	def cuda_workspace(shape: DataShape, dtype: np.dtype):
+		"""Lease one native device buffer for a bounded coordinator operation."""
+		import cupy
+
+		buffer = CudaBuffer(cupy.empty(shape.as_tuple(), dtype=dtype), shape)
+		try:
+			yield buffer
+		finally:
+			buffer.close()
+
+	@staticmethod
+	@contextmanager
+	def cuda_host_workspace(shape: DataShape, dtype: np.dtype):
+		"""Lease page-locked host memory that stages asynchronous CUDA copies.
+
+		The holder must finish its copies before the lease ends. CuPy's pinned
+		pool keeps the pages locked for the next lease until
+		``release_cuda_artifacts`` (page-locking cost ~2 s per GB on WSL2).
+		"""
+		import cupyx
+
+		yield LocalArray(cupyx.empty_pinned(shape.as_tuple(), dtype=dtype), shape)
+
+	def cuda_artifact(self, key: str, signature: Any, build: Callable[[], Any]) -> Any:
+		"""Return the run's coordinator-local device artifact ``key``, built for ``signature``.
+
+		``build`` runs only when the signature differs from the held artifact's,
+		which is released first, so one artifact per key is live. An artifact
+		holds no window data, but it may fill its own caches when used (a
+		Gridrec plan builds its tile lists on first use). Artifacts never leave
+		the coordinator, are not evicted and do not count against any span's
+		budget other than as device memory in use; they last until
+		``release_cuda_artifacts``, which ``PipelineRunContext`` calls on exit.
+		"""
+		artifacts = self.__dict__.setdefault("_cuda_artifacts", {})
+		held = artifacts.get(key)
+		if held is not None and held[0] == signature:
+			return held[1]
+		artifacts.pop(key, None)
+		del held
+		value = build()
+		artifacts[key] = (signature, value)
+		return value
+
+	def release_cuda_artifacts(self) -> None:
+		"""Drop every device artifact and unlock the pinned pages cached for staging leases.
+
+		CuPy's device allocator keeps the freed device blocks cached.
+		"""
+		self.__dict__.pop("_cuda_artifacts", None)
+		_release_pinned_staging()
+
 	def create_intermediate_directory(self, root: Path, *, retain: bool) -> Path:
 		"""Create a fresh directory; process-backed owners also track owner death."""
 
@@ -344,6 +415,14 @@ class StorageBackend(ABC):
 	@abstractmethod
 	def unpin(self, buffer: ManagedBuffer, *, owner: str) -> None:
 		"""Release one external liveness pin."""
+
+
+def _release_pinned_staging() -> None:
+	"""Free the pinned host blocks CUDA spans left in CuPy's pool for later windows."""
+
+	cupy = sys.modules.get("cupy")
+	if cupy is not None:
+		cupy.get_default_pinned_memory_pool().free_all_blocks()
 
 
 class PipelineRunContext:
@@ -458,6 +537,9 @@ class PipelineRunContext:
 					shutdown = getattr(self.storage, "shutdown", None)
 					if shutdown is not None:
 						cleanup.callback(shutdown)
+				if self.storage is not None:
+					# Device artifacts are run-scoped even on a caller-owned backend.
+					cleanup.callback(self.storage.release_cuda_artifacts)
 				if self._intermediate_directory is not None and not self.retain_intermediates:
 					cleanup.callback(
 						self.storage.release_intermediate_directory, self._intermediate_directory,
@@ -466,6 +548,9 @@ class PipelineRunContext:
 					cleanup.callback(buffer.close)
 				if self.executor is not None:
 					cleanup.callback(self.executor.close)
+				if self.storage is None:
+					# Spans without a backend lease staging from StorageBackend directly.
+					cleanup.callback(_release_pinned_staging)
 		finally:
 			# A caller-owned backend outlives the run; its Stages must not find
 			# the closed executor, which would start a pool nobody closes.
