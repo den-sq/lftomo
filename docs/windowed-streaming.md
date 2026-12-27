@@ -189,6 +189,25 @@ because the check covers the largest allowed overlap and reserves each role
 at its largest planned size. A run that would fit with a favorable thread
 order can therefore fail the capacity check.
 
+A sweep whose TIFF read is followed by a CUDA projection span reads each next
+window ahead: the read of window n + 1 runs on the run's worker processes
+while the coordinator issues window n's span. Window n's read Stage starts it
+before waiting for its own read, which window n - 1 started, so the next raw
+buffer is allocated, and recorded in window n's read span, while window n
+still holds its own. The sweep needs another window, no center prepass, which
+reads its window again, and no reconstruction, whose thread would take retired
+buffers in an order that depends on timing; the projection sweep of a
+Theta-first run qualifies. A sweep that keeps its read's rows (#180) reads
+only the rows each window adds, into the last read's buffer, so it does not
+read ahead. Read-ahead does not change results. An error
+reading window n + 1 is raised by that window's read Stage, after window n has
+finished; if window n fails, the runner cancels the next read, waits for the
+shares already reading, and raises window n's error. The shared-memory check
+replays the read-ahead order, which keeps one more raw window. Window n's
+process Stages use the pool after the next window's read shares, so with
+`worker_timeout_seconds` a task's deadline includes that wait, as it includes
+the wait behind its own Stage's earlier tasks.
+
 For full-width projection-order Y sweeps, the HDF5 reader sizes its data
 sieve from the physical strip in one projection. Generated detector edges
 do not contribute. On contiguous, uncompressed input with file-range advice,
@@ -232,7 +251,7 @@ run. Select a root with enough capacity for the reported files. The
 The result artifacts, and so the `--json-output` report, also hold a
 `shared_memory_check` object with the bytes the shared-memory capacity check
 counted for that candidate: `planned`, the replayed shared buffers;
-`overlap`, what overlapping windows keep live beyond them;
+`overlap`, what overlapping windows and read-ahead keep live beyond them;
 `intermediate`, the intermediate files counted on `/dev/shm`, including those
 earlier candidates retain; `total`, their sum, which is the peak the check
 compared with the free `/dev/shm` space; and `intermediate_on_shm`, true when
