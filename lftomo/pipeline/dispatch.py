@@ -44,6 +44,7 @@ _PROJECTION_PROCESS = {
 	"filter.bilateral",
 	"filter.zinger",
 	"geometry.affine_skew",
+	"geometry.detector_distortion",
 	"geometry.movement",
 	"movement_correct.linear_shift",
 	"normalize.phase_contrast",

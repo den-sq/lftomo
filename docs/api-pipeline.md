@@ -352,8 +352,8 @@ index/name and contract field that failed.
 
 A configured Stage whose `run()` returns its input unchanged sets
 `StageContract.no_op` in `contract_for`. Examples are a disabled
-`filter.zinger`, `phase.paganin_filter` or `phase.negative_log`, or skew at zero
-degrees. Validation
+`filter.zinger`, `phase.paganin_filter` or `phase.negative_log`, skew at zero
+degrees, and `geometry.detector_distortion` with zero coefficients. Validation
 checks such a Stage like any other, and the plan keeps its `PlanStep`. The step
 and `PipelinePlan.warnings` report that it "changes nothing as configured; it is
 planned but not executed". The runner writes one `INFO` line named `Plan` for

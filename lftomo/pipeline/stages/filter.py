@@ -12,7 +12,7 @@ from lftomo.pipeline.core import (
 	ProjectionStage, StageContract, StageParams,
 )
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
+from lftomo.pipeline.stages.read import _fill_generated_edges, _projection_write_region
 from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
 
@@ -77,18 +77,14 @@ class ZingerFilterStage(ProjectionStage):
 		# SciPy's nearest mode bit for bit at about 1/50 of the cost, and writes
 		# into this worker's declared median plane.
 		cv2.medianBlur(image, 3, dst=median)
-		writes = self._window(state)
-		reads = self._window(state, read=True)
-		selected = writes.internal.rescope(pos=writes.internal.pos - reads.internal.pos)
-		selection = tuple(selected.axis_slice(axis) for axis in ("Y", "X"))
+		selection, local = _projection_write_region(state, self)
 		threshold, mask = threshold[selection[1]], mask[selection[1]]
 		for row, local_median in zip(image[selection], median[selection]):
 			np.multiply(local_median, 1.5, out=threshold)
 			np.greater(row, threshold, out=mask)
 			np.copyto(row, local_median, where=mask)
 		# Duplicate edge rows can retain a hot pixel that the physical edge corrected.
-		kept = _read_window(state, writes).internal
-		_fill_generated_edges(image[selection], kept.rescope(pos=kept.pos - writes.internal.pos), Proj)
+		_fill_generated_edges(image[selection], local, Proj)
 
 
 class BilateralFilterStage(ProjectionStage):
