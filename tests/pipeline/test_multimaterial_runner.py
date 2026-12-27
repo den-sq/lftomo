@@ -13,7 +13,7 @@ from tests.fixtures.phase_multimaterial import compact_multimaterial_case
 
 
 @pytest.mark.system
-def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path, caplog):
+def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path, capsys):
 	case = compact_multimaterial_case(n_rows=4, row_varying=True, noncollinear=True)
 	projections = case["projections"]
 	theta, rows, columns = projections.shape
@@ -51,9 +51,9 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 	result, = run_reconstruction(
 		pipeline_path, scan_path, tmp_path / "output", window_config=WindowConfig(rows=2),
 	)
-	assert "Extent-sensitive" in caplog.text
-	assert "phase.multimaterial" in caplog.text
-	assert "whole-volume equivalence" in caplog.text
+	warnings = [line for line in capsys.readouterr().out.splitlines() if line.startswith("WARN  |")]
+	assert any("Extent-sensitive" in line and "phase.multimaterial" in line
+		and "whole-volume equivalence" in line for line in warnings)
 	assert result.artifacts["calibration_resolution"]["source"] == "embedded_hdf5"
 	window_results = result.artifacts["window_results"]
 	assert len(window_results) == 2

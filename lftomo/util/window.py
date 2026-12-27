@@ -568,7 +568,7 @@ class TomoDataSet(DataRef):
 				img_dtype = tif.pages[0].dtype
 				length = len(tif.pages)
 		else:
-			print("Could not ID file type. exiting.")
+			raise ValueError(f"Unrecognized source suffix {source.suffix!r} for {source}")
 
 		if fov.Theta is None:
 			if "Theta" in [field.name for field in fields(shape_type)]:

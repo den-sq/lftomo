@@ -159,14 +159,16 @@ def test_supplied_selection_preserves_sampling_and_realized_padding(segmented):
 	assert all(item.pad_before.Y == 2 and item.pad_after.Y == 4 for item in windows)
 
 
-def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(caplog):
+def test_phase_pad_uses_the_canonical_phase_rule_and_warns_about_extent(capsys):
 	scan = _scan(rows=32)
 	dataset = resolve_streaming_plan(
 		[PaganinFilterStage(), NegativeLogStage()], scan, WindowConfig(rows=8),
 	)
 	assert dataset.pad_before.Y == dataset.pad_after.Y == 1
-	assert "phase.paganin_filter" in caplog.text
-	assert "whole-volume equivalence" in caplog.text
+	output = capsys.readouterr().out
+	assert output.startswith("WARN  |")
+	assert "phase.paganin_filter" in output
+	assert "whole-volume equivalence" in output
 
 
 @pytest.mark.parametrize("algorithm, material", [
@@ -223,33 +225,34 @@ def test_phase_pad_rounds_default_decay_lengths_for_each_window_height(rows):
 	PaganinStage(enabled=False),
 	BronnikovAidedCorrectionStage(alpha=2.0, enabled=False),
 ])
-def test_phase_extent_warning_is_preserved(stage, caplog):
+def test_phase_extent_warning_is_preserved(stage, capsys):
 	resolve_streaming_plan([stage], _scan(), WindowConfig(rows=4))
-	assert "Extent-sensitive" in caplog.text
-	assert stage.name in caplog.text
+	output = capsys.readouterr().out
+	assert "Extent-sensitive" in output
+	assert stage.name in output
 
 
-def test_extent_warning_uses_partitioned_axis_and_instance_contract(caplog):
+def test_extent_warning_uses_partitioned_axis_and_instance_contract(capsys):
 	stage = PaganinFilterStage()
 	stage.name = "filter.extent_dependent"
 	resolve_streaming_plan([stage], _scan(), WindowConfig())
-	assert "Extent-sensitive" not in caplog.text
+	assert "Extent-sensitive" not in capsys.readouterr().out
 	resolve_streaming_plan(
 		[stage, stage, NegativeLogStage(), BetaScaleStage()], _scan(), WindowConfig(rows=4),
 	)
-	assert caplog.text.count("filter.extent_dependent") == 1
-	assert "phase.negative_log" not in caplog.text
-	assert "phase.beta_scale" not in caplog.text
+	output = capsys.readouterr().out
+	assert output.count("filter.extent_dependent") == 1
+	assert "phase.negative_log" not in output
+	assert "phase.beta_scale" not in output
 
-	caplog.clear()
 	stage.name = "phase.paganin_filter"
 	stage.contract = replace(stage.contract, extent_sensitive_axes=("X",))
 	resolve_streaming_plan([stage], _scan(), WindowConfig(rows=4))
-	assert "Extent-sensitive" not in caplog.text
+	assert "Extent-sensitive" not in capsys.readouterr().out
 
 	stage.contract = replace(stage.contract, extent_sensitive_axes=())
 	resolve_streaming_plan([stage], _scan(), WindowConfig(rows=4))
-	assert "Extent-sensitive" not in caplog.text
+	assert "Extent-sensitive" not in capsys.readouterr().out
 
 
 def test_full_axis_contract_rejects_silent_window_degradation():
@@ -324,7 +327,7 @@ def _selected_source(tmp_path, *, rows=12, theta=10, **selection):
 	BronnikovAidedCorrectionFilterStage(alpha=2),
 ])
 @pytest.mark.parametrize("config", [WindowConfig(), WindowConfig(rows=3, theta=2)])
-def test_directional_phase_context_retains_requested_padding(stage, config, caplog):
+def test_directional_phase_context_retains_requested_padding(stage, config, capsys):
 	segments = resolve_streaming_segments([stage], _scan(), config)
 	assert len(segments) == 1
 	assert segments[0].axis == "Y"
@@ -332,7 +335,7 @@ def test_directional_phase_context_retains_requested_padding(stage, config, capl
 	assert all(window.shape.Y == min(12, config.rows or 12) for window in dataset)
 	assert all(window.pad_before == dataset.pad_before and window.pad_after == dataset.pad_after
 		for window in dataset)
-	assert ("Extent-sensitive" in caplog.text) is (config.rows is not None)
+	assert ("Extent-sensitive" in capsys.readouterr().out) is (config.rows is not None)
 
 
 @pytest.mark.parametrize("first", [

@@ -1,4 +1,5 @@
 from dataclasses import replace
+import json
 from pathlib import Path
 
 import numpy as np
@@ -407,7 +408,7 @@ def test_entropy_local_diagnostics_are_durable_outputs(tmp_path, monkeypatch):
 	assert "output_files" in create_stage(config).contract.produces_artifacts
 
 
-def test_vo_can_fall_back_to_entropy_local(monkeypatch):
+def test_vo_can_fall_back_to_entropy_local(monkeypatch, capsys):
 	working = np.arange(7 * 4 * 8, dtype=np.float32).reshape(7, 4, 8)
 	config = StageConfig(
 		kind="center",
@@ -436,6 +437,11 @@ def test_vo_can_fall_back_to_entropy_local(monkeypatch):
 	))
 	result = Pipeline([stage]).run(state)
 
+	warning, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("WARN  |")]
+	statement = json.loads(warning.split("|", 6)[6])
+	assert statement.startswith("center.vo failed with center.vo returned a non-finite center; using center.entropy_local fallback\n")
+	assert "Traceback (most recent call last):" in statement
+	assert "ValueError: center.vo returned a non-finite center" in statement
 	assert result.artifacts["center"] == pytest.approx(4)
 	np.testing.assert_array_equal(selected[0], working[2])
 	np.testing.assert_array_equal(selected[1], working[:1])
