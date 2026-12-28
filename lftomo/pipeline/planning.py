@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from itertools import groupby
 from typing import Any
 
 from lftomo.pipeline.core import (
-	ArtifactRequest, BufferSpec, OutputRequest, Stage, _StageInput, collect_bounded_work,
+	ArtifactRequest, BoundedWorkRequest, BufferSpec, OutputRequest, Stage, _StageInput, collect_bounded_work,
 )
 from lftomo.pipeline.dispatch import dispatch_for_stage
 from lftomo.pipeline.domains import DataDomain
@@ -70,6 +70,8 @@ class PlanStep:
 	input_buffer: BufferSpec | None = None
 	output_request: OutputRequest | None = None
 	artifact_requests: tuple[ArtifactRequest, ...] = ()
+	# Directional I/O and the allocation schedule use the same resolved work.
+	_step_work: tuple[BoundedWorkRequest, ...] | None = field(default=None, repr=False)
 
 	@property
 	def output_buffer(self):
@@ -633,7 +635,9 @@ def build_allocation_schedule(
 		work = ()
 		context = inputs[index]
 		spec = step.output_buffer if source else step.input_buffer
-		if context is not None and spec is not None and (bounded or (
+		if step._step_work is not None:
+			work = step._step_work
+		elif context is not None and spec is not None and (bounded or (
 			type(stage).bounded_work_requests is not Stage.bounded_work_requests
 			and dispatch_for_stage(stage).kernel != "run_sinogram_chain_kernel"
 		)):
@@ -644,8 +648,8 @@ def build_allocation_schedule(
 				item._for_dispatch("Y" if bounded else "Theta", workers)
 				for item in collect_bounded_work(stages[index:stop], work_input)
 			)
-			for item in work:
-				allocate(index, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
+		for item in work:
+			allocate(index, item.role, item.buffer_spec, item._reuse_from, proof="bounded_work_requests")
 		if request is not None and not source:
 			publish(index, request)
 		for item in work:

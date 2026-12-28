@@ -18,6 +18,7 @@ declaration in `lftomo/pipeline/dispatch.py`:
 | Independent projections | Extend `ProjectionStage` and implement `run_projection(image, state)` for a `(Y, X)` view; the base iterates the assigned projections. | `_PROJECTION_PROCESS` | `BilateralFilterStage` |
 | Independent projections, Stage-owned loop | Plain `Stage` whose `run` iterates `state.work_indices("Theta")` (or indexes with `state.work_index()`) and derives source positions with `state.source_window.with_pad().int_iter("Theta")`; see below. | `_PROJECTION_PROCESS` | `ThetaSwitchNormalizeStage`, `BetaScaleStage` |
 | Independent detector rows | Extend `SinogramStage` and implement `run_sinogram(sinogram, state)` for a `(Theta, X)` view; the base iterates the assigned rows and declares bounded views from `ProjOrder`. | `_BOUNDED_PROCESS` | `VoSortStripeStage` |
+| A fixed sequence that changes direction | Extend `MultiStepStage` and declare `steps()`. | `_COMPOSITE_PROCESS` | [FFT and row correction](#declare-a-multi-step-stage) |
 | A new output allocation | Declare `output_request(input_spec)`. Pass the same request to `allocate_output` and `commit_output` around the fill. | `_OUT_OF_PLACE_PROCESS` for an existing supported fill path | `LayoutConvertStage` |
 | An external engine owns parallelism | `run(state)` calls the engine with its assigned core budget; declare runtime dependencies and resource needs. | `_ENGINE` | `GridrecStage` |
 
@@ -167,8 +168,8 @@ Declare supported iteration directions in `window_axes`. A Stage can specify
 `required_window_axis` or `preferred_window_axis`; both must belong to its
 supported axes and cannot name a required full axis. For example, an external
 Stage that consumes complete detector images can prefer `Theta`, while another
-external Stage supports only `Y`. The runner groups directions into sweeps and
-materializes their boundaries. See [windowed streaming](windowed-streaming.md) for size limits,
+external Stage supports only `Y`. The runner groups consecutive operations with the same direction into segments and
+materializes live buffers at their boundaries. See [windowed streaming](windowed-streaming.md) for size limits,
 intermediate lifecycle, and boundary restrictions.
 
 The nested `Params` model owns configured values. `StageParams` rejects unknown
@@ -201,6 +202,99 @@ Execution then skips the Stage, so spans form around it; see
 only when that is true of `run()`, and add the configuration to the identity
 cases in `tests/pipeline/test_no_op_stages.py`.
 
+## Declare a multi-step Stage
+
+Use `MultiStepStage` when the parameters determine the entire sequence before
+execution. One Stage owns the parameters, layout, domain transition and published
+artifacts. The pipeline configuration still has one entry. For example, a
+projection FFT can feed a correction that needs every angle for one row, then
+another FFT can use both results.
+
+```python
+from operator import add
+
+import numpy as np
+
+from lftomo.pipeline import (
+    BoundedWorkRequest, BufferSpec, MultiStepStage, PRESERVE,
+    StageContract, StageStep, StepReduction,
+)
+from lftomo.util.shapes import ProjOrder
+
+
+class FilterStage(MultiStepStage):
+    name = "example.filter"
+    contract = StageContract(
+        accepts=(ProjOrder,), produces=PRESERVE, mutates_input=True,
+        produces_domain=PRESERVE, produces_artifacts=("energy",),
+    )
+
+    def steps(self):
+        projection = StageContract(
+            window_axes=("Theta",), required_window_axis="Theta", requires_full_axes=("Y", "X"),
+        )
+        row = StageContract(
+            window_axes=("Y",), required_window_axis="Y", requires_full_axes=("Theta", "X"),
+        )
+        energy = StepReduction("energy", add, np.sqrt)
+        return (
+            StageStep("retrieve", retrieve, projection, ("working_array",), ("baseline",)),
+            StageStep("correct", correct, row, ("baseline",), ("correction",)),
+            StageStep("finish", finish, projection, ("baseline", "correction"), ("working_array",), (energy,)),
+        )
+
+    def bounded_work_requests(self, input_spec):
+        return tuple(
+            BoundedWorkRequest(key, BufferSpec(input_spec.shape, dtype), key)
+            for key, dtype in (("baseline", np.float64), ("correction", np.float32))
+        )
+```
+
+Define the kernels at module scope or use importable Stage methods. Each takes
+a worker `PipelineState`. For example, with the projection filter defined in
+the runnable test in `tests/pipeline/test_multi_step.py`, the last kernel is
+
+```python
+def finish(state):
+    index = state.work_index()
+    result = np.asarray(state.working_array)[index]
+    baseline = state.artifacts["baseline"].array()[index]
+    correction = state.artifacts["correction"].array()[index]
+    result[:] = baseline - _filter(correction)
+    return {"energy": float(np.sum(result ** 2))}
+```
+
+- Build the tuple from `self.params` in execution order. A fixed iteration count
+  can repeat a step name. The planner needs every operation up front.
+- Use each step's contract for direction (`Theta`, `Y` or `X`), full axes and
+  `required_pad`. A worker gets the step's read extent and an assignment within
+  its write extent. Read neighbors from that view and write only the assignment.
+  Use separate input and output buffers when neighboring workers need the old values.
+- List each read and write, including both for an in-place update. Use
+  `"working_array"` for the pipeline handoff. Other names are bounded work keys.
+  Write them before reading them or declare a `fill_value`. Use window-shaped
+  tomography buffers or `ReconOrder.of(input_spec.shape)` for square planes
+  indexed by row. Use `state.work_index(ReconOrder)` for those planes.
+- Return a partial for each declared reduction. The coordinator combines them
+  in assignment and window order, then calls `finalize` once per declaring step.
+  The Stage publishes a list per artifact key in step order. This example
+  computes one square root after summing the squared samples. Steps without
+  reductions can return `None`. Use buffers for values needed by later steps.
+
+Whole-selection runs execute the sequence in memory. Windowed runs group
+adjacent steps and Stages that share a direction. Here the baseline file feeds
+both later segments. Only the correction needs a new file at the second change.
+The [intermediate lifecycle](windowed-streaming.md) applies to all of these
+files. The runner retires private work after use.
+
+Segment `start` and `stop` still index authored Stages. Optional
+`stage_step_start` and `stage_step_stop` select a suffix of the first Stage
+and a prefix of the last, with an exclusive stop. Each boundary reports
+`payload_bytes` written, `estimated_file_bytes` including NPY headers and
+`estimated_read_bytes` for the next segment, including rereads and overlapping
+context. In window timings, `step` identifies the Stage, `stage_step` names
+the operation and `stage_step_index` gives its zero-based position.
+
 ## Register it and configure it
 
 Make both edits before importing the Stage registry; registry/dispatch
@@ -212,6 +306,9 @@ completeness is checked at import time.
    `"SinogramScaleStage"` to `__all__`.
 2. In `lftomo/pipeline/dispatch.py`, add `"example.sino_scale"` to
    `_BOUNDED_PROCESS`. Each registry key belongs to exactly one dispatch group.
+   For a built-in multi-step Stage, add its key to `_COMPOSITE_PROCESS` with
+   `_MULTI_STEP_DISPATCH` as the value. The base uses the same classification
+   for extension Stages.
 
 The YAML entry below can then follow an attenuation-producing Stage in an
 existing reconstruction pipeline. YAML keeps `params` as its serialized mapping;

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from contextlib import contextmanager, ExitStack
 from copy import copy, deepcopy
 import json
@@ -54,10 +54,11 @@ from lftomo.pipeline import (
 	resolve_streaming_plan,
 	validate_pipeline,
 )
-from lftomo.pipeline.core import _log_time
 from lftomo.pipeline.stages import create_stage
 from lftomo.pipeline.domains import DataDomain
-from lftomo.pipeline.core import _StageInput, allocate_output
+from lftomo.pipeline.core import (
+	_StageInput, _buffer_index, _log_time, _within, MultiStepStage, allocate_output,
+)
 from lftomo.pipeline.planning import (
 	PipelinePlan, _artifact_keys, _intermediate_request, _overlapped_streaming_peak,
 	_replay_sweeps, _window_runs, reserve_streaming_buffers,
@@ -69,7 +70,7 @@ from lftomo.storage import CudaBuffer, FileBackedNPArray, ManagedBuffer, _RETENT
 from lftomo.util.converter import CONVERTER
 from lftomo.util.mem import SharedNPManager
 from lftomo.util.log import log, LOG
-from lftomo.util.shapes import Y
+from lftomo.util.shapes import ReconOrder, Y
 from lftomo.util.window import TomoDataSet, TomoWindow
 
 
@@ -751,14 +752,64 @@ def _center_artifacts(state: PipelineState) -> dict[str, Any]:
 	}
 
 
+def _materialized_shape(window, layout):
+	return window.recon_shape() if layout is ReconOrder else window.frange.length.to(layout)
+
+
+def _file_index(index, layout):
+	"""A reconstruction workspace carries one square plane per selected Y."""
+	if layout is ReconOrder:
+		return layout.point_index(Y=index[0])
+	return index
+
+
+@dataclass
+class _Intermediate:
+	"""One run-owned file at a change of direction, shared by all its readers."""
+
+	buffer: FileBackedNPArray
+	coverage: TomoWindow
+	written: list = field(default_factory=list)
+
+	def _write(self, window, source):
+		from lftomo.util.io import advise_runs, distribute_npy_write
+
+		layout = type(source.shape)
+		index = _file_index(self.coverage.packed_index(window, Y if layout is ReconOrder else layout), layout)
+		runs = distribute_npy_write(self.buffer, index, source, _buffer_index(window, layout)) or []
+		advise_runs(self.buffer.path, self.written + runs, "dontneed")
+		self.written = runs
+
+	def _read(self, state, target, following=None):
+		from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
+		from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
+
+		layout = type(self.buffer.shape)
+		# Positioned reads copy bytes. An equal item size alone would silently
+		# reinterpret a workspace whose declaration changed between segments.
+		if type(target.shape) is not layout or target.dtype != self.buffer.dtype:
+			raise WindowPlanError("intermediate layout or dtype changed between producer and consumer")
+		exist = _read_window(state)
+		index = _file_index(self.coverage.packed_index(exist, Y if layout is ReconOrder else layout), layout)
+		advise_runs(self.buffer.path, distribute_npy_read(
+			self.buffer, index, target, _buffer_index(exist, layout),
+		), "dontneed")
+		_fill_generated_edges(buffer_view(target), exist.internal, layout)
+		if following is not None:
+			ahead = _read_window(replace(state, source_window=following))
+			advise_runs(self.buffer.path, selection_runs(
+				_file_index(self.coverage.packed_index(ahead, Y if layout is ReconOrder else layout), layout),
+				shape=self.buffer.shape, dtype=self.buffer.dtype, offset=self.buffer.data_offset,
+			), "willneed", background=True)
+
+
 def _run_streaming_pipeline(
 	*, stages: list[Stage], concrete: Recon, run_scan: Scan,
 	initial_artifacts: dict[str, Any], backend: Backend, run_context,
 	dataset: TomoDataSet, buffer_plan: PipelinePlan,
 	stage_observer: StageObserver | None,
 	execution_observer: ExecutionSpanObserver | None,
-	incoming: FileBackedNPArray | None = None,
-	incoming_window: TomoWindow | None = None,
+	incoming: _Intermediate | None = None,
 	incoming_domain: DataDomain | None = None,
 	stage_index_offset: int = 0,
 	publish_window: Callable[[PipelineState], None] | None = None,
@@ -879,27 +930,15 @@ def _run_streaming_pipeline(
 				storage=run_context.storage, executor=run_context.executor,
 				dataset=dataset, source_window=window,
 			)
-			if incoming is not None:
-				from lftomo.util.io import advise_runs, distribute_npy_read, selection_runs
-				from lftomo.pipeline.stages.read import _fill_generated_edges, _read_window
-
-				layout = type(incoming.shape)
-				exist = _read_window(state)
-				index = incoming_window.packed_index(exist, layout)
+			if buffer_plan.steps[0].input_buffer is not None:
+				# A step that overwrites the working array has no input file for
+				# it. Its window still needs the planned writable handoff.
+				source = incoming.buffer if incoming is not None else buffer_plan.steps[0].input_buffer
 				working, _ = allocate_output(state, _intermediate_request(BufferSpec(
-					window.internal.with_pad().shape.to(layout), incoming.dtype,
+					window.internal.with_pad().shape.to(type(source.shape)), source.dtype,
 				)))
-				# Each intermediate region is read once.
-				advise_runs(incoming.path, distribute_npy_read(
-					incoming, index, working, tuple(exist.internal.axis_slice(axis) for axis in layout.names),
-				), "dontneed")
-				_fill_generated_edges(buffer_view(working), exist.internal, layout)
-				if following is not None:
-					# The next window's gather then copies from the page cache.
-					advise_runs(incoming.path, selection_runs(
-						incoming_window.packed_index(_read_window(replace(state, source_window=following)), layout),
-						shape=incoming.shape, dtype=incoming.dtype, offset=incoming.data_offset,
-					), "willneed", background=True)
+				if incoming is not None:
+					incoming._read(state, working, following)
 				state = state.with_array(working, domain=incoming_domain)
 			return state
 
@@ -924,6 +963,11 @@ def _run_streaming_pipeline(
 		prepass_stop = _center_prepass_stop(window_stages)
 		if prepass_stop is not None:
 			prepass_stages = window_stages[:prepass_stop]
+			for i, stage in enumerate(prepass_stages):
+				if isinstance(stage, MultiStepStage):
+					# Replay contributes the result once, after center determination.
+					prepass_stages[i] = copy(stage)
+					prepass_stages[i]._partials = {}
 			prepass_state = initial_state(with_kept_rows(window_initial))
 			prepass = _planned_pipeline(
 				prepass_stages, run_scan, backend, prepass_state.artifacts, stage_observer,
@@ -1084,74 +1128,125 @@ def _run_streaming_pipeline(
 	return aggregated
 
 
+def _transfers(segments, stages):
+	"""Resolve each read to the last segment producing that value.
+
+	A file may skip segments or feed several. Only a write that reaches a
+	reader needs storage. The ordinary Stage handoff is the working array.
+	"""
+	sources = {}
+	transfers = []
+	for index, segment in enumerate(segments):
+		members = segment._stages(stages)
+		reads = {"working_array"}
+		if segment.stage_step_start is not None:
+			reads, _ = members[0]._dependencies()
+		# A first read of initialized scratch uses its request's fill value.
+		incoming = {key: sources[key] for key in sorted(reads & sources.keys())}
+		for key, producer in incoming.items():
+			transfers[producer][2].add(key)
+		transfers.append((members, incoming, set()))
+		if segment.stage_step_stop is None or not members[-1]._indices.start:
+			# Names belong to one authored Stage. Only the working array can
+			# come from preceding Stages in the segment.
+			sources = {"working_array": index}
+		if segment.stage_step_stop is not None:
+			_, writes = members[-1]._dependencies()
+			sources.update(dict.fromkeys(writes, index))
+	for members, incoming, outgoing in transfers:
+		yield members, incoming, sorted(outgoing)
+
+
+def _bind_steps(segment, members, incoming, publish, partials):
+	"""Bind scratch I/O and reductions only on coordinator-local Stage views."""
+	def load_work(state):
+		for key, source in incoming.items():
+			if key != "working_array":
+				source._read(state, state.artifacts[key])
+
+	for i, stage in enumerate(members):
+		if isinstance(stage, MultiStepStage) and not stage.contract.no_op:
+			part = members[i] = copy(stage)
+			part._partials = partials.setdefault(segment.start + i, {})
+			if i == 0 and segment.stage_step_start is not None:
+				part._load_work = load_work
+			if i == len(members) - 1 and segment.stage_step_stop is not None:
+				part._save_work = publish
+
+
+def _publish_intermediates(run_context, index, segment, stage, outputs, outgoing):
+	"""Write each window before the corresponding working and scratch buffers retire."""
+	def publish(state):
+		for position, key in enumerate(outputs):
+			source = state.working_array if key == "working_array" else state.artifacts[key]
+			if key not in outgoing:
+				coverage = segment.dataset.full_window().rescope(dtype=source.dtype)
+				suffix = "" if key == "working_array" else f"-{position:03d}"
+				buffer = run_context.create_intermediate(
+					_materialized_shape(coverage, type(source.shape)), source.dtype,
+					name=f"segment-{index:03d}{suffix}",
+				)
+				outgoing[key] = _Intermediate(buffer, coverage)
+			window = state.source_window
+			if key != "working_array":
+				# Scratch starts at this Stage's read origin, after earlier
+				# Stages in the same segment have consumed their padding.
+				window = _within(window, stage._window(state, read=True))
+			outgoing[key]._write(window, source)
+	return publish
+
+
 def _run_directional_pipeline(
 	*, segments: tuple[StreamingSegment, ...], buffer_plans: tuple[PipelinePlan, ...],
 	stages: list[Stage], run_context, **kwargs,
 ) -> dict[str, Any]:
-	"""Materialize each completed sweep before reading in the next direction."""
+	"""Materialize live outputs before running the next directional segment."""
 
 	if len(buffer_plans) > 1:
 		reserve_streaming_buffers(
 			buffer_plans, run_context.storage,
 			window_counts=tuple(len(segment.dataset.frange) for segment in segments),
-			prepass_stops=tuple(
-				_center_prepass_stop(stages[segment.start:segment.stop]) for segment in segments
-			),
+			prepass_stops=tuple(_center_prepass_stop(segment._stages(stages)) for segment in segments),
 		)
-	incoming = incoming_window = incoming_domain = None
 	records = []
 	intermediates = []
-	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
-		outgoing = None
-		coverage = segment.dataset.full_window()
-		output_domain = None
-		written = []
-
-		def publish(state):
-			from lftomo.util.io import advise_runs, distribute_npy_write
-
-			nonlocal outgoing, output_domain, coverage, written
-			if outgoing is None:
-				outgoing = run_context.create_intermediate(
-					coverage.frange.length.to(state.layout), state.working_array.dtype,
-					name=f"segment-{index:03d}",
-				)
-				output_domain = state.domain
-				coverage = coverage.rescope(dtype=outgoing.dtype)
-			window = state.source_window
-			target_index = coverage.packed_index(window, state.layout)
-			source_index = tuple(window.internal.axis_slice(axis) for axis in state.layout.names)
-			runs = distribute_npy_write(outgoing, target_index, state.working_array, source_index) or []
-			# Start writeback of this window's pages, and drop the previous
-			# window's, which are written by now.
-			advise_runs(outgoing.path, written + runs, "dontneed")
-			written = runs
-
+	files = {}
+	partials = {}
+	transfers = _transfers(segments, stages)
+	for index, (segment, plan, transfer) in enumerate(zip(segments, buffer_plans, transfers, strict=True)):
+		members, inputs, outputs = transfer
+		incoming = {key: files[producer, key] for key, producer in inputs.items()}
+		outgoing = {}
+		publish = _publish_intermediates(run_context, index, segment, members[-1], outputs, outgoing)
+		if len(segments) > 1 or len(segment.dataset.frange) > 1:
+			_bind_steps(segment, members, incoming, publish, partials)
 		artifacts = _run_streaming_pipeline(
-			stages=stages[segment.start:segment.stop], run_context=run_context,
+			stages=members, run_context=run_context,
 			dataset=segment.dataset, buffer_plan=plan,
-			incoming=incoming, incoming_window=incoming_window,
-			incoming_domain=incoming_domain, stage_index_offset=segment.start,
-			publish_window=publish if index < len(segments) - 1 else None,
+			incoming=incoming.get("working_array"),
+			incoming_domain=plan.steps[0].input_domain, stage_index_offset=segment.start,
+			publish_window=publish if outputs and segment.stage_step_stop is None else None,
 			**kwargs,
 		)
 		records.append({
-			"start": segment.start, "stop": segment.stop, "axis": segment.axis,
-			"dataset": CONVERTER.unstructure(segment.dataset),
+			**segment._record(), "dataset": CONVERTER.unstructure(segment.dataset),
 			"window_results": artifacts["window_results"],
 		})
-		if incoming is not None:
-			incoming.close()
-		if outgoing is not None:
-			outgoing.flush()
-			outgoing.close()
+		for source in incoming.values():
+			source.buffer.close()
+		for key, item in outgoing.items():
+			item.buffer.close()
+			item.written.clear()
+			files[index, key] = item
 			intermediates.append({
-				"path": str(outgoing.path), "complete": True,
-				"window": CONVERTER.unstructure(coverage),
-				"layout": type(outgoing.shape).__name__, "dtype": str(outgoing.dtype),
-				"domain": output_domain.name.lower(),
+				"path": str(item.buffer.path), "complete": True,
+				"window": CONVERTER.unstructure(item.coverage),
+				"layout": type(item.buffer.shape).__name__, "dtype": str(item.buffer.dtype),
+				"domain": plan.steps[-1].output_domain.name.lower() if key == "working_array" else None,
+				**({"artifact_key": key} if key != "working_array" else {}),
 			})
-			incoming, incoming_window, incoming_domain = outgoing, coverage, output_domain
+	for index, values in partials.items():
+		stages[index]._finalize(values, artifacts)
 	artifacts["streaming_segments"] = records
 	artifacts["intermediates"] = intermediates
 	artifacts["intermediate_directory"] = run_context.intermediate_directory
@@ -1159,19 +1254,38 @@ def _run_directional_pipeline(
 	return artifacts
 
 
-def _intermediate_boundaries(
-	segments: tuple[StreamingSegment, ...], buffer_plans: tuple[PipelinePlan, ...],
-) -> list[dict[str, int]]:
-	"""The NPY file each direction change publishes, with its estimated bytes."""
+def _intermediate_boundaries(segments, buffer_plans, stages):
+	"""Count each NPY file once and each physical window read at its consumer."""
+	from lftomo.pipeline.stages.read import _read_window
 
 	boundaries = []
-	for index, (segment, plan) in enumerate(zip(segments[:-1], buffer_plans[:-1], strict=True)):
-		output = plan.steps[-1].output_buffer
-		shape = segment.dataset.full_window().frange.length.to(output.layout)
+	files = {}
+	multi = any(isinstance(stage, MultiStepStage) for stage in stages)
+	for index, (members, inputs, outputs) in enumerate(_transfers(segments, stages)):
+		segment, plan = segments[index], buffer_plans[index]
+		dataset = segment.dataset
+		if index and multi:
+			traffic = 0
+			for window in dataset:
+				exist = _read_window(segment, window.with_pad())
+				for key, producer in inputs.items():
+					spec = files[producer, key]
+					traffic += _materialized_shape(exist, spec.layout).nbytes(spec.dtype)
+			boundaries[-1]["estimated_read_bytes"] = traffic * (2 if _center_prepass_stop(members) else 1)
+		if index == len(segments) - 1:
+			break
+		coverage = dataset.full_window()
+		specs = {"working_array": plan.steps[-1].output_buffer}
+		specs.update((r.artifact_key, r.buffer_spec) for r in plan.steps[-1]._step_work or ())
+		payload = storage = 0
+		for key in outputs:
+			spec = files[index, key] = specs[key]
+			shape = _materialized_shape(coverage, spec.layout)
+			payload += shape.nbytes(spec.dtype)
+			storage += FileBackedNPArray.estimated_file_bytes(shape, spec.dtype)
 		boundaries.append({
 			"segment": index, "after_stage": segment.stop - 1,
-			"payload_bytes": shape.nbytes(output.dtype),
-			"estimated_file_bytes": FileBackedNPArray.estimated_file_bytes(shape, output.dtype),
+			"payload_bytes": payload, "estimated_file_bytes": storage,
 		})
 	return boundaries
 
@@ -1185,12 +1299,10 @@ def _existing_ancestor(path: Path) -> Path:
 
 
 def _plan_intermediate_storage(
-	segments: tuple[StreamingSegment, ...], buffer_plans: tuple[PipelinePlan, ...],
-	root: Path,
+	boundaries: list[dict[str, int]], root: Path,
 ) -> dict[str, Any]:
 	"""Report coexisting NPY bytes and advisory free space before execution."""
 
-	boundaries = _intermediate_boundaries(segments, buffer_plans)
 	# Completed boundaries remain present until the run context exits, even
 	# after their mappings close. Retention changes cleanup, not this peak.
 	peak_bytes = sum(boundary["estimated_file_bytes"] for boundary in boundaries)
@@ -1261,7 +1373,7 @@ def _check_shared_memory(
 	stages: list[Stage], segments: tuple[StreamingSegment, ...],
 	buffer_plans: tuple[PipelinePlan, ...], window_config: WindowConfig, *,
 	whole_selection: bool, retained_bytes: int, scan: Scan, initial_artifacts: dict[str, Any],
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, dict[str, Any], list[dict[str, int]]]:
 	"""Check the peak a run takes from ``/dev/shm`` before its manager starts.
 
 	The manager keeps every shared segment until the run ends, so the peak is
@@ -1270,14 +1382,14 @@ def _check_shared_memory(
 	overlaps. A custom executor's whole selection has no center prepass and no
 	overlap. Intermediate files on the same tmpfs also remain until the run
 	ends, as do the ``retained_bytes`` of earlier candidates. Return the
-	intermediate bytes retained on it after this run, and the bytes counted
-	for the run report's ``shared_memory_check``.
+	intermediate bytes retained on it after this run, the bytes counted for
+	the run report's ``shared_memory_check`` and the boundary estimates.
 	"""
 
 	sweeps = []
 	reads_ahead = []
 	for index, (segment, plan) in enumerate(zip(segments, buffer_plans, strict=True)):
-		pipeline = stages[segment.start:segment.stop]
+		pipeline = segment._stages(stages)
 		stop = None if whole_selection else _center_prepass_stop(pipeline)
 		count = len(segment.dataset.frange)
 		declarations = None
@@ -1296,7 +1408,7 @@ def _check_shared_memory(
 	intermediate = 0
 	on_shm = False
 	root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
-	boundaries = _intermediate_boundaries(segments, buffer_plans)
+	boundaries = _intermediate_boundaries(segments, buffer_plans, stages)
 	if boundaries:
 		try:
 			on_shm = os.stat(_existing_ancestor(root)).st_dev == os.stat("/dev/shm").st_dev
@@ -1334,7 +1446,7 @@ def _check_shared_memory(
 			"reduce them: put --intermediate-root on another filesystem or narrow the "
 			"y_start/y_stop selection" if files else ""
 		)) from None
-	return (retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes), check
+	return (retained_bytes + intermediate if window_config.retain_intermediates else retained_bytes), check, boundaries
 
 
 def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
@@ -1427,7 +1539,10 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			initial_artifacts["calibration_bundle"] = resolution.bundle_ref
 		if resolution.compatibility is not None:
 			initial_artifacts["calibration_compatibility"] = resolution.compatibility
-		stages = [create_stage(config) for config in concrete.pipeline]
+		stages = [
+			planned_stage if isinstance(planned_stage, MultiStepStage) else create_stage(config)
+			for planned_stage, config in zip(planning_stages, concrete.pipeline, strict=True)
+		]
 		for stage, planned_stage in zip(stages, planning_stages, strict=True):
 			stage.contract = replace(stage.contract, required_pad=planned_stage.contract.required_pad)
 		# Validate every selected complete structure before the first projection
@@ -1471,7 +1586,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				largest.with_pad().frange.length.to(previous.output_buffer.layout), dataset.dtype,
 			)
 			plan = validate_pipeline(
-				stages[segment.start:segment.stop], run_scan, backend,
+				segment._stages(stages), run_scan, backend,
 				available_artifacts=source_artifacts if previous is None else initial_artifacts, mode="fragment",
 				initial_buffer=input_buffer,
 				initial_domain=None if previous is None else previous.output_domain,
@@ -1480,7 +1595,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 				dataset=dataset, source_window=largest, workers=workers,
 			)
 			previous = plan.steps[-1]
-			if segment.stop < len(stages):
+			if segment.stop < len(stages) or segment.stage_step_stop is not None:
 				# Check complete published coverage, not only the largest chunk:
 				# e.g. helical cropping may be zero in the first Theta window.
 				full_window = dataset.full_window()
@@ -1488,7 +1603,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 					full_window.with_pad().frange.length.to(input_buffer.layout), input_buffer.dtype,
 				)
 				role = _intermediate_request(full_output).role if full_output is not None else None
-				for stage in stages[segment.start:segment.stop]:
+				for stage in segment._stages(stages):
 					request = stage.output_request(_StageInput(
 						full_output, role, run_scan, dataset, full_window, initial_artifacts, stage,
 					))
@@ -1503,11 +1618,13 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 					)
 			buffer_plans.append(plan)
 			resolved_segments.append(replace(segment, dataset=dataset))
-		retained, initial_artifacts["shared_memory_check"] = _check_shared_memory(
+		retained, initial_artifacts["shared_memory_check"], boundaries = _check_shared_memory(
 			stages, tuple(resolved_segments), tuple(buffer_plans), window_config,
 			whole_selection=whole_selection, retained_bytes=retained,
 			scan=run_scan, initial_artifacts=initial_artifacts,
 		)
+		if any(isinstance(stage, MultiStepStage) for stage in stages):
+			initial_artifacts["intermediate_storage"] = {"boundaries": boundaries}
 		prepared.append((
 			run, concrete, resolved_document, run_scan, initial_artifacts, stages,
 			tuple(resolved_segments), tuple(buffer_plans),
@@ -1555,14 +1672,15 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		):
 			# Check each candidate immediately before execution so retained files
 			# from earlier candidates are reflected in the filesystem's free space.
-			initial_artifacts["intermediate_storage"] = _plan_intermediate_storage(
-				segments, buffer_plans, intermediate_root,
-			)
+			boundaries = initial_artifacts.get("intermediate_storage", {}).get("boundaries")
+			if boundaries is None:
+				boundaries = _intermediate_boundaries(segments, buffer_plans, stages)
+			initial_artifacts["intermediate_storage"] = _plan_intermediate_storage(boundaries, intermediate_root)
 			dataset = segments[-1].dataset
 			resolved_metadata = resolved_document.setdefault("metadata", {})
 			resolved_metadata["streaming_dataset"] = CONVERTER.unstructure(dataset)
 			resolved_metadata["streaming_segments"] = [{
-				"start": segment.start, "stop": segment.stop, "axis": segment.axis,
+				**segment._record(),
 				"dataset": CONVERTER.unstructure(segment.dataset),
 			} for segment in segments]
 			resolved_metadata["intermediate_storage"] = initial_artifacts["intermediate_storage"]
