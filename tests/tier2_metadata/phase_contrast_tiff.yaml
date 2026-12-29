@@ -10,7 +10,7 @@ detector:
   pixel_size_um: 0.5945
   rows: 4440
   columns: 5008
-  name: Vieworks VT-16K3.5
+  name: Vieworks VP-101MX
 acquisition:
   n_projections: 1969
   rotation_start_deg: 0.0
