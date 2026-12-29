@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import copy
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 import time
@@ -13,9 +14,10 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict
 
 from lftomo.config import Recon, Scan
+from lftomo.pipeline.dispatch import _MULTI_STEP_DISPATCH
 from lftomo.pipeline.domains import ContractEffect, DataDomain, PRESERVE
 from lftomo.storage import CudaBuffer, LocalArray, ManagedBuffer, StorageBackend, TypedBuffer, _RETENTION_PIN, buffer_view
-from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, SinoOrder
+from lftomo.util.shapes import DataRange, DataShape, IntIter, ProjOrder, ReconOrder, SinoOrder
 
 if TYPE_CHECKING:
 	from lftomo.pipeline.execution import PipelineExecutor
@@ -415,7 +417,10 @@ def collect_bounded_work(
 	for stage in stages:
 		if stage.contract.no_op:
 			continue
-		for request in stage.bounded_work_requests(input_spec):
+		declared = stage.bounded_work_requests(input_spec)
+		if isinstance(stage, MultiStepStage):
+			declared = stage._work_requests(tuple(declared))
+		for request in declared:
 			previous = requests.get(request.artifact_key)
 			if previous is None:
 				requests[request.artifact_key] = request
@@ -665,17 +670,7 @@ class Stage(ABC):
 	def _window(self, state: PipelineState, *, read: bool = False) -> TomoWindow:
 		"""Derive this Stage's write extent, or its read extent including own padding."""
 
-		window = state.source_window
-		before, after = self.contract.required_pad.future_pad
-		if read:
-			own = self.contract.required_pad.resolve(
-				state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
-			)
-			before, after = before + own[0], after + own[1]
-		return window.rescope(
-			pad=ProjOrder.param_max(window.pad_before - before, ProjOrder(0, 0, 0)),
-			pad_after=ProjOrder.param_max(window.pad_after - after, ProjOrder(0, 0, 0)),
-		)
+		return _stage_window(state, self.contract, read=read)
 
 	def _write_rows(self, state: PipelineState) -> range:
 		"""Buffer rows written by this Stage, with constant-time membership checks."""
@@ -706,6 +701,142 @@ class Stage(ABC):
 		"""Declare reusable segment work from the current window's buffer geometry."""
 
 		return ()
+
+
+def _stage_window(state, contract, *, read=False):
+	window = state.source_window
+	before, after = contract.required_pad.future_pad
+	if read:
+		own = contract.required_pad.resolve(
+			state.scan, state.dataset.step_shape, physical_shape=state.dataset.physical_shape,
+		)
+		before, after = before + own[0], after + own[1]
+	return window.rescope(
+		pad=ProjOrder.param_max(window.pad_before - before, ProjOrder(0, 0, 0)),
+		pad_after=ProjOrder.param_max(window.pad_after - after, ProjOrder(0, 0, 0)),
+	)
+
+
+def _within(window, reads):
+	"""Express a computed window in a buffer that starts at its read origin."""
+	return replace(window, pad_before=window.pad_before - reads.pad_before,
+		pad_after=window.pad_after - reads.pad_after)
+
+
+def _buffer_index(window, layout):
+	if layout is ReconOrder:
+		return layout.point_index(Y=window.internal.axis_slice("Y"))
+	return tuple(window.internal.axis_slice(axis) for axis in layout.names)
+
+
+@dataclass(frozen=True)
+class StepReduction:
+	"""Combine partials in assignment order and publish one scalar for this step."""
+
+	artifact_key: str
+	combine: Callable[[Any, Any], Any]
+	finalize: Callable[[Any], Any]
+
+
+@dataclass(frozen=True)
+class StageStep:
+	"""One operation of a MultiStepStage, executed once per assigned sample."""
+
+	name: str
+	kernel: Callable[[PipelineState], dict[str, Any] | None]
+	contract: StageContract
+	reads: tuple[str, ...]
+	writes: tuple[str, ...]
+	reductions: tuple[StepReduction, ...] = ()
+
+	def __post_init__(self):
+		if self.contract.required_window_axis is None:
+			raise ValueError(f"{self.name} needs a required_window_axis")
+		if len({item.artifact_key for item in self.reductions}) != len(self.reductions):
+			raise ValueError(f"{self.name} has duplicate reduction keys")
+
+
+class MultiStepStage(Stage):
+	"""A single authored Stage with a static sequence of directional operations."""
+
+	dispatch = _MULTI_STEP_DISPATCH
+	# Only the coordinator's segment view binds these run-local resources.
+	_load_work = _save_work = _partials = None
+
+	@abstractmethod
+	def steps(self) -> tuple[StageStep, ...]:
+		"""Declare the ordered operations from the configured parameters."""
+
+	@cached_property
+	def _steps(self):
+		# Like Stage.contract, the planner binds downstream padding on each
+		# declaration. Segment views share the resolved declarations.
+		steps = list(self.steps())
+		if not steps:
+			raise ValueError(f"{self.name} must declare at least one step")
+		return steps
+
+	@cached_property
+	def _indices(self):
+		return range(len(self._steps))
+
+	def _part(self, start, stop):
+		indices = self._indices[start:stop]
+		part = copy(self)
+		part._indices = indices
+		if stop is not None:
+			# The parent publishes its domain and artifacts only at completion.
+			part.contract = replace(self.contract, produces_domain=PRESERVE, produces_artifacts=())
+		return part
+
+	def _window(self, state, *, read=False):
+		index = self._indices[0 if read else -1]
+		return _stage_window(state, self._steps[index].contract, read=read)
+
+	def _work_requests(self, requests):
+		"""Bind only work used in this segment. Check dependencies before allocation."""
+		by_key = {item.artifact_key: item for item in requests}
+		reserved = {"working_array", *(r.artifact_key for step in self._steps for r in step.reductions)}
+		if conflict := reserved.intersection(by_key):
+			raise ValueError(f"{self.name} cannot use published keys for scratch {sorted(conflict)}")
+		defined = {"working_array", *(key for key, item in by_key.items() if item.fill_value is not None)}
+		used = set()
+		for index, step in enumerate(self._steps):
+			missing = set(step.reads) - defined
+			if missing:
+				raise ValueError(f"{self.name}.{step.name} reads uninitialized work {sorted(missing)}")
+			defined.update(step.writes)
+			if index in self._indices:
+				used.update((*step.reads, *step.writes))
+		undeclared = used - by_key.keys() - {"working_array"}
+		if undeclared:
+			raise ValueError(f"{self.name} has undeclared work {sorted(undeclared)}")
+		return tuple(item for item in requests if item.artifact_key in used)
+
+	def _dependencies(self):
+		"""Read before first write, and write at least once, in this part."""
+		written, needed = set(), set()
+		for index in self._indices:
+			step = self._steps[index]
+			needed.update(set(step.reads) - written)
+			written.update(step.writes)
+		if self._indices.stop == len(self._steps) and "working_array" not in written:
+			needed.add("working_array")
+		return needed, written
+
+	def _finalize(self, partials, artifacts):
+		values = {}
+		for index, step in enumerate(self._steps):
+			for reduction in step.reductions:
+				key = reduction.artifact_key
+				value = reduction.finalize(partials[index, key])
+				values.setdefault(key, []).append(value)
+		artifacts.update(values)
+
+	def run(self, state: PipelineState) -> PipelineState:
+		from lftomo.pipeline.execution import _run_stage_steps
+
+		return _run_stage_steps(self, state)
 
 
 class SinogramStage(Stage):
@@ -1140,7 +1271,7 @@ class Pipeline:
 						unavailable_observations=tuple(unavailable),
 					))
 				wall_seconds = round(wall_seconds, 3)
-				if "timings" in state.artifacts:
+				if "timings" in state.artifacts and not isinstance(stage, MultiStepStage):
 					state.artifacts["timings"].append({"step": stage.name, "wall_seconds": wall_seconds})
 				_log_time(stage.name, state.source_window, f"{wall_seconds:.3f} s")
 		return state

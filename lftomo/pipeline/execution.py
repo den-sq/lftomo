@@ -19,8 +19,12 @@ import numpy as np
 from lftomo.pipeline.core import (
 	BoundedWorkRequest,
 	BufferSpec,
+	MultiStepStage,
 	_allocate_buffer,
+	_buffer_index,
 	_publish_output,
+	_stage_window,
+	_within,
 	PipelineState,
 	ProjectionStage,
 	Stage,
@@ -137,7 +141,13 @@ def _work_ranges(state: PipelineState, axis: str, *, stage: Stage | None = None)
 	assigned = state.assigned_range(axis)
 	axis_type = type(assigned.step)
 	indices = assigned.get_iter(IntIter)
-	if axis == "Y" and stage is not None:
+	if isinstance(stage, MultiStepStage):
+		indices = state.source_window.internal.int_iter(axis)
+		if state.work_range is not None and axis in state.work_range.step.names:
+			bounds, = assigned.slice_index(axis_type)
+			allowed = range(bounds.start, bounds.stop, bounds.step)
+			indices = (index for index in indices if index in allowed)
+	elif axis == "Y" and stage is not None:
 		rows = stage._write_rows(state)
 		indices = rows if state.work_range is None else (index for index in indices if index in rows)
 	for index in indices:
@@ -884,6 +894,65 @@ def _run_projection_views(stage: Stage, state: PipelineState) -> PipelineState:
 	return state
 
 
+def _run_step_kernel(handle, kernel, payload, work_range):
+	return kernel(_worker_state(handle, payload, work_range))
+
+
+def _step_state(state, stage, step, requests):
+	"""Scope working and scratch views to exactly the context this step can read."""
+	reads = _stage_window(state, step.contract, read=True)
+	writes = _stage_window(state, step.contract)
+	working = state.working_array[_buffer_index(reads, state.layout)]
+	artifacts = dict(state.artifacts)
+	scratch = _within(reads, stage._window(state, read=True))
+	for request in requests:
+		key = request.artifact_key
+		handle = artifacts.pop(key)
+		if key in step.reads or key in step.writes:
+			artifacts[key] = handle[_buffer_index(scratch, type(handle.shape))]
+	return replace(state, working_array=working, source_window=_within(writes, reads), artifacts=artifacts)
+
+
+def _run_stage_steps(stage: MultiStepStage, state: PipelineState) -> PipelineState:
+	"""Dispatch one barrier per declared operation, in memory or in a directional segment."""
+	requests = _prepare_bounded_work(state, (stage,))
+	try:
+		if stage._load_work is not None:
+			stage._load_work(state)
+		partials = {} if stage._partials is None else stage._partials
+		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
+		for index in stage._indices:
+			step = stage._steps[index]
+			started = time.perf_counter()
+			task = _step_state(state, stage, step, requests)
+			working = task.working_array
+			payload = _payload(task)
+			axis = step.contract.required_window_axis
+			work = _work_ranges(task, axis, stage=stage)
+			args = ((working, step.kernel, payload, assignment) for assignment in work)
+			if executor is not None and isinstance(working, ManagedBuffer):
+				results = executor.submit_all(_run_step_kernel, args)
+			else:
+				results = (_run_step_kernel(*arg) for arg in args)
+			for result in results:
+				for reduction in step.reductions:
+					key = index, reduction.artifact_key
+					value = result[reduction.artifact_key]
+					partials[key] = reduction.combine(partials[key], value) if key in partials else value
+			if "timings" in state.artifacts:
+				state.artifacts["timings"].append({
+					"step": stage.name, "stage_step": step.name, "stage_step_index": index,
+					"wall_seconds": round(time.perf_counter() - started, 3),
+				})
+		if stage._save_work is not None:
+			stage._save_work(state)
+		if stage._partials is None:
+			stage._finalize(partials, state.artifacts)
+		return state
+	finally:
+		_release_bounded_work(state, requests)
+
+
 def run_material_retrieval_kernel(source, baseline, payload, stage, work_range, denominator):
 	"""Retrieve assigned projections into a coordinator-owned baseline plane."""
 	for projection in work_range.get_iter(IntIter):
@@ -1066,7 +1135,7 @@ def _prepare_bounded_work(
 	input_spec = stages[0]._input(state)._work(read=axis != "Y")
 	requests = collect_bounded_work(stages, input_spec)
 	managed = isinstance(state.working_array, ManagedBuffer) and state.storage is not None
-	if not managed:
+	if not managed and not isinstance(stages[0], MultiStepStage):
 		requests = tuple(request for request in requests if request.required_for_fallback)
 	if any(request.artifact_key in state.artifacts for request in requests):
 		raise ValueError("bounded work artifacts are private to one segment")

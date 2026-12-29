@@ -71,7 +71,16 @@ _OUT_OF_PLACE_PROCESS = {
 	"geometry.affine_skew_movement", "geometry.helical_pitch",
 	"helical_correct.index_remap", "layout.convert",
 }
-_COMPOSITE_PROCESS = {"phase.multimaterial"}
+_MULTI_STEP_DISPATCH = _dispatch(
+	DispatchKind.PROCESS, "_run_stage_steps",
+	reason="parent coordinates step barriers and the run executor owns the assigned kernels",
+)
+_COMPOSITE_PROCESS = {
+	"phase.multimaterial": _dispatch(
+		DispatchKind.PROCESS, "run_multimaterial_stage",
+		reason="parent coordinates iteration barriers; the run executor owns row and projection kernels",
+	),
+}
 _THREAD_IO = {
 	"read.hdf5_dxchange", "write.hdf5_volume", "write.neuroglancer", "write.npy_volume",
 }
@@ -91,7 +100,7 @@ def _build_stage_dispatch() -> dict[str, DispatchSpec]:
 
 	groups = (
 		_PROJECTION_PROCESS, _BOUNDED_PROCESS, _OUT_OF_PLACE_PROCESS,
-		_THREAD_IO, set(_PROCESS_IO), _ENGINE, _SERIAL, _COMPOSITE_PROCESS,
+		_THREAD_IO, set(_PROCESS_IO), _ENGINE, _SERIAL, set(_COMPOSITE_PROCESS),
 	)
 	seen: set[str] = set()
 	for group in groups:
@@ -120,11 +129,7 @@ def _build_stage_dispatch() -> dict[str, DispatchSpec]:
 		result[key] = _dispatch(DispatchKind.ENGINE, "internal_core_budget")
 	for key in _SERIAL:
 		result[key] = _dispatch(DispatchKind.SERIAL, "stage.run")
-	for key in _COMPOSITE_PROCESS:
-		result[key] = _dispatch(
-			DispatchKind.PROCESS, "run_multimaterial_stage",
-			reason="parent coordinates iteration barriers; the run executor owns row and projection kernels",
-		)
+	result.update(_COMPOSITE_PROCESS)
 	return result
 
 

@@ -9,7 +9,9 @@ from typing import Any, Sequence
 
 import numpy as np
 
-from lftomo.pipeline.core import Backend, BufferSpec, NumpyBackend, Stage, _StageInput
+from lftomo.pipeline.core import (
+	Backend, BufferSpec, MultiStepStage, NumpyBackend, Stage, _StageInput, collect_bounded_work,
+)
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.planning import (
 	Materialization,
@@ -367,6 +369,12 @@ def validate_pipeline(
 
 		context, input_buffer, request, persistent = next(declarations)
 		inputs.append(context)
+		step_work = None
+		if isinstance(stage, MultiStepStage) and not contract.no_op and context is not None and input_buffer is not None:
+			step_work = tuple(
+				item._for_dispatch(None, workers)
+				for item in collect_bounded_work((stage,), context._work(read=True))
+			)
 		# TomoPy works on contiguous float32 SinoOrder sinograms of the reconstructed rows and columns. It copies
 		# projection-order input itself; a lateral pad makes the Stage build that array, padded, in any layout.
 		pad = getattr(getattr(stage, "params", None), "lateral_pad", 0)
@@ -390,7 +398,7 @@ def validate_pipeline(
 			input_layout=input_layout, output_layout=output_layout,
 			input_domain=input_domain, output_domain=output_domain,
 			materializations=tuple(materializations), warnings=tuple(step_warnings),
-			input_buffer=input_buffer, output_request=request, artifact_requests=persistent,
+			input_buffer=input_buffer, output_request=request, artifact_requests=persistent, _step_work=step_work,
 		))
 		upstream_mutated = upstream_mutated or contract.mutates_input
 		row_identity_available = row_identity_available and not contract.resamples_detector

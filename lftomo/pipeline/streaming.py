@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
 
-from lftomo.pipeline.core import _canonical_pad, Stage
+from lftomo.pipeline.core import _canonical_pad, MultiStepStage, Stage
 from lftomo.util.log import LOG, log
 from lftomo.util.shapes import DataRange, ProjOrder, Theta, X, Y
 from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
@@ -50,6 +51,24 @@ class StreamingSegment:
 	start: int
 	stop: int
 	dataset: TomoDataSet
+	stage_step_start: int | None = None
+	stage_step_stop: int | None = None
+
+	def _stages(self, stages):
+		"""Keep one entry per authored Stage, restricting only the split ends."""
+		members = list(stages[self.start:self.stop])
+		for i, stage in enumerate(members):
+			start = self.stage_step_start if i == 0 else None
+			stop = self.stage_step_stop if i == len(members) - 1 else None
+			if start is not None or stop is not None:
+				members[i] = stage._part(start, stop)
+		return members
+
+	def _record(self):
+		return {key: value for key, value in (
+			("start", self.start), ("stop", self.stop), ("axis", self.axis),
+			("stage_step_start", self.stage_step_start), ("stage_step_stop", self.stage_step_stop),
+		) if value is not None}
 
 	@property
 	def axis(self) -> str:
@@ -121,10 +140,19 @@ def _window_samples(config: WindowConfig, axis: str, selected: TomoWindow) -> in
 	return available if limit is None else min(limit, available)
 
 
+def _operations(stages):
+	"""Yield the authored position, parent and optional operation within it."""
+	for index, stage in enumerate(stages):
+		if isinstance(stage, MultiStepStage) and not stage.contract.no_op:
+			for position in stage._indices:
+				yield index, stage, position, stage._steps[position]
+		else:
+			yield index, stage, None, stage
+
+
 def _dataset_for_axis(
-	stages: Sequence[Stage], scan: Any, config: WindowConfig,
-	metadata: Any, selected: TomoWindow, axis: str,
-	*, whole_direction_preferences: bool = False,
+	operations, scan: Any, config: WindowConfig, metadata: Any, selected: TomoWindow,
+	axis: str, *, whole_direction_preferences: bool = False,
 ) -> TomoDataSet:
 	"""Resolve a segment's requirements into the sole canonical window model."""
 
@@ -135,8 +163,9 @@ def _dataset_for_axis(
 	pad_after = ProjOrder(0, 0, 0)
 	multiple = window_samples < getattr(selected_samples, axis)
 	sensitive = {}
-	for stage in reversed(stages):
-		if not whole_direction_preferences and stage.contract.required_window_axis not in (None, axis):
+	for _, parent, position, stage in reversed(operations):
+		if (not whole_direction_preferences and (position is None or multiple)
+				and stage.contract.required_window_axis not in (None, axis)):
 			raise WindowPlanError(
 				f"{stage.name} requires window axis {stage.contract.required_window_axis}, "
 				f"but the selected direction is {axis}",
@@ -144,7 +173,11 @@ def _dataset_for_axis(
 		if multiple and stage.contract.window_axes and axis not in stage.contract.window_axes:
 			raise WindowPlanError(f"{stage.name} does not support {axis} windows")
 		requirement = replace(stage.contract.required_pad, future_pad=(pad_before, pad_after))
-		stage.contract = replace(stage.contract, required_pad=requirement)
+		contract = replace(stage.contract, required_pad=requirement)
+		if position is None:
+			stage.contract = contract
+		else:
+			parent._steps[position] = replace(stage, contract=contract)
 		# A selected detector interval remains an ROI even when it is not split
 		# in Y. Its phase context must come from real neighboring detector rows.
 		stage_before, stage_after = requirement.resolve(
@@ -194,7 +227,7 @@ def resolve_streaming_plan(
 
 	config = config or WindowConfig()
 	metadata, selected = _source_geometry(stages, scan, source_window)
-	return _dataset_for_axis(stages, scan, config, metadata, selected, config.axis)
+	return _dataset_for_axis(list(_operations(stages)), scan, config, metadata, selected, config.axis)
 
 
 def _stage_axis(stage: Stage, config: WindowConfig) -> str:
@@ -216,11 +249,11 @@ def _stage_axis(stage: Stage, config: WindowConfig) -> str:
 	raise WindowPlanError(f"{stage.name} has no admissible streaming axis")
 
 
-def _validate_boundary(stages: Sequence[Stage], stop: int, selected: TomoWindow) -> None:
+def _validate_boundary(stages: Sequence[Stage], stop: int, selected: TomoWindow, *, inside=False) -> None:
 	"""Reject boundaries whose geometry or published artifacts cannot be replayed."""
 
 	produced = set()
-	for stage in stages[:stop]:
+	for index, stage in enumerate(stages[:stop]):
 		output = stage.output_window(selected)
 		if any(
 			getattr(output, name) != getattr(selected, name)
@@ -230,8 +263,9 @@ def _validate_boundary(stages: Sequence[Stage], stop: int, selected: TomoWindow)
 				f"{stage.name} changes output geometry before a streaming direction "
 				"boundary; transformed intermediate geometry is not supported",
 			)
-		produced.update(stage.contract.produces_artifacts)
-	for stage in stages[stop:]:
+		if not inside or index < stop - 1:
+			produced.update(stage.contract.produces_artifacts)
+	for stage in stages[stop - int(inside):]:
 		needed = produced.intersection(stage.contract.consumes_artifacts)
 		if needed:
 			raise WindowPlanError(
@@ -261,23 +295,24 @@ def resolve_streaming_segments(
 		# Direction preferences must not introduce unnecessary disk boundaries or
 		# reject a pre-existing whole-volume geometry/artifact lifecycle.
 		return (StreamingSegment(0, len(stages), _dataset_for_axis(
-			stages, scan, config, metadata, selected, config.axis,
+			list(_operations(stages)), scan, config, metadata, selected, config.axis,
 			whole_direction_preferences=True,
 		)),)
-	groups = []
-	for index, stage in enumerate(stages):
-		axis = _stage_axis(stage, config)
-		if groups and groups[-1][2] == axis:
-			groups[-1] = (groups[-1][0], index + 1, axis)
-		else:
-			groups.append((index, index + 1, axis))
-	for _start, stop, _axis in groups[:-1]:
-		_validate_boundary(stages, stop, selected)
+	groups = [(axis, list(items)) for axis, items in groupby(
+		_operations(stages), key=lambda item: _stage_axis(item[-1], config),
+	)]
+	for _, operations in groups[:-1]:
+		end, parent, last, _ = operations[-1]
+		inside = last is not None and last + 1 < len(parent._steps)
+		_validate_boundary(stages, end + 1, selected, inside=inside)
 	segments = []
-	for start, stop, axis in reversed(groups):
-		dataset = _dataset_for_axis(
-			stages[start:stop], scan, config, metadata, selected, axis,
-		)
-		segments.append(StreamingSegment(start, stop, dataset))
+	for axis, operations in reversed(groups):
+		start, _, first, _ = operations[0]
+		end, parent, last, _ = operations[-1]
+		stop = end + 1
+		first = first or None
+		limit = last + 1 if last is not None and last + 1 < len(parent._steps) else None
+		dataset = _dataset_for_axis(operations, scan, config, metadata, selected, axis)
+		segments.append(StreamingSegment(start, stop, dataset, first, limit))
 		selected = dataset.full_window().with_pad()
 	return tuple(reversed(segments))
