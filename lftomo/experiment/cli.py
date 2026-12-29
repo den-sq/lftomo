@@ -397,7 +397,7 @@ class PipelineTrialExecutor:
 				return pipeline.run(state)
 			result = run_reconstruction(
 				pipeline_path, self.resolved_scan, state_executor=execute_state,
-				source_window=window.with_pad(["Y"]),
+				source_window=window.with_pad(["Y"]), metadata_root=window_root,
 			)[0]
 			window_artifacts = dict(result.artifacts)
 			raw_previews = window_artifacts.pop("preview_images", {})

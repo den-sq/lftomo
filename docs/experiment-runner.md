@@ -74,8 +74,14 @@ The leaderboard preserves raw metric values and deterministic Pareto rank; it do
 collapse unlike objectives into an arbitrary scalar score.
 
 Screening defaults to `metrics_only`, which removes writer stages and prevents a
-parameter sweep from unexpectedly producing full-volume output. Raising an output guard
-requires an explicit `--override-limits`. GPU experiments also require declared GPU slots
+parameter sweep from unexpectedly producing full-volume output. Screening with
+`metrics_only` or `metrics_and_previews` keeps the run record and operator log beside
+`resolved-recon.yaml` in each trial's `windows/<window-id>/` directory. With
+`configured_writers` or full finalist output, the record and log stay in that
+window's `output/` directory.
+
+Raising an output guard requires an explicit `--override-limits`.
+GPU experiments also require declared GPU slots
 through the library policy; this first runner deliberately does not share mutable stage
 state or partial pipeline prefixes between candidates.
 
