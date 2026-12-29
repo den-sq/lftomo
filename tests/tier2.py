@@ -43,7 +43,7 @@ DATASETS = {
 			"/mnt/z/gpfs/Daphnia_Phase_ALS_B8_Oct_2023/AAA523_110mm_20keV/"
 			"1696573090_1969projs_175000ussection2_projections_tiff"
 		),
-		pixel_size_um=0.365,
+		pixel_size_um=0.5945,
 		producers=("phase_contrast",),
 	),
 	"helical_tiff": Tier2Dataset(
