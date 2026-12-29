@@ -217,6 +217,29 @@ def _lifecycle(
 
 
 @pytest.mark.system
+def test_screening_keeps_run_records_and_logs_in_each_window(tmp_path, monkeypatch):
+	cwd = tmp_path / "cwd"
+	cwd.mkdir()
+	monkeypatch.chdir(cwd)
+	api, executor = _lifecycle(tmp_path, monkeypatch, window_count=2)
+	_, trials = api.runner.prepare()
+	trial = trials[0]
+	result = executor(trial.identity, trial.output_root)
+
+	assert not list(cwd.glob("recon_run*"))
+	assert not list(cwd.glob("imaging_log*"))
+	assert not result.outputs
+	for window_id in trial.identity.fidelity.windows:
+		root = trial.output_root / "windows" / window_id
+		record, = root.glob("recon_run-*.jsonl")
+		assert result.artifacts["windows"][window_id]["run_record"] == str(record)
+		operator_log, = root.glob("imaging_log_*.txt")
+		assert operator_log.stat().st_size > 0
+		assert not (root / "output").exists()
+		assert not (root / "recon_run.yaml").exists()
+
+
+@pytest.mark.system
 def test_real_pipeline_lifecycle_persists_cache_miss_hit_and_retries_old_failures(
 	tmp_path, monkeypatch,
 ):

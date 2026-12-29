@@ -1200,6 +1200,35 @@ def test_normalization_without_any_calibration_source_fails(tmp_path):
 		)
 
 
+@pytest.mark.parametrize("with_output", [False, True])
+def test_metadata_root_is_a_fallback_for_planning_and_execution(tmp_path, with_output):
+	from lftomo.pipeline import WindowConfig
+
+	scan = tmp_path / "scan.yaml"
+	scan.write_text(hdf5_scan(tmp_path).to_yaml())
+	recon = normalization_recon()
+	# Splitting an extent-sensitive filter across rows logs a warning during planning.
+	recon.pipeline.append(StageConfig(kind="phase", algorithm="paganin_filter"))
+	if with_output:
+		recon.output_path = tmp_path / "output"
+	pipeline = tmp_path / "pipeline.yaml"
+	pipeline.write_text(recon.to_yaml())
+
+	result, = run_reconstruction(pipeline, scan, metadata_root="metadata", window_config=WindowConfig(rows=1))
+
+	root = recon.output_path if with_output else tmp_path / "metadata"
+	record, = root.glob("recon_run*.jsonl")
+	assert result.artifacts["run_record"] == record
+	assert result.output_path == recon.output_path
+	operator_log, = root.glob("imaging_log_*.txt")
+	lines = operator_log.read_text()
+	assert "Extent-sensitive" in lines
+	assert "read.hdf5_dxchange" in lines
+	assert not list(tmp_path.glob("imaging_log_*.txt"))
+	if with_output:
+		assert not (tmp_path / "metadata").exists()
+
+
 def test_cli_records_each_run_without_an_output_directory(tmp_path):
 	from lftomo.util.log import log
 

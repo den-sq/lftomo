@@ -112,11 +112,11 @@ class CalibrationResolution:
 		}
 
 
-def _output_metadata_root(output_path: Path | None) -> Path:
-	"""Place run metadata beside volume files or inside output directories."""
+def _output_metadata_root(output_path: Path | None, metadata_root: Path | None = None) -> Path:
+	"""Keep metadata with the output, falling back to the caller's directory or cwd."""
 
 	if output_path is None:
-		return Path.cwd()
+		return metadata_root if metadata_root is not None else Path.cwd()
 	return output_path.parent if output_path.suffix.lower() in {".h5", ".hdf5", ".npy"} else output_path
 
 
@@ -134,10 +134,11 @@ def _preserve_logdir():
 
 
 @contextmanager
-def _record_run(run, output_path: Path | None, initial_artifacts: dict, json_output: Path | None):
+def _record_run(run, output_path: Path | None, initial_artifacts: dict, json_output: Path | None,
+			*, metadata_root: Path | None):
 	"""Append the same durable line to the run record and optional sweep destination."""
 
-	root = _output_metadata_root(output_path)
+	root = _output_metadata_root(output_path, metadata_root)
 	log.set_logdir(root)
 	manifest = root / "recon_run.yaml" if output_path is not None else None
 	if output_path is not None and json_output in (output_path, manifest, root / "bac_qc.json"):
@@ -1455,7 +1456,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 			verify_calibration_hashes: bool = True,
 			window_config: WindowConfig | None = None,
 			source_window: TomoWindow | None = None, whole_selection: bool = False,
-			_log_to_output: bool = False):
+			_log_to_output: bool = False, _metadata_root: Path | None = None):
 	"""Resolve and validate every candidate before execution; return plans and workers."""
 	from lftomo.pipeline.stages.read import _KEPT_ROWS, _retains_rows
 
@@ -1482,7 +1483,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 		# Streaming can warn during planning. A standalone dry run must not
 		# create output directories just to select a log target.
 		if _log_to_output:
-			log.set_logdir(_output_metadata_root(concrete.output_path))
+			log.set_logdir(_output_metadata_root(concrete.output_path, _metadata_root))
 		# Capture the rerunnable candidate before calibration resolution removes
 		# source-selection directives from the executable copy.
 		resolved_document = concrete.model_dump(mode="json")
@@ -1522,7 +1523,7 @@ def plan_run(recon: Recon, scan_path: str | Path | ResolvedScan,
 	retained = 0
 	for run, concrete, resolved_document, run_scan, segments, planning_stages in planned:
 		if _log_to_output:
-			log.set_logdir(_output_metadata_root(concrete.output_path))
+			log.set_logdir(_output_metadata_root(concrete.output_path, _metadata_root))
 		resolution = resolve_calibration(
 			run_scan,
 			concrete,
@@ -1642,21 +1643,28 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 			execution_observer: ExecutionSpanObserver | None = None,
 			window_config: WindowConfig | None = None,
 			source_window: TomoWindow | None = None,
-			json_output: str | Path | None = None) -> list[RunResult]:
-	"""Execute runs, optionally using a canonical window instead of read bounds."""
+			json_output: str | Path | None = None,
+			metadata_root: str | Path | None = None) -> list[RunResult]:
+	"""Execute runs, optionally using a canonical window instead of read bounds.
+
+	Without an output path, metadata_root directs the run record and operator
+	log to a directory without enabling volume writes.
+	"""
 	recon, resolved_pipeline_path = load_recon(pipeline_path)
 	resolved_scan = resolve_scan(scan_path)
 	if output_path is not None:
 		recon.output_path = Path(output_path).resolve()
 	elif recon.output_path is not None and not recon.output_path.is_absolute():
 		recon.output_path = (Path.cwd() / recon.output_path).resolve()
+	if metadata_root is not None:
+		metadata_root = Path(metadata_root).resolve()
 	backend = backend or NumpyBackend()
 	window_config = window_config or WindowConfig()
 	prepared, workers = plan_run(
 		recon, resolved_scan, backend, pipeline_root=resolved_pipeline_path.parent,
 		calibration_bundle=calibration_bundle, verify_calibration_hashes=verify_calibration_hashes,
 		window_config=window_config, source_window=source_window,
-		whole_selection=state_executor is not None, _log_to_output=True,
+		whole_selection=state_executor is not None, _log_to_output=True, _metadata_root=metadata_root,
 	)
 	intermediate_root = PipelineRunContext.resolve_intermediate_root(window_config.intermediate_root)
 	libtomo = collect_libtomo_identity()
@@ -1667,9 +1675,9 @@ def run_reconstruction(pipeline_path: str | Path, scan_path: str | Path | Resolv
 		run, concrete, resolved_document, run_scan, initial_artifacts, stages,
 		segments, buffer_plans,
 	) in prepared:
-		with _record_run(run, concrete.output_path, initial_artifacts, json_output) as (
-			record_path, manifest_path, record,
-		):
+		with _record_run(
+			run, concrete.output_path, initial_artifacts, json_output, metadata_root=metadata_root,
+		) as (record_path, manifest_path, record):
 			# Check each candidate immediately before execution so retained files
 			# from earlier candidates are reflected in the filesystem's free space.
 			boundaries = initial_artifacts.get("intermediate_storage", {}).get("boundaries")

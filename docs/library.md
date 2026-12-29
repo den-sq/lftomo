@@ -61,8 +61,10 @@ gives one per candidate. Each `RunResult` has:
 
 After preflight, each candidate creates `recon_run.jsonl` in the output directory
 or beside a volume file. If that name is taken, or if there is no output path,
-the name includes a unique suffix. Runs without an output path write in the
-working directory. The CLI reports the path on its `run N [key]` line.
+the name includes a unique suffix. For runs without an output path, pass
+`metadata_root=path` to `run_reconstruction()` to choose a directory for the
+record and operator log. It defaults to the working directory. A configured
+output path takes precedence. The CLI reports the path on its `run N [key]` line.
 The operator log (`imaging_log_*.txt`) goes in the same directory as the
 automatic record, including for each candidate in a sweep. The runner selects
 that directory during planning so it can log warnings before execution.
