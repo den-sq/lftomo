@@ -1,8 +1,13 @@
-"""Built-in reconstruction Pipeline stages."""
+"""Built-in reconstruction Stages and registration for external modules."""
+
+from importlib import import_module
 
 from lftomo.config import StageConfig
 from lftomo.evaluation.stage import EvaluationStage
-from lftomo.pipeline.dispatch import DispatchSpec, STAGE_DISPATCH, dispatch_for_stage
+from lftomo.pipeline.core import ProjectionStage, SinogramStage, Stage
+from lftomo.pipeline.dispatch import (
+	DispatchSpec, STAGE_DISPATCH, _PROJECTION_DISPATCH, _SINOGRAM_DISPATCH, dispatch_for_stage,
+)
 
 from .center import EntropyLocalCenterStage, ManualCenterStage, PhaseCorrelationCenterStage, VoCenterStage
 from .filter import BilateralFilterStage, ZingerFilterStage
@@ -131,9 +136,51 @@ def _build_stage_dispatch(registry: dict[str, type]):
 _build_stage_dispatch(STAGE_REGISTRY)
 
 
+def register_stage(key: str, stage_type: type[Stage], dispatch: DispatchSpec | None = None) -> None:
+	"""Register an external Stage once, at module import before loading config.
+
+	The class can supply its own DispatchSpec. Otherwise projection and sinogram
+	bases default to their process kernels and plain Stages need an explicit spec.
+	With projection dispatch a plain Stage receives the full buffer. Its run
+	must limit writes to state.work_indices("Theta") or state.work_index() and
+	derive source positions from state.source_window.with_pad().int_iter("Theta").
+	"""
+	if key in STAGE_REGISTRY:
+		raise ValueError(f"pipeline Stage {key!r} is already registered")
+	if not isinstance(stage_type, type) or not issubclass(stage_type, Stage):
+		raise TypeError(f"pipeline Stage {key!r} requires a Stage subclass")
+	# Attaching dispatch to a built-in or its base would change how the
+	# executor runs existing pipelines, even under a different key.
+	if any(issubclass(STAGE_REGISTRY[name], stage_type) for name in STAGE_DISPATCH):
+		raise ValueError(f"pipeline Stage {key!r} must not change a built-in Stage class")
+	declared = getattr(stage_type, "dispatch", None)
+	if declared is not None:
+		if dispatch is not None and dispatch != declared:
+			raise ValueError(f"pipeline Stage {key!r} conflicts with its class dispatch")
+		dispatch = declared
+	elif dispatch is None:
+		if issubclass(stage_type, ProjectionStage):
+			dispatch = _PROJECTION_DISPATCH
+		elif issubclass(stage_type, SinogramStage):
+			dispatch = _SINOGRAM_DISPATCH
+		else:
+			raise ValueError(f"pipeline Stage {key!r} requires an explicit DispatchSpec")
+	if not isinstance(dispatch, DispatchSpec):
+		raise TypeError(f"pipeline Stage {key!r} requires a DispatchSpec")
+	if declared is None:
+		stage_type.dispatch = dispatch
+	STAGE_REGISTRY[key] = stage_type
+
+
+def _load_stage_modules(modules: tuple[str, ...]) -> None:
+	"""Run explicit registration imports in this interpreter, in command order."""
+	for module in modules:
+		import_module(module)
+
+
 def create_stage(config: StageConfig):
-	"""Create a built-in Stage from its canonical ``kind.algorithm`` key."""
-	key = f"{config.kind}.{config.algorithm}" if config.algorithm else config.kind
+	"""Create a registered Stage from its canonical ``kind.algorithm`` key."""
+	key = config._key
 	try:
 		stage_type = STAGE_REGISTRY[key]
 	except KeyError as error:
@@ -143,7 +190,7 @@ def create_stage(config: StageConfig):
 	stage = from_config(config) if from_config is not None else stage_type(**config.params)
 	stage.occurrence_id = config.id
 	if not isinstance(getattr(stage, "dispatch", None), DispatchSpec):
-		stage.dispatch = STAGE_DISPATCH[key]
+		stage.dispatch = STAGE_DISPATCH[key] if key in STAGE_DISPATCH else stage_type.dispatch
 	return stage
 
 
@@ -204,4 +251,5 @@ __all__ = [
 	"WeightedNormalizeStage",
 	"ZingerFilterStage",
 	"create_stage",
+	"register_stage",
 ]

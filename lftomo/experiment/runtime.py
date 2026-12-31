@@ -107,12 +107,12 @@ def _possible_stage_keys(config: ExperimentConfig) -> dict[str, set[str]]:
 		if included_ids is not None and stage.id not in included_ids:
 			continue
 		stage_id = stage.id or f"stage-{index}"
-		algorithms = [] if stage.algorithm is None else [stage.algorithm]
-		if stage.sweep is not None and stage.sweep.kind == "cases":
-			algorithms.extend(case.algorithm for case in stage.sweep.cases)
-		for algorithm in algorithms:
-			key = f"{stage.kind}.{algorithm}"
-			keys.setdefault(key, set()).add(stage_id)
+		cases = stage.sweep is not None and stage.sweep.kind == "cases"
+		if stage.algorithm is not None or not cases:
+			keys.setdefault(stage._key, set()).add(stage_id)
+		if cases:
+			for case in stage.sweep.cases:
+				keys.setdefault(f"{stage.kind}.{case.algorithm}", set()).add(stage_id)
 	return keys
 
 

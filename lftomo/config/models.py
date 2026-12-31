@@ -419,6 +419,10 @@ class StageConfig(ConfigModel):
 	params: dict[str, Any] = Field(default_factory=dict, description="Stage-specific parameters.")
 	sweep: SweepConfig | None = Field(default=None, description="Optional sweep applied at this stage.")
 
+	@property
+	def _key(self) -> str:
+		return f"{self.kind}.{self.algorithm}" if self.algorithm else self.kind
+
 	@model_validator(mode="after")
 	def _validate_declared_params(self):
 		if not self.params:
@@ -428,7 +432,7 @@ class StageConfig(ConfigModel):
 		# stays unchanged for sweep expansion and prefix-cache identity.
 		from lftomo.pipeline.stages import STAGE_REGISTRY
 
-		key = f"{self.kind}.{self.algorithm}" if self.algorithm else self.kind
+		key = self._key
 		stage_type = STAGE_REGISTRY.get(key)
 		if stage_type is None:
 			return self

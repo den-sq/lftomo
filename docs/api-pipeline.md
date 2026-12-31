@@ -326,9 +326,10 @@ allocation behavior.
 ## Run-scoped dispatch
 
 `PipelineRunContext` owns one persistent process pool as well as the storage
-manager. `STAGE_DISPATCH` classifies every `STAGE_REGISTRY` entry, and the
-registry-completeness test makes a new Stage fail until it is assigned process,
-thread, serial, or engine dispatch (or a documented exemption). Projection,
+manager. `STAGE_DISPATCH` classifies every built-in `STAGE_REGISTRY` entry,
+and the registry-completeness test checks those assignments. For an
+[out-of-tree Stage](adding-a-stage.md#out-of-tree-stages), `register_stage`
+resolves the class's `DispatchSpec` before publishing the key. Projection,
 bounded-sinogram, affine-fill, and multimaterial workers receive full reopenable
 `ManagedBuffer` handles, the held source window, and an assigned `DataRange`.
 Projection kernels mutate only their

@@ -41,6 +41,10 @@ waits for in-flight executors to reach checkpoints between windows and Stages. I
 each affected attempt as explicitly resumable, flushes events, and returns structured
 `CancellationDetails`. Compatible successes remain reusable.
 
+Trial identity excludes external Stage code, so after editing an
+[out-of-tree Stage](adding-a-stage.md#out-of-tree-stages), use `rerun` to
+recompute completed trials that `resume` could reuse.
+
 Fidelity timeouts are enforced independently at each spawned candidate-process boundary,
 including non-cooperative native work. The deadline ends at confirmed process exit;
 durable coordinator finalization is infrastructure work. Timeout emits a structured
@@ -63,3 +67,8 @@ environment identities, and execution, output, path, and cache policies. It does
 contain secret values. When preview blinding is active, only a short key fingerprint is
 recorded so a caller can verify an externally supplied key. Original YAML files and the
 original interactive session are not required for compatible resume or rerun.
+
+For [out-of-tree Stages](adding-a-stage.md#out-of-tree-stages), the pipeline
+executor records the ordered `--stage-module` names. Only use `from_replay()`
+on trusted roots. It imports those modules in the coordinator and spawned
+trials. Reading a `ReplayBundle` for inspection does not import them.

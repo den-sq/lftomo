@@ -11,12 +11,13 @@ from typing import Any
 
 import click
 import numpy as np
+from pydantic import TypeAdapter
 
-from lftomo.config import CALIBRATION_RESOLUTION_FIELDS, Recon
+from lftomo.config import CALIBRATION_RESOLUTION_FIELDS, Recon, StageConfig
 from lftomo.pipeline import Pipeline
-from lftomo.pipeline.stages import create_stage, dispatch_for_stage
+from lftomo.pipeline.stages import _load_stage_modules, create_stage, dispatch_for_stage
 from lftomo.review import CandidateReport, ExperimentCandidateResolver
-from lftomo.runner import ResolvedScan, plan_run, resolve_scan, run_reconstruction
+from lftomo.runner import ResolvedScan, _stage_module_option, plan_run, resolve_scan, run_reconstruction
 from lftomo.util.window import TomoWindow
 
 from .models import (
@@ -145,7 +146,10 @@ class PipelineTrialExecutor:
 		config: ExperimentConfig,
 		scan_path: str | Path | ResolvedScan,
 		prefix_cache_policy: PrefixCachePolicy | None = None,
+		*,
+		stage_modules: tuple[str, ...] = (),
 	):
+		self._stage_modules = stage_modules
 		self.config = config
 		self.resolved_scan = resolve_scan(scan_path)
 		self.prefix_cache_policy = prefix_cache_policy or PrefixCachePolicy()
@@ -176,6 +180,7 @@ class PipelineTrialExecutor:
 
 		return {
 			"kind": "pipeline",
+			"stage_modules": list(self._stage_modules),
 			"scan": self.resolved_scan.scan.model_dump(mode="json"),
 			"prefix_cache_policy": self.prefix_cache_policy.model_dump(mode="json"),
 		}
@@ -190,7 +195,14 @@ class PipelineTrialExecutor:
 		policy = PrefixCachePolicy.model_validate(
 			document.get("prefix_cache_policy", {}),
 		)
-		return cls(config, scan_path, policy)
+		modules = TypeAdapter(tuple[str, ...]).validate_python(document.get("stage_modules", ()))
+		if modules:
+			_load_stage_modules(modules)
+			# ReplayBundle can be inspected without importing external code. Check
+			# supplied parameters now that the Stage models are available.
+			for stage in config.candidate_space.pipeline:
+				StageConfig.model_validate(stage)
+		return cls(config, scan_path, policy, stage_modules=modules)
 
 	def _window_recon(self, identity, window_id: str, window: TomoWindow, output_root: Path) -> Recon:
 		recon = identity.resolved_recon.model_copy(deep=True)
@@ -339,6 +351,9 @@ class PipelineTrialExecutor:
 		)
 
 	def __call__(self, identity, output_root: Path) -> TrialExecution:
+		# Spawned trials start with a fresh registry. Import inside the trial
+		# so failures are recorded by the existing trial exception boundary.
+		_load_stage_modules(self._stage_modules)
 		output_root.mkdir(parents=True, exist_ok=True)
 		window_metrics: dict[str, dict[str, Any]] = {}
 		metric_ids = {reference.metric: reference.id for reference in self.config.metrics}
@@ -495,6 +510,7 @@ def _runner(
 	prefix_cache_max_entries: int,
 	prefix_cache_on_error: str,
 	prefix_cache_verify_fraction: float,
+	stage_modules: tuple[str, ...],
 ) -> IndependentExperimentRunner:
 	config = load_experiment_config(experiment_path)
 	try:
@@ -531,7 +547,7 @@ def _runner(
 		),
 	)
 	resolved_scan = resolve_scan(scan_path)
-	executor = PipelineTrialExecutor(config, resolved_scan, cache_policy)
+	executor = PipelineTrialExecutor(config, resolved_scan, cache_policy, stage_modules=stage_modules)
 	return IndependentExperimentRunner(
 		config,
 		build_experiment_inputs(resolved_scan, environment=runtime_report.environment),
@@ -553,6 +569,7 @@ def main() -> None:
 
 
 @main.command("validate")
+@_stage_module_option()
 @click.argument("experiment_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--json-output", is_flag=True)
 def validate_command(experiment_path: Path, json_output: bool) -> None:
@@ -561,11 +578,12 @@ def validate_command(experiment_path: Path, json_output: bool) -> None:
 	result = validate_experiment(experiment_path)
 	payload = result.model_dump(mode="json")
 	click.echo(json.dumps(payload, sort_keys=True) if json_output else (
-		f"valid experiment {config.experiment_id}"
+		f"valid experiment {result.experiment_id}"
 	))
 
 
 def _shared_options(function):
+	function = _stage_module_option(expose_value=True)(function)
 	function = click.option(
 		"--prefix-cache-verify-fraction",
 		type=click.FloatRange(min=0, max=1),
@@ -622,6 +640,7 @@ def dry_run_command(
 	prefix_cache_max_entries: int,
 	prefix_cache_on_error: str,
 	prefix_cache_verify_fraction: float,
+	stage_modules: tuple[str, ...],
 ) -> None:
 	"""Resolve and validate candidates without data execution."""
 
@@ -636,6 +655,7 @@ def dry_run_command(
 		prefix_cache_max_entries=prefix_cache_max_entries,
 		prefix_cache_on_error=prefix_cache_on_error,
 		prefix_cache_verify_fraction=prefix_cache_verify_fraction,
+		stage_modules=stage_modules,
 	)
 	payload = ExperimentLifecycle(runner).preflight().model_dump(mode="json")
 	click.echo(json.dumps(payload, sort_keys=True, indent=2))
@@ -657,6 +677,7 @@ def run_command(
 	prefix_cache_max_entries: int,
 	prefix_cache_on_error: str,
 	prefix_cache_verify_fraction: float,
+	stage_modules: tuple[str, ...],
 ) -> None:
 	"""Execute independent candidates and emit deterministic results."""
 
@@ -671,6 +692,7 @@ def run_command(
 		prefix_cache_max_entries=prefix_cache_max_entries,
 		prefix_cache_on_error=prefix_cache_on_error,
 		prefix_cache_verify_fraction=prefix_cache_verify_fraction,
+		stage_modules=stage_modules,
 	)
 	summary = ExperimentLifecycle(runner).run()
 	click.echo(json.dumps(summary.model_dump(mode="json"), sort_keys=True, indent=2))
@@ -828,6 +850,7 @@ def candidates_command(root: Path, json_output: bool) -> None:
 
 
 @main.command("tier2-plan")
+@_stage_module_option()
 @click.argument("experiment_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("scan_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option(
@@ -935,6 +958,7 @@ def resume_command(
 	prefix_cache_max_entries: int,
 	prefix_cache_on_error: str,
 	prefix_cache_verify_fraction: float,
+	stage_modules: tuple[str, ...],
 ) -> None:
 	"""Reuse compatible successes and explicitly retry selected terminal states."""
 
@@ -949,6 +973,7 @@ def resume_command(
 		prefix_cache_max_entries=prefix_cache_max_entries,
 		prefix_cache_on_error=prefix_cache_on_error,
 		prefix_cache_verify_fraction=prefix_cache_verify_fraction,
+		stage_modules=stage_modules,
 	)
 	resume_policy = _resume_policy(
 			mismatch=mismatch,
@@ -990,6 +1015,7 @@ def rerun_command(
 	prefix_cache_max_entries: int,
 	prefix_cache_on_error: str,
 	prefix_cache_verify_fraction: float,
+	stage_modules: tuple[str, ...],
 ) -> None:
 	"""Force a new attempt, optionally limited to one or more resolved trial IDs."""
 
@@ -1004,6 +1030,7 @@ def rerun_command(
 		prefix_cache_max_entries=prefix_cache_max_entries,
 		prefix_cache_on_error=prefix_cache_on_error,
 		prefix_cache_verify_fraction=prefix_cache_verify_fraction,
+		stage_modules=stage_modules,
 	)
 	resume_policy = _resume_policy(
 			mismatch=mismatch,

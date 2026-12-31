@@ -1,7 +1,12 @@
 """Full-environment regression for prefix-cache/lifecycle adapter integration."""
 
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import time
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -30,6 +35,7 @@ from lftomo.experiment import (
 from lftomo.experiment.cli import PipelineTrialExecutor
 from lftomo.experiment.runner import ExperimentInputs
 from lftomo.experiment.events import current_execution_context
+from lftomo.pipeline.stages import STAGE_REGISTRY
 from lftomo.util.window import TomoWindow
 
 
@@ -214,6 +220,40 @@ def _lifecycle(
 		identity_validator=executor.validate_identity,
 	)
 	return ExperimentLifecycle(runner), executor
+
+
+@pytest.mark.system
+@patch.dict(STAGE_REGISTRY)
+def test_external_stage_runs_in_spawned_trial_and_replay(tmp_path, monkeypatch):
+	api, executor = _lifecycle(tmp_path, monkeypatch)
+	(tmp_path / "external_log.py").write_text("""
+from lftomo.pipeline.stages import NegativeLogStage, register_stage
+
+class ExternalLog(NegativeLogStage):
+    name = "example.log"
+
+register_stage(ExternalLog.name, ExternalLog)
+""", encoding="utf-8")
+	config = executor.config
+	log = config.candidate_space.pipeline[2]
+	log.kind, log.algorithm, log.sweep = "example", "log", None
+	config.candidate_space.process_workers = 2
+	path = tmp_path / "experiment.yaml"
+	path.write_text(config.to_yaml(), encoding="utf-8")
+	monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[2]), prepend=os.pathsep)
+	subprocess.run([
+		sys.executable, "-m", "lftomo.experiment.cli", "run", str(path), str(executor.scan_path),
+		"--root", str(api.root), "--stage-module", "external_log",
+	], check=True)
+	original = json.loads((api.root / "experiment-results.json").read_text())["leaderboard"][0]
+	assert original["status"] == "succeeded", original["failure"]
+	monkeypatch.syspath_prepend(str(tmp_path))
+	try:
+		replayed = ExperimentLifecycle.from_replay(api.root).rerun()
+	finally:
+		sys.modules.pop("external_log", None)
+	assert replayed.leaderboard[0].status == "succeeded"
+	assert replayed.leaderboard[0].metrics == original["metrics"]
 
 
 @pytest.mark.system

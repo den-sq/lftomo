@@ -128,7 +128,10 @@ class ExperimentLifecycle:
 			[ExperimentConfig, Path, dict[str, JsonValue]], Any
 		] | None = None,
 	) -> "ExperimentLifecycle":
-		"""Rebuild an invocation without the original config files or session."""
+		"""Rebuild a trusted invocation without its original config files or session.
+
+		The pipeline adapter imports the Stage modules named by the replay bundle.
+		"""
 
 		root = Path(root)
 		bundle = ReplayBundle.model_validate_json(

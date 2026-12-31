@@ -3,6 +3,7 @@
 from dataclasses import replace
 from operator import add
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -12,7 +13,7 @@ from lftomo.pipeline import (
 	StageParams, StageStep, StepReduction, WindowConfig, resolve_streaming_segments,
 )
 from lftomo.pipeline.domains import PRESERVE
-from lftomo.pipeline.stages import GridrecStage, STAGE_REGISTRY
+from lftomo.pipeline.stages import GridrecStage, STAGE_REGISTRY, register_stage
 from lftomo.runner import _read_run_record, load_recon, plan_run, run_reconstruction
 from lftomo.util.shapes import ProjOrder, ReconOrder, Y
 from tests.fixtures.tier1 import projection_stack
@@ -144,8 +145,9 @@ def test_segments_keep_authored_positions():
 	]
 
 
+@patch.dict(STAGE_REGISTRY)
 def _run_both(tmp_path, directional_scan, monkeypatch, stage):
-	monkeypatch.setitem(STAGE_REGISTRY, stage.name, stage)
+	register_stage(stage.name, stage)
 	path = tmp_path / "pipeline.yaml"
 	write_yaml(path, {"process_workers": 2, "pipeline": [
 		{"kind": "read", "algorithm": "hdf5_dxchange", "params": {

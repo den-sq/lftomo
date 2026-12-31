@@ -10,8 +10,8 @@ are visible.
 
 `SinogramStage` and `ProjectionStage` iterate the rows or projections assigned
 to the current invocation. Use plain `Stage` for orchestration or a whole-array
-operation that is not process-dispatched. Dispatch remains a separate
-declaration in `lftomo/pipeline/dispatch.py`:
+operation that is not process-dispatched. For [out-of-tree Stages](#out-of-tree-stages),
+use `register_stage`. Built-in dispatch is declared in `lftomo/pipeline/dispatch.py`.
 
 | Work | Stage pattern | Dispatch group | Existing example |
 | --- | --- | --- | --- |
@@ -83,6 +83,37 @@ once before the loop and index it with each assigned ordinal. A loop over the wh
 serial tests, where the assignment is the whole buffer, but under process dispatch
 it repeats the whole buffer in every worker.
 
+### What a kernel can read from `state`
+
+| Field | What it gives you |
+| --- | --- |
+| `state.scan` | [Scan metadata](api/config.md#lftomo.config.models.Scan), including `energy_keV`, effective sample pitch `pixel_size_um`, propagation distance `ssd_cm` (when known), `projections`, `helical` and `metadata`. |
+| `state.dataset` | The source's `physical_shape` and `dtype`, plus `angles` in radians and `acquisition_indices` for each recorded projection. |
+| `state.source_window` | The held [window](window-model.md) in source coordinates, including the sampling stride and padding information. |
+| `state.recon` | The resolved run configuration. Read this Stage's validated parameters from `self.params`. |
+| `state.domain` / `state.layout` | What the values represent (such as attenuation) and how the working buffer's axes are ordered (such as `ProjOrder`). |
+| `state.artifacts` | Named results from earlier Stages and the [managed buffers](#managed-buffers-and-artifacts) available to this invocation. |
+
+Each `run_sinogram` call is assigned exactly one detector row (`Y`).
+The state retains the full working buffer. In the `(Theta, X)` sinogram
+passed to the kernel, each array row corresponds to one projection.
+
+```python
+def run_sinogram(self, sinogram, state):
+    # One angle in radians per projection in this sinogram.
+    angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
+
+    # Map the assigned buffer position to the source detector row.
+    (ordinal,) = state.work_indices("Y")
+    row = state.source_window.with_pad().int_iter("Y")[ordinal]
+```
+
+For example, with `y_start: 5`, `y_stop: 15`, `theta_start: 10` and
+`theta_stop: 100` at unit stride without padding, ordinals 0–9 map to
+detector rows 5–14. Each call gets the 90 angles for projections 10–99.
+
+### Managed buffers and artifacts
+
 For reusable work in a bounded segment or composite Stage, override
 `Stage.bounded_work_requests(input_spec)` and return `BoundedWorkRequest`
 values. Each request names its temporary artifact key and allocation role,
@@ -142,6 +173,8 @@ override in `reuse_from`, `alias_input` and `retire_input_as`. Set
 `alias_retained` to the key of the artifact carrying the previous window's
 buffer when the output needs its contents. The parallel fill path calls the
 Stage's `_fill_output` with the allocated buffer.
+
+### Layout, domain and parameters
 
 Declare layouts and numerical domains separately: `ProjOrder` and `SinoOrder`
 describe memory axes; `RAW`, `TRANSMISSION`, `ATTENUATION`, and `RECON` describe
@@ -295,7 +328,7 @@ and a prefix of the last, with an exclusive stop. Each boundary reports
 context. In window timings, `step` identifies the Stage, `stage_step` names
 the operation and `stage_step_index` gives its zero-based position.
 
-## Register it and configure it
+## Register a built-in Stage
 
 Make both edits before importing the Stage registry; registry/dispatch
 completeness is checked at import time.
@@ -305,7 +338,7 @@ completeness is checked at import time.
    `"example.sino_scale": SinogramScaleStage` to `STAGE_REGISTRY`, and add
    `"SinogramScaleStage"` to `__all__`.
 2. In `lftomo/pipeline/dispatch.py`, add `"example.sino_scale"` to
-   `_BOUNDED_PROCESS`. Each registry key belongs to exactly one dispatch group.
+   `_BOUNDED_PROCESS`. Each built-in key belongs to exactly one dispatch group.
    For a built-in multi-step Stage, add its key to `_COMPOSITE_PROCESS` with
    `_MULTI_STEP_DISPATCH` as the value. The base uses the same classification
    for extension Stages.
@@ -323,6 +356,67 @@ and dispatch metadata.
   params:
     gain: 2.0
 ```
+
+## Out-of-tree Stages
+
+For an external Stage, put the [row kernel example](#implement-the-row-kernel)
+in an importable `my_stages.py` outside `lftomo`. Skip the two built-in edits.
+At the end of that module add
+
+```python
+from lftomo.pipeline.stages import register_stage
+
+register_stage(SinogramScaleStage.name, SinogramScaleStage)
+```
+
+Use the same YAML entry above. Install the module or put its directory on
+`PYTHONPATH` for the coordinator and workers. In Python, import it before
+loading the configuration. Guard the run so a spawned process can safely
+import the script.
+
+```python
+import my_stages
+from lftomo.runner import run_reconstruction
+
+if __name__ == "__main__":
+    run_reconstruction("pipeline.yaml", "scan.yaml")
+```
+
+From the command line, name each trusted registration module explicitly.
+Repeat the option for multiple modules and on subsequent CLI invocations,
+including `resume` and `rerun`.
+
+```console
+lftomo-run pipeline.yaml scan.yaml --stage-module my_stages
+lftomo-experiment run experiment.yaml scan.yaml --root results --stage-module my_stages
+```
+
+Imports run before parameter validation. Use a unique key and keep the class
+at module scope. Duplicate keys raise an error. To adapt a built-in, register
+a subclass. A class-level `DispatchSpec`
+is honored, including the one on `MultiStepStage`. Otherwise `SinogramStage`
+and `ProjectionStage` default to the bounded row and projection kernels.
+A plain `Stage` must declare dispatch on the class or pass `dispatch=` to
+`register_stage`. Import `DispatchKind` and `DispatchSpec` from `lftomo.pipeline`.
+For example, `DispatchSpec(DispatchKind.PROCESS,
+"run_projection_kernel", per_projection=True)` gives every worker the full
+buffer. Use `state.work_indices("Theta")` or `state.work_index()` and the
+source mapping [described above](#implement-the-row-kernel). Test a single
+assigned projection and check that its neighbors stay unchanged.
+
+Implement the base's kernel and declare the contract your operation needs.
+Define `Params` for any parameters. Override `contract_for` only for facts
+that vary with those parameters. Declare `output_request`, `artifact_requests`
+and `bounded_work_requests` only for output handoffs, persistent buffers and
+segment work respectively. Multi-step reductions and CUDA span participation
+are optional and follow the same rules as for built-ins.
+
+Spawned experiment trials import the requested modules. Only replay trusted
+result roots, since `ExperimentLifecycle.from_replay()` imports the modules
+recorded in the bundle. Experiment prefix caching stops before an external
+Stage even if it declares `cacheable_prefix=True`. The code identity covers
+lftomo alone. After editing a module, start a fresh process and use `rerun`
+to recompute completed trials.
 
 ## Add the minimum test
 
