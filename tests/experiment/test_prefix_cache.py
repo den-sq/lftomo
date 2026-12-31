@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import threading
 import time
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -33,6 +34,7 @@ from lftomo.util.converter import CONVERTER
 from lftomo.pipeline import Pipeline, PipelineRunContext, Stage, StageContract
 from lftomo.pipeline.core import ArtifactRequest, BufferSpec, PadRequirement, run_artifact
 from lftomo.pipeline.domains import DataDomain, PRESERVE
+from lftomo.pipeline.stages import STAGE_REGISTRY, NegativeLogStage, create_stage, register_stage
 from lftomo.pipeline.stages.phase import BacPadRequirement, PaganinPadRequirement
 from lftomo.storage import FileBackedNPArray, LocalArray, ManagedBuffer, buffer_view
 from lftomo.util.shapes import ProjOrder, X, Y
@@ -347,6 +349,34 @@ def test_prefix_planning_is_deterministic_visible_and_fail_closed(tmp_path):
 	assert PrefixCachePolicy().verify_fraction == pytest.approx(0.05)
 	assert all(item.action == "independent" for item in disabled.decisions)
 	assert "disabled" in disabled.decisions[0].reason
+
+
+@patch.dict(STAGE_REGISTRY)
+def test_extension_cannot_reuse_a_snapshot_covering_its_unidentified_code(tmp_path):
+	class ExternalLog(NegativeLogStage):
+		name = "test.log"
+
+	register_stage(ExternalLog.name, ExternalLog)
+	values = np.full((8, 3, 16), 0.5, np.float32)
+	configs = (config("source", "array"), config("log", "log"))
+	stages = (SourceStage(values), create_stage(configs[1]))
+	assert stages[1].contract.cacheable_prefix
+	policy = enabled_policy(tmp_path)
+	candidates = [
+		PrefixPlanningCandidate(name, configs, stages, {"dataset": "same"})
+		for name in ("left", "right")
+	]
+	plan = plan_common_prefixes(candidates, policy)
+	assert all(item.stage_ids == ("source",) for item in plan.decisions)
+	assert "external stage log" in plan.decisions[0].reason
+
+	# Even a decision made before the extension was registered must bypass.
+	stale = plan.decisions[0].model_copy(update={"stage_count": 2})
+	result, event = PrefixCachingPipelineExecutor(policy).execute(
+		stale, state(configs, values), stages, configs, runtime_identity={"dataset": "same"},
+	)
+	assert event.status == "bypass"
+	np.testing.assert_allclose(result.working_array, -np.log(values))
 
 
 def test_fingerprints_retain_type_identity_and_accept_canonical_geometry():

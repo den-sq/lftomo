@@ -67,6 +67,8 @@ _PROJECTION_PROCESS = {
 _BOUNDED_PROCESS = {
 	"stripe.fw", "stripe.vo_dead", "stripe.vo_family", "stripe.vo_large", "stripe.vo_sort",
 }
+_PROJECTION_DISPATCH = _dispatch(DispatchKind.PROCESS, "run_projection_kernel", per_projection=True)
+_SINOGRAM_DISPATCH = _dispatch(DispatchKind.PROCESS, "run_sinogram_chain_kernel")
 _OUT_OF_PLACE_PROCESS = {
 	"geometry.affine_skew_movement", "geometry.helical_pitch",
 	"helical_correct.index_remap", "layout.convert",
@@ -110,11 +112,9 @@ def _build_stage_dispatch() -> dict[str, DispatchSpec]:
 		seen |= group
 	result = {}
 	for key in _PROJECTION_PROCESS:
-		result[key] = _dispatch(
-			DispatchKind.PROCESS, "run_projection_kernel", per_projection=True,
-		)
+		result[key] = _PROJECTION_DISPATCH
 	for key in _BOUNDED_PROCESS:
-		result[key] = _dispatch(DispatchKind.PROCESS, "run_sinogram_chain_kernel")
+		result[key] = _SINOGRAM_DISPATCH
 	for key in _OUT_OF_PLACE_PROCESS:
 		result[key] = _dispatch(
 			DispatchKind.PROCESS,

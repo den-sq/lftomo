@@ -39,6 +39,10 @@ evaluation, GPU, forking, externally stateful, nondeterministic, or otherwise
 insufficiently contracted Stage. A parameter, algorithm, order, layout/domain contract,
 resource contract, or stable Stage occurrence change ends the shared prefix.
 
+Planning and runtime reuse both stop before an [out-of-tree Stage](adding-a-stage.md#out-of-tree-stages),
+even when it inherits a cacheable contract. The code identity covers lftomo
+alone, so editing an external module could otherwise leave its snapshot valid.
+
 Runtime cache identity additionally includes:
 
 - dataset content and acquisition identity;

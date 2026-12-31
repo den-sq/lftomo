@@ -484,5 +484,8 @@ def test_experiment_cli_exposes_validate_dry_run_and_run(tmp_path):
 	validate_result = cli.invoke(main, ["validate", str(config_path), "--json-output"])
 	assert validate_result.exit_code == 0
 	payload = json.loads(validate_result.output)
+	human = cli.invoke(main, ["validate", str(config_path)])
+	assert human.exit_code == 0
+	assert human.output.strip() == f"valid experiment {payload['experiment_id']}"
 	assert payload["valid"] is True
 	assert payload["sampler"]["name"] == "exhaustive"

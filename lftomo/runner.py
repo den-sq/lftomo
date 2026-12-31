@@ -54,7 +54,7 @@ from lftomo.pipeline import (
 	resolve_streaming_plan,
 	validate_pipeline,
 )
-from lftomo.pipeline.stages import create_stage
+from lftomo.pipeline.stages import _load_stage_modules, create_stage
 from lftomo.pipeline.domains import DataDomain
 from lftomo.pipeline.core import (
 	_StageInput, _buffer_index, _log_time, _within, MultiStepStage, allocate_output,
@@ -1817,7 +1817,22 @@ def _json_value(value: Any) -> Any:
 	return value
 
 
+def _stage_module_option(*, expose_value=False):
+	def load(ctx, param, modules):
+		try:
+			_load_stage_modules(modules)
+		except (ImportError, TypeError, ValueError) as error:
+			raise click.BadParameter(str(error)) from error
+		return modules
+
+	return click.option(
+		"--stage-module", "stage_modules", multiple=True, callback=load, expose_value=expose_value,
+		help="Import a trusted Python module that registers Stages before config validation. Repeatable.",
+	)
+
+
 @click.command()
+@_stage_module_option()
 @click.argument("pipeline_path", type=click.Path(path_type=Path))
 @click.argument("scan_path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--output", "output_path", type=click.Path(path_type=Path), help="Override Recon.output_path.")

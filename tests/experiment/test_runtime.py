@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -23,8 +24,8 @@ from lftomo.experiment.runner import (
 )
 from tests.experiment.process_helpers import AlphaExecutor
 from lftomo.experiment.store import PersistedExperimentRunner
-from lftomo.pipeline import RuntimeRequirement, Stage, StageContract
-from lftomo.pipeline.stages import STAGE_REGISTRY
+from lftomo.pipeline import DispatchKind, DispatchSpec, RuntimeRequirement, Stage, StageContract
+from lftomo.pipeline.stages import STAGE_REGISTRY, register_stage
 
 from lftomo.util.shapes import ProjOrder
 from lftomo.util.window import TomoWindow
@@ -162,7 +163,9 @@ def test_numpy_2_with_fixed_or_newer_tomopy_is_accepted(tomopy_version):
 	assert report.diagnostics == ()
 
 
-def test_stage_owned_requirements_are_discovered_without_a_runtime_key_table(monkeypatch):
+@pytest.mark.parametrize("algorithm", ["external", None])
+@patch.dict(STAGE_REGISTRY)
+def test_stage_owned_requirements_are_discovered_without_a_runtime_key_table(algorithm):
 	class ExternalStage(Stage):
 		contract = StageContract(runtime_requirements=(RuntimeRequirement(
 			capability="external",
@@ -174,9 +177,10 @@ def test_stage_owned_requirements_are_discovered_without_a_runtime_key_table(mon
 		def run(self, state):
 			return state
 
-	monkeypatch.setitem(STAGE_REGISTRY, "phase.external", ExternalStage)
+	key = "phase.external" if algorithm else "phase"
+	register_stage(key, ExternalStage, DispatchSpec(DispatchKind.SERIAL, "stage.run"))
 	report = check_runtime_compatibility(
-		config(kind="phase", algorithm="external"),
+		config(kind="phase", algorithm=algorithm),
 		package_versions={
 			"numpy": "1.26.4", "scipy": "1.13.0", "pydantic": "2.11.0",
 			"external-package": None,

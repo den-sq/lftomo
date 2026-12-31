@@ -63,3 +63,8 @@ environment identities, and execution, output, path, and cache policies. It does
 contain secret values. When preview blinding is active, only a short key fingerprint is
 recorded so a caller can verify an externally supplied key. Original YAML files and the
 original interactive session are not required for compatible resume or rerun.
+
+For [out-of-tree Stages](adding-a-stage.md#out-of-tree-stages), the pipeline
+executor records the ordered `--stage-module` names. Only use `from_replay()`
+on trusted roots. It imports those modules in the coordinator and spawned
+trials. Reading a `ReplayBundle` for inspection does not import them.

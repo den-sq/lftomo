@@ -401,13 +401,20 @@ def _stage_id(config: StageConfig, index: int) -> str:
 	return config.id or f"{config.kind}.{config.algorithm or 'default'}[{index}]"
 
 
-def _cacheable(stage: Stage) -> bool:
+def _cache_barrier(config: StageConfig, stage: Stage, index: int) -> str | None:
+	"""Explain the first unsafe Stage to the planner and guard runtime reuse."""
+	from lftomo.pipeline.stages import STAGE_DISPATCH, STAGE_REGISTRY
+
+	# CodeIdentity covers lftomo only. Only built-in keys have table entries.
+	key = config._key
+	if key in STAGE_REGISTRY and key not in STAGE_DISPATCH:
+		return f"external stage {_stage_id(config, index)} (code identity covers lftomo only)"
 	contract = stage.contract
-	return (
-		contract.cacheable_prefix
-		and not contract.forks_pipeline
-		and not contract.resources.requires_gpu
-	)
+	if not contract.cacheable_prefix or contract.forks_pipeline or contract.resources.requires_gpu:
+		if index == 0:
+			return f"stage {_stage_id(config, index)} is not explicitly prefix-cacheable"
+		return f"insufficiently contracted stage {_stage_id(config, index)}"
+	return None
 
 
 def plan_common_prefixes(
@@ -417,31 +424,28 @@ def plan_common_prefixes(
 	"""Find each candidate's longest safe prefix shared with another candidate."""
 
 	ordered = sorted(candidates, key=lambda item: item.candidate_id)
-	signatures = [
-		[_stage_identity(config, stage) for config, stage in zip(item.configs, item.stages)]
-		for item in ordered
-	]
+	signatures, barriers = [], []
+	for item in ordered:
+		prefix = []
+		barrier = None
+		for index, (config, stage) in enumerate(zip(item.configs, item.stages)):
+			barrier = _cache_barrier(config, stage, index)
+			if barrier is not None:
+				break
+			prefix.append(_stage_identity(config, stage))
+		signatures.append(prefix)
+		barriers.append(barrier)
 	share_identities = [_fingerprint(item.share_identity) for item in ordered]
 	decisions = []
 	unique_estimates: dict[str, int | None] = {}
 	for index, candidate in enumerate(ordered):
-		safe_limit = 0
-		for stage in candidate.stages:
-			if not _cacheable(stage):
-				break
-			safe_limit += 1
 		best = 0
-		for other_index, other in enumerate(ordered):
+		for other_index, other in enumerate(signatures):
 			if index == other_index or share_identities[index] != share_identities[other_index]:
 				continue
-			other_safe = 0
-			for stage in other.stages:
-				if not _cacheable(stage):
-					break
-				other_safe += 1
 			common = 0
-			for left, right in zip(signatures[index], signatures[other_index]):
-				if common >= min(safe_limit, other_safe) or left != right:
+			for left, right in zip(signatures[index], other):
+				if left != right:
 					break
 				common += 1
 			best = max(best, common)
@@ -451,14 +455,9 @@ def plan_common_prefixes(
 		prefix_id = None if best == 0 else _hash_document({"stages": signatures[index][:best]})
 		requires_copy = any(stage.contract.mutates_input for stage in candidate.stages[best:])
 		action: Literal["cache", "independent", "bypass"] = "independent"
+		barrier = barriers[index] if best == len(signatures[index]) else None
 		if best == 0:
-			if candidate.stages and not _cacheable(candidate.stages[0]):
-				reason = (
-					f"stage {_stage_id(candidate.configs[0], 0)} is not explicitly "
-					"prefix-cacheable"
-				)
-			else:
-				reason = "no semantically identical safe prefix is shared"
+			reason = barrier or "no semantically identical safe prefix is shared"
 		elif not policy.enabled:
 			reason = "prefix caching is disabled; independent execution remains the default"
 		elif (
@@ -478,11 +477,8 @@ def plan_common_prefixes(
 			reason = "required mutation-isolation copy exceeds the explicit memory bound"
 		else:
 			action = "cache"
-			if best < len(candidate.stages) and not _cacheable(candidate.stages[best]):
-				reason = (
-					f"stopped before insufficiently contracted stage "
-					f"{_stage_id(candidate.configs[best], best)}"
-				)
+			if barrier is not None:
+				reason = f"stopped before {barrier}"
 			elif best < len(candidate.stages):
 				reason = f"stopped before differing stage {_stage_id(candidate.configs[best], best)}"
 			else:
@@ -1093,8 +1089,9 @@ class PrefixCacheStore:
 		prefix_stages = tuple(stages[:decision.stage_count])
 		suffix_stages = tuple(stages[decision.stage_count:])
 		prefix_configs = tuple(configs[:decision.stage_count])
-		if len(prefix_stages) != decision.stage_count or any(
-			not _cacheable(stage) for stage in prefix_stages
+		if len(prefix_stages) != decision.stage_count or len(prefix_configs) != decision.stage_count or any(
+			_cache_barrier(config, stage, index) is not None
+			for index, (config, stage) in enumerate(zip(prefix_configs, prefix_stages))
 		):
 			event = publish(PrefixCacheEvent(
 				status="bypass",
