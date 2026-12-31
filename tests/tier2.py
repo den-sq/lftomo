@@ -50,7 +50,7 @@ DATASETS = {
 		name="helical_tiff",
 		environment_variable="LFTOMO_DATASET_HELICAL_TIFF",
 		default_path=Path(
-			"/mnt/z/gpfs/phenome/Argonne/2022_April/initial_setup/AAAPhantom_25.45kV/scan/"
+			"/mnt/z/gpfs/Argonne/2022_April/initial_setup/AAAPhantom_25.45kV/scan/"
 			"1650859932_32000projs_60000us_Helical_Whole_Phantom_Scan"
 		),
 		pixel_size_um=0.7046,
