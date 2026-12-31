@@ -35,7 +35,7 @@ from lftomo.pipeline.domains import DataDomain, PRESERVE
 from lftomo.storage import LocalArray, buffer_view
 from lftomo.util.shapes import FlatFieldOrder, Proj, ProjOrder, SinoOrder, Theta
 from lftomo.util.window import TomoWindow
-from .read import _fill_generated_edges, _read_window
+from .read import _fill_generated_edges, _read_window, _release_raw
 
 
 def _calibration_indices(state: PipelineState, window: TomoWindow, axis: str) -> np.ndarray:
@@ -123,6 +123,7 @@ class _NormalizeStage(Stage):
 			_release_bounded_work(working, requests)
 		result = commit_output(state, working.working_array, request)
 		result.artifacts = working.artifacts
+		_release_raw(state)
 		return result
 
 
