@@ -10,6 +10,14 @@ from .bundle import (
 	validate_bundle,
 )
 from .compatibility import CalibrationCompatibilityError, check_compatibility
+from .detector_optics import (
+	CalibrationEvidence,
+	DetectorOpticsTable,
+	DetectorOpticsWindow,
+	RadialDistortion,
+	RegionOffset,
+	load_detector_optics,
+)
 from .build import (
 	BuildInspection,
 	CalibrationBuildError,
@@ -89,6 +97,7 @@ __all__ = [
 	"CalibrationBuildSession",
 	"CalibrationCompatibilityError",
 	"CalibrationComponent",
+	"CalibrationEvidence",
 	"CalibrationManifest",
 	"CalibrationTarget",
 	"CompatibilityDiagnostic",
@@ -98,12 +107,16 @@ __all__ = [
 	"ConcatenatedFrameSource",
 	"FlatSeriesDigest",
 	"HDF5RandomFrameSource",
+	"DetectorOpticsTable",
+	"DetectorOpticsWindow",
 	"DetectorRegion",
 	"MotorAxisCalibration",
 	"MotorAxisCalibrationResult",
 	"IncrementalArrayWriter",
 	"ProducerInfo",
 	"ProjectionBeamFit",
+	"RadialDistortion",
+	"RegionOffset",
 	"SCHEMA_VERSION",
 	"SourceRecord",
 	"SegmentedTimePoint",
@@ -127,6 +140,7 @@ __all__ = [
 	"fit_beam_time",
 	"fit_projection_beam",
 	"geometric_crossfade",
+	"load_detector_optics",
 	"load_manifest",
 	"inspect_build",
 	"register_beam_offset",
