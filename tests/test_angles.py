@@ -23,7 +23,7 @@ def test_hardware_gaps_are_applied_cumulatively():
 	)
 
 	np.testing.assert_array_equal(indices, [0, 1, 3, 4, 5])
-	np.testing.assert_allclose(np.rad2deg(angles), [0, 30, 90, 120, 150], atol=2e-5)
+	np.testing.assert_allclose(np.rad2deg(angles), [0, 36, 108, 144, 180], atol=2e-5)
 
 
 def test_hardware_count_deficit_without_gap_is_assigned_to_the_tail():
@@ -64,9 +64,9 @@ def test_explicit_angles_must_match_the_declared_slot_convention():
 @pytest.mark.parametrize("angles,message", [
 	([0, 0, 180], "acquisition indices must be strictly increasing"),
 	([-45, 90, 180], "acquisition indices cannot be negative"),
-	([0, 90, 179.98], "acquisition index 1969 is outside 1969 planned slots"),
+	([0, 90, 180.09], "acquisition index 1969 is outside 1969 planned slots"),
 ])
-def test_endpoint_hint_preserves_other_angle_validation_errors(angles, message):
+def test_imported_angles_outside_the_planned_slots_are_refused(angles, message):
 	with pytest.raises(ValueError) as error:
 		indices_from_angles(
 			np.deg2rad(angles),

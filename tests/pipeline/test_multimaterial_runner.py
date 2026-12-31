@@ -27,7 +27,8 @@ def test_runner_retains_reference_diagnostics_for_every_window_and_json(tmp_path
 		"energy_keV": case["energy_kev"], "pixel_size_um": case["pixel_m"] * 1e6,
 		"ssd_cm": case["distance_m"] * 100, "n_projections": theta, "degrees_per_fov": 180,
 		"detector": {"pixel_size_um": case["pixel_m"] * 1e6, "rows": rows, "columns": columns},
-		"acquisition": {"n_projections": theta, "rotation_end_deg": 180},
+		# The simulated views are k * 180 / theta degrees, so the last one stops short of 180.
+		"acquisition": {"n_projections": theta, "rotation_end_deg": 180 - 180 / theta},
 		"projections": {
 			"format": "hdf5_dxchange", "path": source.name,
 			"data_path": "exchange/data", "white_path": "exchange/data_white",

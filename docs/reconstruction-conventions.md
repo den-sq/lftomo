@@ -27,11 +27,10 @@ conventions are unchanged; see [cone-beam configuration](configuration.md#cone-b
 ## Projection angles
 
 When no explicit `angles` artifact is supplied, gridrec and center Stages use
-`Acquisition.rotation_start_deg` (inclusive) through
-`Acquisition.rotation_end_deg` (exclusive), with one uniformly spaced angle per
-projection. In other words, they use `numpy.linspace(..., endpoint=False)`.
-This matches the canonical producers: a 0–180° scan with 1,800 projections uses
-0.1° steps and does not repeat the 180° endpoint. Continuous or irregular scans
+`Acquisition.rotation_start_deg` through `Acquisition.rotation_end_deg`, both
+inclusive, with one uniformly spaced angle per planned projection. In other
+words, they use `numpy.linspace(start, end, n_projections)`: a 0–180° scan with
+1,969 projections steps by 180/1968° and ends at 180°. Continuous or irregular scans
 can provide the exact one-dimensional radians array as the `angles` artifact.
 
 ## Gridrec defaults

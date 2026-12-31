@@ -207,7 +207,7 @@ def test_tiff_stack_stage_reads_strided_theta_window_with_matching_angles(tmp_pa
 	assert planned.dtype == result.working_array.dtype
 	np.testing.assert_allclose(
 		result.dataset.angles[result.source_window.axis_slice("Theta")],
-		np.deg2rad([30, 90, 150]),
+		np.deg2rad([36, 108, 180]),
 	)
 	assert result.source_window.shape.Theta == 5
 	assert result.working_array.shape.Theta == 3
@@ -233,11 +233,11 @@ def test_irregular_indices_and_angles_share_theta_selection_and_stride(tmp_path)
 	np.testing.assert_array_equal(result.working_array, stack[1:5:2])
 	np.testing.assert_array_equal(result.dataset.acquisition_indices, [0, 1, 3, 4, 5])
 	np.testing.assert_allclose(
-		np.rad2deg(result.dataset.angles), [0, 30, 90, 120, 150], atol=2e-5,
+		np.rad2deg(result.dataset.angles), [0, 36, 108, 144, 180], atol=2e-5,
 	)
 	np.testing.assert_allclose(
 		np.rad2deg(result.dataset.angles[result.source_window.axis_slice("Theta")]),
-		[30, 120], atol=2e-5,
+		[36, 144], atol=2e-5,
 	)
 
 
@@ -277,7 +277,7 @@ def test_irregular_angles_reach_center_and_reconstruction(tmp_path, monkeypatch)
 			create_stage(center_config), create_stage(recon_config),
 		], backend=NumpyBackend()).run(state)
 
-	expected = np.deg2rad([0, 30, 90, 120, 150])
+	expected = np.deg2rad([0, 36, 108, 144, 180])
 	assert len(seen_angles) == 2
 	for angles in seen_angles:
 		np.testing.assert_allclose(angles, expected)
