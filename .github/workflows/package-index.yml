@@ -71,7 +71,9 @@ jobs:
 
                   sha = os.environ["SHA"]
                   endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/pages/builds"
-                  prior_failures = set()
+                  pushed = os.environ["UNCHANGED"] != "true"
+                  prior_builds = set()
+                  allow_late_push = False
                   # Check immediately, then every ten seconds for ten minutes.
                   for attempt in range(61):
                       if attempt:
@@ -83,17 +85,26 @@ jobs:
                       if any(b["status"] == "built" for b in builds):
                           print(f"Pages built {sha}")
                           break
-                      if any(b["status"] != "errored" for b in builds):
-                          continue
-
-                      # Let the Pages branch handle pushes. Retry only an unchanged index.
-                      if attempt == 0 and os.environ["UNCHANGED"] == "true":
-                          # Old failures can remain visible before the new build appears.
-                          prior_failures = {b["url"] for b in builds}
+                      active = any(b["status"] != "errored" for b in builds)
+                      # The token push's build can still look active before it fails.
+                      if attempt == 0 and (pushed or not active):
+                          prior_builds = {b["url"] for b in builds}
+                          allow_late_push = pushed and not prior_builds
                           subprocess.run(["gh", "api", "-X", "POST", "--silent", endpoint], check=True)
                           continue
-                      for build in builds:
-                          if build["url"] not in prior_failures:
-                              raise SystemExit(f"Pages build of {sha} failed: {build['error']['message']}")
+
+                      if active:
+                          continue
+                      # The push's failure can appear after the POST. Give the
+                      # requested build one more poll to show up beside it.
+                      if allow_late_push and len(builds) == 1:
+                          allow_late_push = False
+                          continue
+                      failures = [
+                          f"{b['url']}: {b['error']['message']}" for b in builds
+                          if b["url"] not in prior_builds
+                      ]
+                      if failures:
+                          raise SystemExit(f"Pages build of {sha} failed\n" + "\n".join(failures))
                   else:
                       raise SystemExit(f"Pages build of {sha} did not finish within 10 minutes")
