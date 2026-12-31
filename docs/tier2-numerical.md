@@ -52,9 +52,9 @@ The TIFF reader reads only those rows and applies the selected calibration
 to the same rows. The resulting managed transmission buffer retains the raw
 acquisition indices and a local, endpoint-inclusive 0–360° angle sequence.
 The unified pipeline then applies negative log and the archived geometry,
-center and gridrec settings. The July executable copy used a Butterworth
-filter with parameters `[0.2, 2]` and a negative log, both implicit in its
-expanded record.
+center and gridrec settings. The July executable copy took a negative log and
+named no filter (`butts=False`), so TomoPy applied its default `shepp` filter.
+Both are implicit in its expanded record.
 
 The report identifies the expanded pipeline by absolute path. For ordinary
 scans, `window` and `core_window` are detector-row intervals. For

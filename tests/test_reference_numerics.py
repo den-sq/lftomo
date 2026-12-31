@@ -273,7 +273,7 @@ def test_bounded_helical_subset_matches_direct_reconstruction(tmp_path, monkeypa
 		transmission.append((frame[6 - round(9 * (i - 12) / 24)].astype(np.float32) - 10) / 200)
 	expected = tomopy.recon(
 		-np.log(np.asarray(transmission)[:, None, :]), np.linspace(0, 2 * np.pi, 16, dtype=np.float32),
-		center=16, algorithm="gridrec", filter_name="butterworth", filter_par=[0.2, 2], ncore=1,
+		center=16, algorithm="gridrec", ncore=1,
 	)
 	frozen = archive / "recon/rec_00012.tif"
 	tf.imwrite(frozen, expected[0])

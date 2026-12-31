@@ -274,13 +274,13 @@ def _helical_input(stages, write, scan, root, available, selected) -> _HelicalIn
 		dtype=np.float32, angles=angles, acquisition_indices=np.asarray(raw.int_iter("Theta")),
 	)
 	# The expanded producer record predates the explicit negative-log Stage.
-	# These are the executed copy's minus-log and reconstruction filter.
+	# The executed copy takes minus-log and, with ``butts=False``, names no filter,
+	# so TomoPy applied its default.
 	stages[:3] = [{"kind": "phase", "algorithm": "negative_log", "params": {"epsilon": None}}]
 	gridrec = next(stage["params"] for stage in stages if (stage["kind"], stage["algorithm"]) == ("recon", "gridrec"))
 	if gridrec.pop("angular_range_degrees") != degrees:
 		raise ValueError("helical gridrec and source angular ranges differ")
-	gridrec.setdefault("filter_name", "butterworth")
-	gridrec.setdefault("filter_parameters", [0.2, 2])
+	gridrec.setdefault("filter_name", "shepp")
 	return _HelicalInput(
 		raw, TIFFStackReadStage(pattern=params["pattern"]),
 		HelicalIndexRemapStage(
