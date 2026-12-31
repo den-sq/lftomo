@@ -98,9 +98,7 @@ never effective values that could disagree with them. Supplying both
 `rotation_start_deg` is the angle of the first planned projection and
 `rotation_end_deg` the angle of the last. The `acquisition.n_projections` slots
 are evenly spaced between them, so 1969 images from 0° to 180° inclusive have
-`rotation_end_deg: 180.0` and a step of 180/1968°. A scan that stops one step
-short of its nominal range needs the angle it really stopped at: 1800 images in
-0.1° steps from 0° end at `179.9`.
+`rotation_end_deg: 180.0` and a step of 180/1968°.
 
 `acquisition.angle_source` selects where per-projection angles come from:
 

@@ -29,9 +29,7 @@ example, 1969 uniformly spaced angles from 0° to 180° need
 
 lftomo releases up to 0.4.0 treated `rotation_end_deg` as one step past the last
 slot. A scan file written for them with a compensated end, such as
-`180.09146341463415` for that scan, must go back to `180.0`. A scan whose last
-projection really is one step short of the nominal range now needs that angle:
-`end - (end - start) / n_projections` gives the same angles as before.
+`180.09146341463415` for that scan, must go back to `180.0`.
 
 Hardware-timestamp inference anchors the first recorded projection to planned
 slot zero.  A leading dropped frame is therefore not observable from the
