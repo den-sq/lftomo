@@ -1500,11 +1500,12 @@ def test_cuda_projection_sweep_reads_each_next_window_during_the_span(
 @pytest.mark.integration
 @pytest.mark.parametrize("device, theta", [("cuda", 4), ("cuda", 13), ("cpu", 4)])
 def test_shared_memory_preflight_counts_the_window_read_ahead(
-	tmp_path, monkeypatch, tiff_stack_scan, device, theta,
+	tmp_path, monkeypatch, capsys, tiff_stack_scan, device, theta,
 ):
-	"""The check replays the next window's read, which a CUDA projection sweep holds with its own window."""
+	"""A second buffer is optional. Only a run below the ordinary peak must fail."""
 
-	pytest.importorskip("cupy")
+	if device == "cuda":
+		pytest.importorskip("cupy")
 	from lftomo.pipeline import Backend, WindowConfig
 
 	peaks, room = _shm_preflight(monkeypatch)
@@ -1517,15 +1518,78 @@ def test_shared_memory_preflight_counts_the_window_read_ahead(
 	measured = result.artifacts["measured_shared_memory_bytes"]
 	# Windows run in one order here, which the check replays exactly.
 	assert measured == peak
-	room["available"] = peak - 1
+	planned = result.artifacts["shared_memory_check"]["planned"]
+	assert (planned < peak) is (theta < 13)
+	if theta < 13:
+		room["available"] = planned
+		fallback, = run_reconstruction(
+			pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True), window_config=window_config,
+		)
+		assert "Insufficient shared memory for a second raw buffer" in capsys.readouterr().out
+		assert fallback.artifacts["measured_shared_memory_bytes"] == planned
+		assert fallback.artifacts["shared_memory_check"]["total"] == planned
+	room["available"] = planned - 1
 	with pytest.raises(MemoryError) as error:
 		run_reconstruction(
 			pipeline, tiff_stack_scan, backend=Backend(name="numpy", supports_gpu=True), window_config=window_config,
 		)
-	parts = _peak_parts(str(error.value))
-	reads_ahead = device == "cuda" and theta < 13
-	assert parts["planned"] + parts.get("overlap", 0) == peak
-	assert (parts["planned"] < measured) is reads_ahead
+	assert _peak_parts(str(error.value)) == {"planned": planned}
+
+
+@pytest.mark.system
+@pytest.mark.parametrize("device, rows, center, padded", [
+	("cpu", 4, False, True),
+	("cpu", 3, True, True),
+	("cpu", 3, False, False),
+	("cuda", 3, False, True),
+])
+def test_read_ahead_matches_serial_reconstruction(
+	tmp_path, monkeypatch, tiff_stack_scan, device, rows, center, padded,
+):
+	"""Compare the same windows with and without early reads, including a shorter last window."""
+
+	import lftomo.runner as runner
+	import lftomo.pipeline.execution as execution
+	from lftomo.pipeline import Backend, WindowConfig
+
+	tomopy = pytest.importorskip("tomopy")
+	if device == "cuda":
+		pytest.importorskip("cupy")
+		# More than two batches exercise a refill while the span still reads later projections.
+		monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 1)
+	stages = [
+		{"kind": "read", "algorithm": "tiff_stack"},
+		{"kind": "normalize", "algorithm": "weighted", "params": {"device": device}},
+		_SLOPE_PAGANIN if padded else _NEGATIVE_LOG,
+	]
+	params = {"center": 7.5, "ncore": 1}
+	if center:
+		monkeypatch.setattr(tomopy, "find_center_pc", lambda *args, **kwargs: 7.5)
+		stages.append({"kind": "center", "algorithm": "pc"})
+		params.pop("center")
+	stages.extend([
+		{"kind": "recon", "algorithm": "gridrec", "params": params},
+		{"kind": "write", "algorithm": "tiff_slices", "params": {"naming_template": "slice_{slice:03d}.tif"}},
+	])
+	pipeline = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline, {"process_workers": 2, "pipeline": stages})
+
+	def run(output):
+		result, = run_reconstruction(
+			pipeline, tiff_stack_scan, output, backend=Backend(name="numpy", supports_gpu=device == "cuda"),
+			window_config=WindowConfig(rows=rows),
+		)
+		peak = result.artifacts["shared_memory_check"]["total"]
+		assert result.artifacts["measured_shared_memory_bytes"] <= peak
+		return peak, np.stack([tf.memmap(path, mode="r") for path in sorted(output.glob("slice_*.tif"))])
+
+	peak, ahead = run(tmp_path / "ahead")
+	monkeypatch.setattr(runner, "_reads_ahead", lambda *args: ())
+	serial_peak, serial = run(tmp_path / "serial")
+	assert ahead.shape[0] == 16 and np.ptp(serial) > 0
+	np.testing.assert_array_equal(ahead, serial)
+	if rows == 4:
+		assert peak == serial_peak
 
 
 def _record_window_events(events):

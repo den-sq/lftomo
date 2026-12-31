@@ -666,6 +666,7 @@ def _stream_cuda_projections(
 	overlap work on the legacy default stream, and allocate nothing.
 	"""
 	import cupy
+	from lftomo.pipeline.stages.read import _release_raw
 
 	indices = list(state.work_indices("Theta"))
 	if not indices:
@@ -723,6 +724,7 @@ def _stream_cuda_projections(
 			if not resident:
 				target[start:stop] = fetched[slot][:stop - start]
 				transferred[1] += fetched[slot][:stop - start].nbytes
+			_release_raw(state, Theta.drange(start, stop, 1))
 
 		try:
 			for number, (start, stop) in enumerate(_projection_batches(indices, size)):
@@ -1288,6 +1290,8 @@ def run_helical_fill_kernel(
 
 
 def _payload(state: PipelineState) -> _WorkerState:
+	from lftomo.pipeline.stages.read import _KEPT_ROWS
+
 	scan = state.scan
 	recon = state.recon
 	dataset = state.dataset
@@ -1309,7 +1313,8 @@ def _payload(state: PipelineState) -> _WorkerState:
 	return _WorkerState(
 		scan=scan,
 		recon=recon,
-		artifacts=dict(state.artifacts),
+		# The retention pin and release callback belong to the coordinator.
+		artifacts={k: v for k, v in state.artifacts.items() if k != _KEPT_ROWS},
 		backend=state.backend,
 		dataset=dataset,
 		source_window=state.source_window,

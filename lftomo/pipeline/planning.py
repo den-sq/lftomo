@@ -32,6 +32,13 @@ class ExecutionKind(Enum):
 	CUDA_SINOGRAM = auto()
 
 
+class _ReadMode(Enum):
+	"""How the source sweep starts the following window's read."""
+
+	RETAINED = auto()
+	SECOND = auto()
+
+
 class BufferAction(Enum):
 	"""Lifecycle actions in the run-owned shared allocation schedule."""
 
@@ -141,6 +148,7 @@ class PipelinePlan:
 	segments: tuple[PlanSegment, ...] = ()
 	warnings: tuple[str, ...] = ()
 	allocation_schedule: tuple[BufferScheduleEvent, ...] = ()
+	_read_ahead: tuple[_ReadMode | None, ...] = ()
 
 	@property
 	def full_volume_materializations(self) -> tuple[Materialization, ...]:
@@ -229,6 +237,37 @@ def _window_runs(plan, count, stop, declarations=None):
 		(sum(1 for _ in group), prepass, main)
 		for (prepass, main), group in groupby(windows())
 	)
+
+
+def _sweep_steps(runs, ahead=(), *, phase=None):
+	"""Group identical coordinator and reconstruction steps, including early raw allocations.
+
+	The first read (prepass if present) takes any outstanding buffer. The main
+	read starts the next one before its own scratch or subsequent Stages.
+	In-place readers use the ordinary retention schedule, with no extra allocation.
+	"""
+
+	def windows():
+		modes = iter(ahead)
+		for count, prepass, schedule in runs:
+			for _ in range(count):
+				yield prepass, schedule, next(modes, None) is _ReadMode.SECOND
+
+	for (prepass, schedule, second), group in groupby(windows()):
+		main = [("held", event) for event in prepass]
+		if prepass:
+			main.append(("held", None))
+		thread = []
+		for event in schedule:
+			if phase is not None and event.stage_index >= phase:
+				thread.append(("running", event))
+			else:
+				main.append(("window", event))
+				if second and event is schedule[0]:
+					# Only the raw allocation moves. Any read workspace is
+					# still owned by the window consuming the result.
+					main.append(("ahead", replace(event, _kept=None)))
+		yield sum(1 for _ in group), main, thread
 
 
 class _ScheduleReplay:
@@ -340,6 +379,15 @@ class _ScheduleReplay:
 				continue
 			if event.action not in (BufferAction.ALLOCATE, BufferAction.ALIAS):
 				continue
+			if slot in ("held", "window") and event.stage_index == 0 and event.role in self.windows.get("ahead", {}):
+				# The first read claims the early allocation and replaces the
+				# previous window's retention pin before starting another read.
+				window[event.role] = self.windows.pop("ahead")[event.role]
+				if event._kept is not None:
+					key = f"kept:{event._kept}"
+					self.close(key)
+					self.windows[key] = {event.role: window[event.role]}
+				continue
 			self._allocate(
 				window, event.role, event.bytes, event.reuse_from, event.alias_from,
 				event.proof, event.external_pins, event._artifact_key, event._kept,
@@ -351,36 +399,17 @@ class _ScheduleReplay:
 			self.retire(live, role)
 		self.windows.pop(slot, None)
 
-	def sweep(self, runs, *, ahead: bool = False) -> None:
-		"""Replay windows one at a time, retiring each before the next starts.
+	def sweep(self, runs, *, ahead=()) -> None:
+		"""Replay the coordinator's steps, retiring each window before the next starts."""
 
-		With ``ahead``, the runner reads each next window before this one
-		allocates anything after its read, as ``_reads_ahead`` sweeps do.
-		"""
-
-		if ahead:
-			if any(prepass for _, prepass, _ in runs):
-				raise ValueError("a sweep with a center prepass does not read ahead")
-			windows = [schedule for count, _, schedule in runs for _ in range(count)]
-
-			def read(schedule):
-				return tuple(event for event in schedule if event.stage_index < 1)
-
-			if windows:
-				self.apply("window", read(windows[0]))
-			for index, schedule in enumerate(windows):
-				if index + 1 < len(windows):
-					self.apply("ahead", read(windows[index + 1]))
-				self.apply("window", tuple(event for event in schedule if event.stage_index >= 1))
+		for count, main, _ in _sweep_steps(runs, ahead):
+			for _ in range(count):
+				for slot, event in main:
+					if event is None:
+						self.close(slot)
+					else:
+						self.apply(slot, (event,))
 				self.close("window")
-				self.windows["window"] = self.windows.pop("ahead", {})
-			self.windows.pop("window", None)
-		else:
-			for count, prepass, schedule in runs:
-				for _ in range(count):
-					for events in (prepass, schedule) if prepass else (schedule,):
-						self.apply("window", events)
-						self.close("window")
 		# Only the segment's persistent artifacts and kept rows remain after the final window.
 		for slot in tuple(self.windows):
 			self.close(slot)
@@ -426,12 +455,12 @@ def _interleavings(states, first: list, second: list) -> dict[tuple, _ScheduleRe
 
 
 def _overlapped_streaming_peak(
-	plans, sweeps, *, phase: tuple[int, bool] | None, reads_ahead: tuple[bool, ...] = (),
+	plans, sweeps, *, phase: tuple[int, bool] | None,
 ) -> int:
 	"""Shared-memory peak of directional sweeps whose windows overlap.
 
 	Replay the sweeps as ``reserve_streaming_buffers`` does, except that a
-	sweep in ``reads_ahead`` reads each next window before the current one
+	sweep with read-ahead reads each next window before the current one
 	allocates anything after its read, and that the final one, with a
 	``phase``, overlaps its windows as ``_run_streaming_pipeline`` does: window
 	N's events from ``phase[0]``, its reconstruction phase, run in a thread
@@ -439,26 +468,19 @@ def _overlapped_streaming_peak(
 	window N after both, or, after a fused CUDA span (``phase[1]``), keeps it
 	while it is written and retires it after window N+2's earlier events. The
 	threads may take turns after any event, and differently in each window, so
-	follow every order and take the largest peak. A sweep with a reconstruction
-	phase does not read ahead.
+	follow every order and take the largest peak.
 	"""
 
-	reads_ahead = tuple(reads_ahead) or (False,) * len(sweeps)
 	sequential = len(sweeps) - (phase is not None)
 	replay = _ScheduleReplay(plans)
-	for runs, ahead in zip(sweeps[:sequential], reads_ahead[:sequential], strict=True):
-		replay.sweep(runs, ahead=ahead)
+	for runs, plan in zip(sweeps[:sequential], plans[:sequential], strict=True):
+		replay.sweep(runs, ahead=plan._read_ahead)
 	if phase is None:
 		return replay.total
 	start, fused = phase
 	states = {replay.key(): replay}
 	thread, done = None, 0
-	for count, prepass, schedule in sweeps[-1]:
-		main = [
-			*(("held", event) for event in prepass), ("held", None),
-			*(("window", event) for event in schedule if event.stage_index < start),
-		]
-		current = [("running", event) for event in schedule if event.stage_index >= start]
+	for count, main, current in _sweep_steps(sweeps[-1], plans[-1]._read_ahead, phase=start):
 		states = _overlap_run(states, count, main, thread, current, fused=fused, done=done)
 		thread, done = current, done + count
 	# The last reconstruction, while the window before it may still be written.

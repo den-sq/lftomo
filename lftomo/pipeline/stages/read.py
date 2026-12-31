@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import mmap
 import os
 from pathlib import Path
@@ -366,6 +366,15 @@ class _KeptRows:
 
 	buffer: ManagedBuffer
 	window: TomoWindow
+	release: Callable | None = None
+
+
+def _release_raw(state, projections=None):
+	"""Only the normalizer consuming this kept buffer may release its projections."""
+
+	kept = state.artifacts.get(_KEPT_ROWS)
+	if kept is not None and kept.buffer is state.working_array and kept.release is not None:
+		kept.release(projections)
 
 
 def _retains_rows(stages, dataset: TomoDataSet, *, prepass: bool) -> bool:
@@ -439,12 +448,14 @@ def _move_rows(target: np.ndarray, source: np.ndarray, layout: type[DataShape],
 		)
 
 
-def _keep_rows(result: PipelineState, request: OutputRequest, read_window: TomoWindow) -> PipelineState:
+def _keep_rows(result: PipelineState, request: OutputRequest, read_window: TomoWindow, release=None) -> PipelineState:
 	"""Leave this read's buffer for the sweep's next read, when the sweep keeps rows."""
 
 	if request.alias_retained is not None:
-		result.storage.pin(result.working_array, owner=_RETENTION_PIN)
-		result.artifacts[request.alias_retained] = _KeptRows(result.working_array, read_window)
+		previous = request._retained(result)
+		if previous is None or previous.buffer.name != result.working_array.name:
+			result.storage.pin(result.working_array, owner=_RETENTION_PIN)
+		result.artifacts[request.alias_retained] = _KeptRows(result.working_array, read_window, release)
 	return result
 
 
@@ -478,31 +489,66 @@ class _ReadStage(Stage):
 			alias_retained=_KEPT_ROWS if _KEPT_ROWS in input_spec.artifacts else None,
 		)
 
-	def _allocate_read(self, state, read_window):
-		"""Claim the declared output and move any shared rows before reading the rest."""
+	def _allocate_read(self, state, read_window, *, deferred=False):
+		"""Claim the output. Defer moving shared rows while their normalizer still needs them."""
 
 		if state.storage is None:
 			raise RuntimeError("read stages require an active PipelineRunContext")
 		request = self.output_request(self._input(state))
 		memory, _ = allocate_output(state, request)
 		kept = request._retained(state)
-		if kept is None:
-			return memory, read_window, request
+		move, fresh = None, read_window
+		if kept is not None:
+			shared = _shared_rows(kept.window, read_window)
+			if shared is not None and kept.buffer.dtype == memory.dtype:
+				held, placed, fresh = shared
+				# Different attachments of the same segment can have unrelated virtual addresses.
+				source = memory if memory.name == kept.buffer.name else kept.buffer
+				if deferred:
+					move = source, held, placed
+				else:
+					_move_rows(
+						memory.array(), source.array(), self.contract.produces,
+						placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
+					)
+			if not deferred:
+				self._release_kept(state, kept, memory, request)
+		return memory, fresh, request, move
 
-		# A different extent or no overlap requires a full read, even when
-		# the retained segment has enough capacity for the new window.
-		shared = _shared_rows(kept.window, read_window)
-		fresh = read_window
-		if shared is not None and kept.buffer.dtype == memory.dtype:
-			held, placed, fresh = shared
-			_move_rows(
-				memory.array(), kept.buffer.array(), self.contract.produces,
-				placed.internal.axis_slice("Y"), held.internal.axis_slice("Y"),
-			)
-		state.storage.unpin(kept.buffer, owner=_RETENTION_PIN)
-		if memory.name != kept.buffer.name:
+	@staticmethod
+	def _release_kept(state, kept, memory, request):
+		if kept.buffer.name != memory.name:
+			state.storage.unpin(kept.buffer, owner=_RETENTION_PIN)
 			state.storage.retire(kept.buffer, role=request.role)
-		return memory, fresh, request
+
+	# Set only on the coordinator's per-pass copy of the source Stage.
+	_started: Callable | None = None
+	_release: Callable | None = None
+
+	def run(self, state: PipelineState) -> PipelineState:
+		started = (self._started or self._start_read)(state)
+		if started.window is not state.source_window:
+			raise AssertionError("a read started for another window")
+		if started.futures:
+			started.executor._collect(started.futures)
+		result = _bind_source_state(state, started.memory)
+		return _keep_rows(result, started.request, started.read_window, self._release)
+
+	def _start_read(self, state: PipelineState, *, deferred=False) -> _StartedRead:
+		"""Start a whole read now, or refill the retained buffer by finished batch."""
+
+		read_window = _read_window(state)
+		memory, rows, request, move = self._allocate_read(state, read_window, deferred=deferred)
+		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
+		started = _StartedRead(state.source_window, memory, request, read_window, rows, executor, move)
+		if rows is None and not deferred:
+			_fill_generated_edges(memory.array(), read_window.internal, self.contract.produces)
+			return started
+		if rows is not None:
+			started.share = self._shares(state, started)
+		if not deferred:
+			started.release()
+		return started
 
 
 class HDF5DxchangeReadStage(_ReadStage):
@@ -645,7 +691,7 @@ class HDF5DxchangeReadStage(_ReadStage):
 				)
 			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
 				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory, rows, request = self._allocate_read(state, read_window)
+			memory, rows, request, _ = self._allocate_read(state, read_window)
 			target = memory.array()
 			direct = layout is ProjOrder and data.chunks is None and data.compression is None
 			read_strategy = "direct" if direct else "bounded_scratch"
@@ -734,76 +780,69 @@ class TIFFStackReadStage(_ReadStage):
 			raise FileNotFoundError(f"no TIFF projections match {path / source.pattern}")
 		return files
 
-	# Set by the runner on a copy of the Stage when a sweep reads ahead: it
-	# starts the next window's read and returns this window's, started
-	# earlier, or the error starting it raised. The Stage then finishes that
-	# read instead of starting one.
-	_started: "Callable[[], _StartedRead | Exception] | None" = None
-
-	def run(self, state: PipelineState) -> PipelineState:
-		started = self._start_read(state) if self._started is None else self._started()
-		if isinstance(started, Exception):
-			raise started
-		if started.window is not state.source_window:
-			raise AssertionError("a read started for another window")
-		if started.futures:
-			started.executor._collect(started.futures)
-		return _keep_rows(_bind_source_state(state, started.memory), started.request, started.read_window)
-
-	def _start_read(self, state: PipelineState) -> _StartedRead:
-		"""Allocate the window's raw buffer and start reading it.
-
-		With the run's process executor, worker processes read contiguous shares
-		of the window's files into the shared buffer, at most ``workers`` of them,
-		and generate their projections' edges; ``run`` waits for them. Without
-		one, as when a Stage runs on a storage backend outside a run context,
-		this process reads the files in order before returning: Stages start no
-		pools or threads of their own.
-		"""
+	def _shares(self, state, started):
+		"""Resolve files once, sending each worker only its own projection paths."""
 		from lftomo.util.io import _tiff_read_sources
 
 		if state.backend.name != "numpy":
 			raise TypeError("TIFFStackReadStage currently requires the NumPy backend")
 		if not isinstance(state.scan.projections, TIFFStackProjections):
 			raise TypeError("read.tiff_stack requires TIFFStackProjections scan metadata")
-
+		started.workers = self.params.workers
 		dataset = state.dataset
 		files = dataset.source_files
 		if files is None:
 			files = self._source_files(state.scan.projections)
-		read_window = _read_window(state)
-		layout = self.contract.produces
-		# In a sweep that keeps rows (#180), the declared buffer already holds the
-		# rows this window shares with the last read; only ``rows`` are read.
-		memory, rows, request = self._allocate_read(state, read_window)
-		started = dict(window=state.source_window, memory=memory, request=request, read_window=read_window)
-		if rows is None:
-			_fill_generated_edges(memory.array(), read_window.internal, layout)
-			return _StartedRead(**started)
-		physical_shape, sources, swap = _tiff_read_sources(files, memory, rows, dataset.source_page_offset)
-		executor = state.executor or getattr(state.storage, "pipeline_executor", None)
-		if executor is None or not isinstance(memory, ManagedBuffer):
-			_read_tiff_share(memory, rows, read_window, physical_shape, Theta.drange(0, len(sources), 1), sources, swap)
-			return _StartedRead(**started)
-		count = min(self.params.workers or executor.max_workers, executor.max_workers, len(sources))
-		bounds = [len(sources) * share // count for share in range(count + 1)]
-		futures = executor._submit(_read_tiff_share, (
-			(memory, rows, read_window, physical_shape, Theta.drange(start, stop, 1), sources[start:stop], swap)
-			for start, stop in zip(bounds, bounds[1:])
-		))
-		return _StartedRead(**started, futures=futures, executor=executor)
+		shape, sources, swap = _tiff_read_sources(files, started.memory, started.rows, dataset.source_page_offset)
+
+		def share(projections):
+			return _read_tiff_share, (shape, sources[projections.start.Theta:projections.stop.Theta], swap)
+
+		return share
 
 
-@dataclass(frozen=True)
+@dataclass
 class _StartedRead:
-	"""A window's raw buffer and the worker tasks still reading into it."""
+	"""The read Stage owns these shares until collection or cancellation."""
 
 	window: TomoWindow
 	memory: ManagedBuffer
 	request: OutputRequest
 	read_window: TomoWindow
-	futures: tuple = ()
-	executor: object = None
+	rows: TomoWindow | None
+	executor: object
+	move: tuple | None
+	share: Callable | None = None
+	workers: int | None = None
+	futures: list = field(default_factory=list)
+
+	def release(self, projections=None):
+		"""Split a whole window or a finished CUDA batch into disjoint worker shares."""
+
+		if projections is None:
+			projections = Theta.drange(0, self.read_window.internal.shape.Theta, 1)
+		count = 1 if self.executor is None else min(
+			self.workers or self.executor.max_workers, self.executor.max_workers, len(projections),
+		)
+		bounds = [projections.start.Theta + len(projections) * i // count for i in range(count + 1)]
+
+		def shares():
+			for start, stop in zip(bounds, bounds[1:]):
+				share = Theta.drange(start, stop, 1)
+				function, args = self.share(share) if self.share is not None else (None, ())
+				yield self.memory, self.rows, self.read_window, self.move, share, function, args
+
+		if self.executor is None:
+			for args in shares():
+				_read_share(*args)
+		else:
+			# A per-read worker limit also spans successive CUDA releases.
+			if self.workers is not None and self.workers < self.executor.max_workers:
+				wait = len(self.futures) + count - self.workers
+				if wait > 0:
+					self.executor._collect(self.futures[:wait])
+					del self.futures[:wait]
+			self.futures.extend(self.executor._submit(_read_share, shares()))
 
 	def abandon(self) -> None:
 		"""Stop reading a window that will not run: the caller is failing."""
@@ -812,26 +851,28 @@ class _StartedRead:
 			self.executor._abandon(self.futures)
 
 
-def _read_tiff_share(
-	memory, rows: TomoWindow, read_window: TomoWindow, physical_shape: ProjOrder, projections, sources,
-	swap: bool = False,
-) -> None:
-	"""Read one share of a window's files into the held buffer and generate their projections' edges.
+def _read_share(memory, rows, read_window, move, projections, function, args):
+	"""Move the overlap and refill only projections released by the current window."""
 
-	``projections`` holds the buffer's Theta positions of ``sources``. Only the
-	rows of ``rows``, a rescope of ``read_window`` that may leave out rows the
-	buffer already holds, are read. Rows are copied as stored; with ``swap``
-	the files are in the other byte order, so the rows read are swapped in
-	place before each projection's edges are made from the read window's own
-	rows and columns.
-	"""
+	layout = type(memory.shape)
+	held = memory.array()[projections.slice_index(memory.shape)]
+	if move is not None:
+		buffer, source, target = move
+		original = held if buffer is memory else buffer.array()[projections.slice_index(buffer.shape)]
+		_move_rows(held, original, layout, target.internal.axis_slice("Y"), source.internal.axis_slice("Y"))
+	if rows is not None:
+		function(memory, rows, projections, *args)
+	_fill_generated_edges(held, read_window.internal, layout)
+
+
+def _read_tiff_share(memory, rows, projections, physical_shape, sources, swap):
+	"""Read fresh rows in file order and convert only their new samples to native byte order."""
 	from lftomo.util.io import _read_tiff_files
 
 	_read_tiff_files(memory, rows, physical_shape, projections, sources)
-	layout = type(memory.shape)
-	held = memory.array()[projections.slice_index(memory.shape)]
 	if swap:
+		layout = type(memory.shape)
+		held = memory.array()[projections.slice_index(memory.shape)]
 		read_rows, columns = rows.internal.axis_slice("Y"), rows.internal.axis_slice("X")
 		read = held[:, read_rows, columns] if layout is ProjOrder else held[read_rows, :, columns]
 		read.byteswap(inplace=True)
-	_fill_generated_edges(held, read_window.internal, layout)
