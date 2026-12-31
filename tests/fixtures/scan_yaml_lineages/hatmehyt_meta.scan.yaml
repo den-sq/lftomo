@@ -17,7 +17,7 @@ detector:
 acquisition:
   n_projections: 1200
   rotation_start_deg: 0.0
-  rotation_end_deg: 359.7
+  rotation_end_deg: 360.0
   exposure_ms: 75.0
 projections:
   format: tiff_stack
