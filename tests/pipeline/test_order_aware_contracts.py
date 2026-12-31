@@ -1,16 +1,15 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
+	LocalArray,
 	CompletePipelineError,
 	DataDomain,
 	DomainCompatibilityError,
-	Locality,
 	MaterializationKind,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	RowIdentityError,
 	ShapeCompatibilityError,
 	Stage,
@@ -18,26 +17,12 @@ from lftomo.pipeline import (
 	validate_pipeline,
 )
 from lftomo.pipeline.stages import LayoutConvertStage, create_stage
-from lftomo.pipeline.stages._layout import (
-	n_projections,
-	n_rows,
-	projection_view,
-	sinogram_scratch,
-	sinogram_view,
-)
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def scan_config():
-	return Scan(
-		energy_keV=24,
-		pixel_size_um=1.3,
-		n_projections=3,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(3, rows=2, columns=4, pixel_size_um=1.3, energy_keV=24)
 
 
 def recon_config():
@@ -48,6 +33,11 @@ class ContractStage(Stage):
 	def __init__(self, name, contract):
 		self.name = name
 		self.contract = contract
+		if name.startswith("recon."):
+			self.edge_buffer_input = False
+			self.edge_buffer_left = 0
+			self.edge_buffer_right = 0
+			self.output_width = None
 
 	def run(self, state):
 		return state
@@ -56,7 +46,7 @@ class ContractStage(Stage):
 def complete_stages(*middle):
 	return [
 		ContractStage("read.test", StageContract(
-			produced_output=ProjOrder, produces_domain=DataDomain.RAW,
+			produces=ProjOrder, produces_domain=DataDomain.RAW,
 		)),
 		ContractStage("normalize.test", StageContract(
 			accepts=(ProjOrder,), produces=PRESERVE,
@@ -74,37 +64,30 @@ def complete_stages(*middle):
 	]
 
 
-def test_legacy_shape_fields_derive_layout_contract_defaults():
-	contract = StageContract(expected_input=ProjOrder, produced_output=SinoOrder)
+def test_layout_contract_resolves_canonical_declarations():
+	contract = StageContract(accepts=(ProjOrder,), produces=SinoOrder)
 
 	assert contract.accepted_layouts == (ProjOrder,)
 	assert contract.preferred_layout is ProjOrder
 	assert contract.output_layout(ProjOrder) is SinoOrder
 
 
-def test_with_array_preserves_explicit_layout_and_domain():
-	state = PipelineState(
-		working_array=np.zeros((3, 2, 4)), scan=scan_config(), recon=recon_config(),
-		layout=ProjOrder, domain=DataDomain.TRANSMISSION,
+def test_with_array_binds_new_buffer_and_preserves_domain():
+	array = np.zeros((3, 2, 4))
+	state = attach_source_geometry(
+		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(), recon=recon_config(),
+		domain=DataDomain.TRANSMISSION,
 	)
 
-	result = state.with_array(np.ones((3, 2, 4)))
+	replacement = np.ones((3, 2, 4))
+	result = state.with_array(
+		LocalArray(replacement, ProjOrder(*replacement.shape)),
+	)
 
 	assert result.layout is ProjOrder
+	assert "layout" not in result.__dict__
+	assert not hasattr(result, "sync_buffer_spec")
 	assert result.domain is DataDomain.TRANSMISSION
-
-
-def test_axis_helpers_return_views_and_contiguous_scratch():
-	projection_order = np.arange(24).reshape(3, 2, 4)
-	sinogram_order = projection_order.transpose(1, 0, 2).copy()
-
-	assert np.array_equal(projection_view(projection_order, ProjOrder, 1), projection_order[1])
-	assert np.array_equal(projection_view(sinogram_order, SinoOrder, 1), projection_order[1])
-	assert np.array_equal(sinogram_view(projection_order, ProjOrder, 1), projection_order[:, 1])
-	assert np.array_equal(sinogram_view(sinogram_order, SinoOrder, 1), projection_order[:, 1])
-	assert sinogram_scratch(projection_order, ProjOrder, 1).flags.c_contiguous
-	assert n_projections(projection_order, ProjOrder) == 3
-	assert n_rows(sinogram_order, SinoOrder) == 2
 
 
 def test_layout_convert_is_explicit_contiguous_and_visible_in_plan():
@@ -116,9 +99,11 @@ def test_layout_convert_is_explicit_contiguous_and_visible_in_plan():
 		[stage], scan_config(), initial_layout=ProjOrder,
 		initial_domain=DataDomain.TRANSMISSION,
 	)
-	state = PipelineState(
-		working_array=np.arange(24).reshape(3, 2, 4), scan=scan_config(),
-		recon=recon_config(), layout=ProjOrder, domain=DataDomain.TRANSMISSION,
+	array = np.arange(24).reshape(3, 2, 4)
+	state = attach_source_geometry(
+		working_array=LocalArray(array, ProjOrder(*array.shape)), scan=scan_config(),
+		recon=recon_config(),
+		domain=DataDomain.TRANSMISSION,
 	)
 
 	result = Pipeline([stage], validate=False).run(state)
@@ -126,7 +111,7 @@ def test_layout_convert_is_explicit_contiguous_and_visible_in_plan():
 	assert isinstance(stage, LayoutConvertStage)
 	assert result.layout is SinoOrder
 	assert result.domain is DataDomain.TRANSMISSION
-	assert result.working_array.flags.c_contiguous
+	assert np.asarray(result.working_array).flags.c_contiguous
 	assert np.array_equal(result.working_array, np.arange(24).reshape(3, 2, 4).transpose(1, 0, 2))
 	assert plan.full_volume_materializations[0].kind is MaterializationKind.LAYOUT_CONVERSION
 
@@ -188,6 +173,57 @@ def test_complete_validation_counts_concrete_domain_transitions():
 
 	with pytest.raises(DomainCompatibilityError, match="recon.test.*got transmission"):
 		validate_pipeline(stages, scan_config(), mode="complete")
+
+
+def test_transmission_preserving_operations_chain_before_one_terminal_conversion():
+	def correction(name):
+		return ContractStage(name, StageContract(
+			accepts=(ProjOrder,), produces=PRESERVE,
+			accepts_domain=(DataDomain.TRANSMISSION,), produces_domain=PRESERVE,
+		))
+
+	stages = complete_stages(correction("correction.one"), correction("correction.two"))
+
+	plan = validate_pipeline(stages, scan_config(), mode="complete")
+
+	assert plan.steps[2].input_domain is DataDomain.TRANSMISSION
+	assert plan.steps[2].output_domain is DataDomain.TRANSMISSION
+	assert plan.steps[3].input_domain is DataDomain.TRANSMISSION
+	assert plan.steps[3].output_domain is DataDomain.TRANSMISSION
+	assert plan.steps[4].output_domain is DataDomain.ATTENUATION
+
+
+def test_terminal_conversion_is_the_ordering_boundary_for_same_domain_operations():
+	correction = ContractStage("correction", StageContract(
+		accepts=(ProjOrder,), produces=PRESERVE,
+		accepts_domain=(DataDomain.TRANSMISSION,), produces_domain=PRESERVE,
+	))
+	terminal = ContractStage("phase.negative_log", StageContract(
+		accepts=(ProjOrder,), produces=PRESERVE,
+		accepts_domain=(DataDomain.TRANSMISSION,),
+		produces_domain=DataDomain.ATTENUATION,
+	))
+	correction.occurrence_id = "post-log-correction"
+	terminal.occurrence_id = "terminal-log"
+
+	validate_pipeline(
+		[correction, terminal], scan_config(), initial_layout=ProjOrder,
+		initial_domain=DataDomain.TRANSMISSION,
+	)
+	with pytest.raises(
+		DomainCompatibilityError, match="post-log-correction:correction.*got attenuation",
+	):
+		validate_pipeline(
+			[terminal, correction], scan_config(), initial_layout=ProjOrder,
+			initial_domain=DataDomain.TRANSMISSION,
+		)
+	with pytest.raises(
+		DomainCompatibilityError, match="terminal-log:phase.negative_log.*got attenuation",
+	):
+		validate_pipeline(
+			[terminal, terminal], scan_config(), initial_layout=ProjOrder,
+			initial_domain=DataDomain.TRANSMISSION,
+		)
 
 
 def test_domain_cannot_move_backward():

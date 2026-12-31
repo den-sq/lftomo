@@ -25,26 +25,15 @@ frozen producers prove the efficient layout is producer-specific:
   there needlessly moves ~5.15 GiB and risks a numerically different partition
   being mistaken for an algorithm failure.
 
-Master no longer has one uniform behavior. #91 added working, per-instance
-`order`/`array_order` branches for theta-switch/taper normalization, BAC,
-bilateral, skew, movement, helical remap, Fourier-wavelet stripe removal,
-manual center, and both readers. The Tier-2 AAA523 runner uses those branches
-successfully in ProjOrder. Weighted normalization, both Paganin variants,
-Vo-family stripe removal, `all_of_the_stripe`, and the automatic center stages
-remain SinoOrder-only. Gridrec/ASTRA can be configured for either layout.
-
-Those ad-hoc flags solve individual algorithms but not the architectural
-problem: layout is not carried in `PipelineState`, contracts describe one
-constructor-selected layout rather than capabilities, the runner still rewrites
-producer configurations through `_make_executable`, and no plan records explicit
-or hidden conversions. This work replaces the flags as the source of truth while
-preserving them as compatibility inputs during migration.
+Processing stages no longer accept per-instance `order`, `array_order`, or
+`sinogram_order` inputs. Their contracts declare capabilities, and their
+runtime axes come exclusively from the shaped working buffer in
+`PipelineState`. Readers still declare the layout they produce, while explicit
+layout-transition stages declare the layout they create.
 
 ## 2. Two contract axes
 
-Each Stage declares two orthogonal properties, both backward-compatible with the
-existing `expected_input`/`produced_output` fields (defaults derive from them, so
-current contracts keep their meaning unchanged).
+Each Stage declares two orthogonal properties.
 
 ### 2.1 Layout axis
 
@@ -58,19 +47,12 @@ class ContractEffect(Enum):
 
 PRESERVE = ContractEffect.PRESERVE
 
-class Locality(Enum):
-    PROJECTION = auto()
-    SINOGRAM = auto()
-    VOLUME = auto()
-    METADATA = auto()
-
 @dataclass(frozen=True)
 class StageContract:
     # ... existing fields unchanged ...
-    accepts: tuple[type, ...] | None = None   # consumable layouts; None -> (expected_input,)
+    accepts: tuple[type, ...] | None = None   # consumable layouts; None -> unconstrained
     prefers: type | None = None               # planner tiebreak; None -> accepts[0]
-    produces: type | ContractEffect | None = None  # shape class | PRESERVE | None(=produced_output)
-    locality: Locality | None = None
+    produces: type | ContractEffect | None = None  # shape class | PRESERVE | None(unknown)
     bounded_views_from: tuple[type, ...] = ()      # full-volume layouts supporting bounded locality views
     fused_transition: bool = False            # rewrite already touches every voxel; layout change rides free
     resamples_detector: bool = False           # irreversible detector-space interpolation
@@ -121,10 +103,9 @@ Stages consult `state.layout`/`state.domain` for axis mapping instead of hardcod
 `(Y, Theta, X)`. `PipelineState.with_array()` must preserve both fields unless a
 stage explicitly changes them. `None` is retained only as a legacy-fragment
 compatibility state; complete pipelines establish both axes at their read Stage,
-and a fragment requesting axis validation supplies them explicitly. A small
-`lftomo/pipeline/stages/_layout.py` provides the helpers
-(`projection_view`, `sinogram_view`, `sinogram_scratch`, `n_projections`,
-`n_rows`) so per-stage migrations are mechanical.
+and a fragment requesting axis validation supplies them explicitly. Stages use
+the named-axis operations on their canonical `DataShape` directly; the former
+compatibility helper module has been retired.
 
 Constructor `order` flags remain accepted during migration but are checked
 against `state.layout`; they do not override it silently. Canonical YAML should
@@ -190,10 +171,12 @@ tests and legitimate pipeline fragments.
 1. In complete mode, `read` first — sets initial domain + layout.
 2. In complete mode, `normalize.*` is the only raw-consumer → first after read, **exactly once**
    (the `beam_*` variants #93–#96 belong here too, authored order-aware).
-3. In complete reconstruction mode, **Transmission → attenuation exactly once.** `phase.paganin` embeds its own
-   `-log`, so Paganin / BAC / a future standalone `minus_log` are *alternatives at
-   the same boundary*, not composable steps. The exactly-once rule catches both
-   "forgot to normalize" and "double log".
+3. In complete reconstruction mode, **Transmission → attenuation exactly once.**
+   Legacy `phase.paganin` and `phase.bac` embed `-log` and remain terminal
+   compatibility alternatives. Composable `phase.paganin_filter` and
+   `phase.bac_correction` preserve transmission and may be repeated before one
+   explicit `phase.negative_log`. The exactly-once rule catches both a missing
+   terminal conversion and a double log.
 4. `center.*` before recon — already enforced by the `center` artifact dependency;
    no new rule.
 5. `recon` → recon domain; `super_resolve.*`, recon-space filters, and `write.*`
@@ -208,7 +191,21 @@ Contracts are parameter-dependent. A disabled Stage that returns without
 changing data declares `produces_domain=PRESERVE`, does not claim a fused layout
 transition, and does not satisfy an exactly-once boundary. The same applies to
 zero-effect configuration branches generally; validation describes what the
-concrete Stage instance will execute, not what its class could execute.
+concrete Stage instance will execute, not what its class could execute. Each
+Stage owns a nested immutable `Params(StageParams)` model; the base validates
+configuration once and calls `contract_for(cls, params)` to derive those facts
+from the class contract. Kernels consume `stage.params`, and planners consume
+the resulting instance contract. Parameter schemas are exposed through
+`StageClass.Params.model_json_schema()`.
+
+Same-domain operations intentionally have no implied adjacency rule. A Stage
+that accepts transmission and preserves transmission can follow another such
+Stage; non-commutativity alone is not invalid. The phase audit found that the
+scientifically invalid phase orders all cross the terminal domain boundary, so
+the existing domain contract is sufficient and no generic semantic-effect
+fields are added. A future effect mechanism requires an audited precondition
+that cannot be represented by input/output domain, not an algorithm-name
+allowlist.
 
 **Preferences (planner *warnings*, never rules — the frozen lineages disagree):**
 
@@ -280,7 +277,7 @@ ordering instead of treating all recon-minimal provenance as zero skew.
 
 ## 6. Bounded-view semantics, segment execution, and the AC-7 benchmark
 
-`locality=SINOGRAM, bounded_views_from=(ProjOrder,)` declares a capability; it
+`SinogramStage` with `bounded_views_from=(ProjOrder,)` declares a capability; it
 does not select an execution strategy and does not claim that a sinogram-local
 kernel can consume the full ProjOrder array directly. Per detector row `y`, the
 bounded-view executor may gather `data[:, y, :]` into contiguous `(Theta, X)`
@@ -289,7 +286,18 @@ scratch → run the whole sinogram-local **segment**
 per Stage) → scatter back. Rows are independent → bounded-concurrency
 parallelism. TomoPy's `remove_all_stripe` works this way internally.
 
-`StageContract` declares locality and bounded-view capability. `PipelinePlan`
+Each invocation retains the full working-buffer handle and held source window.
+Its `PipelineState.work_range` assigns packed buffer ordinals on the fan-out
+axis. Numerical views and matching scratch planes derive from that assignment;
+`window.with_pad().int_iter(axis)` gives the source positions corresponding to
+`window.internal.with_pad().int_iter(axis)`, including source offsets, sampling
+stride, and halo. Collect the source iteration once before the loop and index
+it with the assigned packed ordinal. The row view passed to `run_sinogram` is a
+numerical boundary, not a separate source window. This contract also applies
+to serial execution and projection-local kernels.
+
+`SinogramStage` supplies the row kernel adapter; `StageContract` declares
+bounded-view capability. `PipelinePlan`
 groups adjacent compatible Stages into execution segments and selects bounded
 views versus a materialized conversion. `Pipeline.run` (or a dedicated segment
 executor) executes that plan. Merely adding a mapping to each Stage contract is
@@ -398,11 +406,12 @@ to adopt `state.layout`, capability contracts, and domain declarations.
 | `normalize.weighted/theta_switch/taper_blended` | projection-local | theta/taper order branch present; weighted Sino-only | accepts (Proj, Sino), prefers **Proj**, PRESERVE | A |
 | `phase.paganin` / `paganin_phase_absorption` | projection-local | Sino-only | accepts (Proj, Sino), prefers **Proj**, PRESERVE | A |
 | **`phase.bac`** | projection-local | order branch present and AAA523-validated | accepts (Proj, Sino), prefers **Proj**; one `(Y,X)` projection at a time, bounded concurrency, in-place writeback | A |
+| `phase.paganin_filter` / `bac_correction` / `negative_log` / `beta_scale` | projection-local | split phase-chain operations | accepts (Proj, Sino), prefers **Proj**, PRESERVE layout; corrections preserve transmission, negative-log produces attenuation, beta scale preserves attenuation | A |
 | `filter.bilateral` | projection-local | order branch present | accepts (Proj, Sino), prefers **Proj**, PRESERVE | A |
 | `geometry.skew` / `movement` | projection-local | order branches present | accepts (Proj, Sino), prefers **Proj**, PRESERVE; skew sets `resamples_detector` when enabled/nonzero | A |
 | **`geometry.affine_skew_movement`** | optional boundary rewrite | Sino-only compatibility wrapper | accepts either; when transition configured, **produces the other, `fused_transition=True`** | C |
 | `helical.index_remap` | per-projection row shifts | order branch present | accepts (Proj, Sino), prefers Proj, PRESERVE; `requires_row_identity=True` | A |
-| `stripe.vo_dead/large/sort/family` | **sinogram-local** (`data[y]`) | Sino-only | accepts Sino, prefers Sino, PRESERVE; `locality=SINOGRAM`, bounded views from Proj | B |
+| `stripe.vo_dead/large/sort/family` | **sinogram-local** (`data[y]`) | Sino-only | accepts Sino, prefers Sino, PRESERVE; `SinogramStage`, bounded views from Proj | B |
 | `stripe.fw` | sinogram-local | order branch directly iterates Proj strided views | same bounded-view segment contract as other sinogram-local kernels | B |
 | `stripe.all_of_the_stripe` | batched TomoPy | Sino-only | accepts (Proj, Sino); derive TomoPy flag from `state.layout` | A |
 | `center.manual` | no data access | order branch present | accepts (Proj, Sino), PRESERVE | A |
@@ -419,7 +428,7 @@ injection and prove ordinary YAML execution selects the same layout.
 ## 8. Phasing → sub-issues
 
 - **A — mechanism:** contract fields (both axes, locality, row-identity flags) +
-  `PipelineState.layout/domain` + `_layout.py` helpers + complete/fragment
+	`PipelineState.layout/domain` + named-axis `DataShape` operations + complete/fragment
   validator modes (layout composition, domain monotonicity, exactly-once
   normalize + transmission→attenuation in complete mode) + `PipelinePlan` records
   and warnings + `layout.convert` stage + gridrec layout derivation. Every
@@ -444,8 +453,10 @@ injection and prove ordinary YAML execution selects the same layout.
 
 ## 9. Resolved design decisions
 
-1. Contracts declare locality and `bounded_views_from`; the planner chooses and
-   the segment executor implements gather/scatter. Scratch strategy is not a
+1. `SinogramStage` and `ProjectionStage` iterate assigned buffer samples;
+   contracts declare
+   `bounded_views_from`. The planner chooses and the segment executor implements
+   gather/scatter. Scratch strategy is not a
    per-Stage mutable mapping.
 2. A YAML-authored `layout.convert` refuses to run without a non-empty `reason:`.
    Planner-generated conversions carry a generated rationale in `PipelinePlan`.

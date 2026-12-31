@@ -3,35 +3,33 @@ import time
 
 import numpy as np
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
+	LocalArray,
 	DataDomain,
 	ExecutionKind,
-	Locality,
 	PRESERVE,
 	Pipeline,
-	PipelineState,
 	Stage,
 	StageContract,
+	validate_pipeline,
 )
 from lftomo.pipeline.stages import VoDeadStripeStage, VoSortStripeStage
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.pipeline.execution import run_bounded_sinogram_segment
+from lftomo.util.shapes import ProjOrder, SinoOrder, Y
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def scan_config(theta=12):
-	return Scan(
-		energy_keV=20, pixel_size_um=1, n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(theta)
 
 
 def state(array, layout):
-	return PipelineState(
-		working_array=array, scan=scan_config(array.shape[0] if layout is ProjOrder else array.shape[1]),
+	return attach_source_geometry(
+		working_array=LocalArray(array, layout(*array.shape)),
+		scan=scan_config(array.shape[0] if layout is ProjOrder else array.shape[1]),
 		recon=Recon(pipeline=[StageConfig(kind="test")]),
-		layout=layout, domain=DataDomain.ATTENUATION,
+		domain=DataDomain.ATTENUATION,
 	)
 
 
@@ -43,7 +41,7 @@ class AddSinogramStage(Stage):
 		self.contract = StageContract(
 			accepts=(SinoOrder,), prefers=SinoOrder, produces=PRESERVE,
 			accepts_domain=(DataDomain.ATTENUATION,), produces_domain=PRESERVE,
-			locality=Locality.SINOGRAM, bounded_views_from=(ProjOrder,),
+			bounded_views_from=(ProjOrder,),
 			mutates_input=True,
 		)
 
@@ -67,7 +65,6 @@ class BarrierStage(Stage):
 	contract = StageContract(
 		accepts=(ProjOrder,), produces=PRESERVE,
 		accepts_domain=(DataDomain.ATTENUATION,), produces_domain=PRESERVE,
-		locality=Locality.PROJECTION,
 	)
 
 	def run(self, state):
@@ -76,7 +73,7 @@ class BarrierStage(Stage):
 
 def pipeline(stages, workers=1):
 	return Pipeline(
-		stages, scan=scan_config(), initial_layout=ProjOrder,
+		stages, initial_layout=ProjOrder,
 		initial_domain=DataDomain.ATTENUATION, bounded_workers=workers,
 	)
 
@@ -88,7 +85,7 @@ def test_planner_groups_adjacent_bounded_stages_and_stops_at_barrier():
 		BarrierStage(),
 		AddSinogramStage("third", 3),
 	]
-	plan = pipeline(stages).plan
+	plan = validate_pipeline(stages, scan_config(), initial_layout=ProjOrder, initial_domain=DataDomain.ATTENUATION)
 
 	assert [(item.start, item.stop, item.kind) for item in plan.segments] == [
 		(0, 2, ExecutionKind.BOUNDED_SINOGRAM),
@@ -98,29 +95,40 @@ def test_planner_groups_adjacent_bounded_stages_and_stops_at_barrier():
 
 
 def test_segment_gathers_once_per_row_for_whole_chain(monkeypatch):
-	import lftomo.pipeline.execution as execution
-
 	array = np.zeros((12, 4, 8), dtype=np.float32)
-	calls = []
-	original = execution.sinogram_scratch
-	monkeypatch.setattr(execution, "sinogram_scratch", lambda data, layout, index:
-		calls.append(index) or original(data, layout, index))
+	stages = [AddSinogramStage("first", 1), AddSinogramStage("second", 2)]
+	rows = [[], []]
+	for index, stage in enumerate(stages):
+		original = stage.run_sinogram
+		monkeypatch.setattr(stage, "run_sinogram", lambda row, state, i=index, run=original:
+			rows[i].append(id(row)) or run(row, state))
 
-	result = pipeline([
-		AddSinogramStage("first", 1), AddSinogramStage("second", 2),
-	]).run(state(array, ProjOrder))
+	result = pipeline(stages).run(state(array, ProjOrder))
 
-	assert calls == [0, 1, 2, 3]
+	assert rows[0] == rows[1]
+	assert len(rows[0]) == array.shape[1]
 	np.testing.assert_array_equal(result.working_array, 3)
 
 
-def test_bounded_worker_limit_caps_live_row_scratch():
+def test_ndarray_only_bounded_execution_is_serial_and_hermetic():
 	activity = {"lock": threading.Lock(), "current": 0, "peak": 0}
 	array = np.zeros((12, 6, 8), dtype=np.float32)
 
 	pipeline([AddSinogramStage("add", 1, activity)], workers=2).run(state(array, ProjOrder))
 
-	assert 1 < activity["peak"] <= 2
+	assert activity["peak"] == 1
+
+
+def test_bounded_chain_processes_only_assigned_rows_once():
+	array = np.zeros((12, 4, 8), dtype=np.float32)
+	input_state = state(array, ProjOrder)
+	input_state.work_range = Y.drange(1, 4, 2)
+	run_bounded_sinogram_segment(
+		input_state, [AddSinogramStage("first", 1), AddSinogramStage("second", 2)],
+	)
+	expected = np.zeros_like(array)
+	expected[:, 1:4:2, :] = 3
+	np.testing.assert_array_equal(array, expected)
 
 
 def test_real_vo_chain_matches_contiguous_sinogram_execution():
@@ -139,11 +147,11 @@ def test_real_vo_chain_matches_contiguous_sinogram_execution():
 	]
 
 	Pipeline(
-		stages_sino, scan=scan_config(24), initial_layout=SinoOrder,
+		stages_sino, initial_layout=SinoOrder,
 		initial_domain=DataDomain.ATTENUATION,
 	).run(state(sino, SinoOrder))
 	proj_pipeline = Pipeline(
-		stages_proj, scan=scan_config(24), initial_layout=ProjOrder,
+		stages_proj, initial_layout=ProjOrder,
 		initial_domain=DataDomain.ATTENUATION,
 	)
 	proj_pipeline.run(state(projection, ProjOrder))

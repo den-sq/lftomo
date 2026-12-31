@@ -1,9 +1,10 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
+from lftomo.config import Recon, StageConfig
 from lftomo.pipeline import (
 	Backend,
+	LocalArray,
 	BackendCompatibilityError,
 	DaskStubBackend,
 	MissingArtifactError,
@@ -11,7 +12,6 @@ from lftomo.pipeline import (
 	MutationForkError,
 	NumpyBackend,
 	Pipeline,
-	PipelineState,
 	ResourceHints,
 	ShapeCompatibilityError,
 	Stage,
@@ -19,18 +19,11 @@ from lftomo.pipeline import (
 	validate_pipeline,
 )
 from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
 def scan_config():
-	return Scan(
-		energy_keV=24,
-		pixel_size_um=1.3,
-		n_projections=3,
-		degrees_per_fov=180,
-		detector=Detector(pixel_size_um=1.3),
-		acquisition=Acquisition(n_projections=3, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-	)
+	return synthetic_scan(3, pixel_size_um=1.3, energy_keV=24)
 
 
 def recon_config():
@@ -49,8 +42,8 @@ class ContractStage(Stage):
 
 
 def state_for(backend=None):
-	return PipelineState(
-		working_array=np.zeros((3, 4, 5), dtype=np.float32),
+	return attach_source_geometry(
+		working_array=LocalArray(np.zeros((3, 4, 5), dtype=np.float32), ProjOrder(3, 4, 5)),
 		scan=scan_config(),
 		recon=recon_config(),
 		backend=backend or NumpyBackend(),
@@ -59,23 +52,34 @@ def state_for(backend=None):
 
 def test_valid_noop_pipeline_builds_for_numpy_and_dask_stub():
 	stages = [
-		ContractStage("read", StageContract(expected_input=ProjOrder, produced_output=ProjOrder)),
-		ContractStage("echo", StageContract(expected_input=ProjOrder, produced_output=ProjOrder)),
+		ContractStage("read", StageContract(accepts=(ProjOrder,), produces=ProjOrder)),
+		ContractStage("echo", StageContract(accepts=(ProjOrder,), produces=ProjOrder)),
 	]
 
 	for backend in (NumpyBackend(), DaskStubBackend()):
-		pipeline = Pipeline(stages, backend=backend, scan=scan_config())
+		pipeline = Pipeline(stages, backend=backend, )
 		result = pipeline.run(state_for(backend))
 		assert result.backend.name == backend.name
 
 
 def test_shape_mismatch_identifies_stage_and_field():
 	stages = [
-		ContractStage("read", StageContract(expected_input=ProjOrder, produced_output=SinoOrder)),
-		ContractStage("recon", StageContract(expected_input=ReconOrder, produced_output=ReconOrder)),
+		ContractStage("read", StageContract(accepts=(ProjOrder,), produces=SinoOrder)),
+		ContractStage("recon", StageContract(accepts=(ReconOrder,), produces=ReconOrder)),
 	]
 
-	with pytest.raises(ShapeCompatibilityError, match="1:recon: expected_input"):
+	with pytest.raises(ShapeCompatibilityError, match="1:recon: accepts"):
+		validate_pipeline(stages, scan_config())
+
+
+def test_shape_mismatch_uses_stable_stage_occurrence_id_when_available():
+	stages = [
+		ContractStage("read", StageContract(accepts=(ProjOrder,), produces=SinoOrder)),
+		ContractStage("recon", StageContract(accepts=(ReconOrder,), produces=ReconOrder)),
+	]
+	stages[1].occurrence_id = "final-recon"
+
+	with pytest.raises(ShapeCompatibilityError, match="final-recon:recon: accepts"):
 		validate_pipeline(stages, scan_config())
 
 

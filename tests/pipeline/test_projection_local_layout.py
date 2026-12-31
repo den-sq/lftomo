@@ -1,27 +1,25 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import DataDomain, MaterializationKind, Pipeline, PipelineState, validate_pipeline
+from lftomo.pipeline import LocalArray, DataDomain, Pipeline
 from lftomo.pipeline.stages import (
 	BilateralFilterStage,
 	BronnikovAidedCorrectionStage,
-	FourierWaveletStripeStage,
 	HelicalIndexRemapStage,
 	ManualCenterStage,
 	MovementCorrectStage,
+	NegativeLogStage,
 	PaganinPhaseAbsorptionStage,
 	PaganinStage,
 	SkewCorrectStage,
 	TaperBlendedNormalizeStage,
 	ThetaSwitchNormalizeStage,
 	WeightedNormalizeStage,
-	create_stage,
+	ZingerFilterStage,
 )
-from lftomo.runner import load_recon
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.util.shapes import ProjOrder, SinoOrder, Theta
+from tests.sample_data import attach_source_geometry
 
 
 def scan_config(n_projections=3, rows=2, columns=4):
@@ -41,15 +39,15 @@ def scan_config(n_projections=3, rows=2, columns=4):
 	)
 
 
-def state(array, layout, config=None):
+def state(array, layout, config=None, **geometry):
 	config = config or StageConfig(kind="test")
-	return PipelineState(
-		working_array=array,
+	return attach_source_geometry(
+		working_array=LocalArray(array, layout(*array.shape)),
 		scan=scan_config(array.shape[0] if layout is ProjOrder else array.shape[1],
 			array.shape[1] if layout is ProjOrder else array.shape[0], array.shape[2]),
 		recon=Recon(pipeline=[config]),
-		layout=layout,
 		domain=DataDomain.TRANSMISSION,
+		**geometry,
 	)
 
 
@@ -61,6 +59,7 @@ def state(array, layout, config=None):
 	PaganinPhaseAbsorptionStage(),
 	BronnikovAidedCorrectionStage(alpha=2),
 	BilateralFilterStage(),
+	ZingerFilterStage(),
 	SkewCorrectStage(),
 	MovementCorrectStage(),
 	HelicalIndexRemapStage(enabled=False),
@@ -68,12 +67,6 @@ def state(array, layout, config=None):
 ])
 def test_projection_local_migrations_advertise_both_layouts(stage):
 	assert stage.contract.accepts == (ProjOrder, SinoOrder)
-
-
-def test_fourier_wavelet_declares_bounded_projection_view_capability():
-	contract = FourierWaveletStripeStage(level=2).contract
-	assert contract.accepts == (SinoOrder,)
-	assert contract.bounded_views_from == (ProjOrder,)
 
 
 def test_state_layout_drives_normalization_without_constructor_order():
@@ -106,26 +99,80 @@ def test_state_layout_drives_paganin_without_constructor_order():
 	np.testing.assert_allclose(projection, sinogram.transpose(1, 0, 2), rtol=1e-6, atol=1e-6)
 
 
-def test_legacy_order_flag_is_checked_not_applied():
-	stage = ThetaSwitchNormalizeStage(order="sinogram")
-	with pytest.raises(ValueError, match="disagrees with PipelineState.layout"):
-		stage.run(state(np.ones((3, 2, 4), dtype=np.float32), ProjOrder))
-
-
-def test_phase_contrast_canonical_plans_projection_order_without_injection():
-	path = Path(__file__).parents[2] / "lftomo" / "pipelines" / "phase-contrast-canonical.yaml"
-	recon, _ = load_recon(path)
-	stages = [create_stage(config) for config in recon.pipeline]
-	plan = validate_pipeline(stages, scan_config(1969, 4440, 5008), mode="complete")
-
-	recon_step = next(step for step in plan.steps if step.stage_name == "recon.gridrec")
-	assert all(
-		step.output_layout is ProjOrder
-		for step in plan.steps
-		if step.index < recon_step.index
+def test_serial_phase_processes_only_assigned_projections_once():
+	working = np.full((4, 2, 3), 0.5, dtype=np.float32)
+	current = state(
+		working, ProjOrder, theta_start=1, theta_stride=2, physical_theta=8,
 	)
-	assert recon_step.input_layout is ProjOrder
-	assert recon_step.materializations[0].kind is MaterializationKind.TOMOPY_BOUNDARY
+	current.work_range = Theta.drange(1, 4, 2)
+	expected = working.copy()
+	expected[1:4:2] = -np.log(expected[1:4:2])
+	assert NegativeLogStage().run(current) is current
+	np.testing.assert_allclose(working, expected)
+
+
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("padded", [False, True])
+def test_zinger_strict_threshold_preserves_bright_edges_and_dark_pixels(layout, padded):
+	projection = np.ones((1, 7, 9), dtype=np.float32)
+	projection[:, :, 5:] = 3
+	projection[0, 2, 2] = 1.5
+	projection[0, 4, 2] = np.nextafter(np.float32(1.5), np.float32(np.inf))
+	projection[0, 0, 0] = 4
+	projection[0, 6, 8] = 9
+	projection[0, 2, 7] = 0.2
+	expected = projection.copy()
+	expected[0, 4, 2] = 1
+	expected[0, 0, 0] = 1
+	expected[0, 6, 8] = 3
+	working = projection if layout is ProjOrder else projection.transpose(1, 0, 2).copy()
+	current = state(working, layout)
+	if padded:
+		current.source_window = current.source_window.rescope(
+			pad=ProjOrder(0, 2, 0), pad_after=ProjOrder(0, 1, 0),
+		)
+		expected[0, 0, 0] = projection[0, 0, 0]
+		expected[0, 6, 8] = projection[0, 6, 8]
+
+	assert ZingerFilterStage().run(current) is current
+
+	actual = working if layout is ProjOrder else working.transpose(1, 0, 2)
+	np.testing.assert_array_equal(actual, expected)
+	assert current.domain is DataDomain.TRANSMISSION
+
+
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+def test_zinger_uses_original_plane_medians_before_replacing_neighbors(layout):
+	projection = np.array([[[1, 1, 1], [1, 4, 8], [1, 1, 4]]], dtype=np.float32)
+	# The middle-right pixel has original median 4. Recomputing after the
+	# centre replacement would instead give it median 1.
+	expected = np.array([[[1, 1, 1], [1, 1, 4], [1, 1, 4]]], dtype=np.float32)
+	working = projection if layout is ProjOrder else projection.transpose(1, 0, 2).copy()
+
+	ZingerFilterStage().run(state(working, layout))
+
+	actual = working if layout is ProjOrder else working.transpose(1, 0, 2)
+	np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("layout", [ProjOrder, SinoOrder])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_zinger_respects_strided_assigned_projections_and_disabled_state(layout, enabled):
+	projection = np.broadcast_to(
+		(np.arange(4, dtype=np.float32) / 10 + 1)[:, None, None], (4, 5, 7),
+	).copy()
+	projection[:, 2, 3] *= 4
+	expected = projection.copy()
+	if enabled:
+		expected[1:4:2, 2, 3] = expected[1:4:2, 2, 2]
+	working = projection if layout is ProjOrder else projection.transpose(1, 0, 2).copy()
+	current = state(working, layout, theta_start=1, theta_stride=2, physical_theta=8)
+	current.work_range = Theta.drange(1, 4, 2)
+
+	assert ZingerFilterStage(enabled=enabled).run(current) is current
+
+	actual = working if layout is ProjOrder else working.transpose(1, 0, 2)
+	np.testing.assert_array_equal(actual, expected)
 
 
 def test_pipeline_preserves_projection_layout_through_manual_center():

@@ -2,142 +2,212 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import os
+from typing import Literal
 
 import numpy as np
+from pydantic import Field, PositiveInt, TypeAdapter, ValidationError, model_validator
 
-from lftomo.config import StageConfig
-from lftomo.pipeline.core import Locality, PipelineState, ResourceHints, Stage, StageContract
+from lftomo.pipeline.core import (
+	BufferSpec, OutputRequest, PipelineState,
+	ResourceHints,
+	Stage,
+	StageContract,
+	StageParams,
+	allocate_output,
+	commit_output,
+)
 from lftomo.pipeline.domains import DataDomain
-from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder
+from lftomo.pipeline.runtime import ASTRA_RUNTIME_REQUIREMENT, tomopy_requirement
+from lftomo.util.shapes import ProjOrder, ReconOrder, SinoOrder, X
+from lftomo.util.window import TomoWindow
 
 
-def _state_sinogram_order(state: PipelineState, configured: bool | None, name: str) -> bool:
-	"""Resolve the TomoPy flag from state, retaining unknown-fragment compatibility."""
+class _ReconstructionParams(StageParams):
+	center: float | list[float] | None = None
+	circle_mask: bool = True
+	circle_mask_ratio: float = Field(default=1.0, gt=0, le=1)
+	circle_mask_value: float = 0.0
+	filter_name: str = "shepp"
+	filter_parameters: list[float] | tuple[float, ...] | None = None
+	edge_buffer_left: int = Field(default=0, ge=0)
+	edge_buffer_right: int = Field(default=0, ge=0)
+	output_width: int | None = Field(default=None, ge=1)
 
-	if state.layout is None:
-		return configured or False
-	resolved = state.layout is SinoOrder
-	if configured is not None and configured != resolved:
-		raise ValueError(f"{name} sinogram_order compatibility flag disagrees with PipelineState.layout")
-	return resolved
+
+def _gridrec_grid(width: int) -> int:
+	"""Gridrec's Fourier grid edge for a detector width: gridrec.c's ``for (pdim = 16; pdim < dx; pdim *= 2)``."""
+	return max(16, 1 << (int(width) - 1).bit_length())
+
+
+def _check_lateral_pad(width: int, pad: int) -> None:
+	"""Reject a lateral pad that more than doubles the Fourier grid, which would quadruple its memory or more."""
+	limit = (2 * _gridrec_grid(width) - width) // 2
+	if pad > limit:
+		raise ValueError(
+			f"gridrec lateral_pad {pad} more than doubles the {_gridrec_grid(width)}-point Fourier grid "
+			f"of {width} reconstructed columns; use at most {limit}"
+		)
 
 
 class GridrecStage(Stage):
 	"""Reconstruct projection or sinogram-order data with TomoPy gridrec."""
 
 	name = "recon.gridrec"
+	contract = StageContract(
+		accepts=(ProjOrder, SinoOrder),
+		tomopy_input_materialization=True,
+		prefers=SinoOrder,
+		produces=ReconOrder,
+		accepts_domain=(DataDomain.ATTENUATION,),
+		produces_domain=DataDomain.RECON,
+		window_axes=("Y",),
+		consumes_artifacts=("center",),
+		runtime_requirements=(tomopy_requirement("circ_mask", "recon"),),
+	)
 
-	def __init__(
-		self,
-		center: float | list[float] | None = None,
-		sinogram_order: bool | None = None,
-		ncore: int | None = None,
-		ncore_from_machine: bool = False,
-		circle_mask: bool = True,
-		circle_mask_ratio: float = 1.0,
-		circle_mask_value: float = 0.0,
-		filter_name: str = "shepp",
-		filter_parameters: list[float] | tuple[float, ...] | None = None,
-		iterations: int | None = None,
-		edge_buffer_left: int = 0,
-		edge_buffer_right: int = 0,
-		edge_buffer_input: bool = False,
-		output_width: int | None = None,
-		angle_endpoint: bool = False,
-	):
-		if ncore is not None and ncore < 1:
-			raise ValueError("gridrec ncore must be positive")
-		if not 0 < circle_mask_ratio <= 1:
-			raise ValueError("gridrec circle_mask_ratio must be in (0, 1]")
-		if iterations not in (None, 1):
-			raise ValueError("gridrec is non-iterative; iterations may only be 1")
-		if edge_buffer_left < 0 or edge_buffer_right < 0:
-			raise ValueError("gridrec edge buffers cannot be negative")
-		if output_width is not None and output_width < 1:
-			raise ValueError("gridrec output_width must be positive")
-		self.center = center
-		self.sinogram_order = sinogram_order
-		self.ncore = (os.cpu_count() or 1) if ncore_from_machine else ncore
-		self.circle_mask = circle_mask
-		self.circle_mask_ratio = circle_mask_ratio
-		self.circle_mask_value = circle_mask_value
-		self.filter_name = filter_name
-		self.filter_parameters = filter_parameters
-		self.edge_buffer_left = edge_buffer_left
-		self.edge_buffer_right = edge_buffer_right
-		self.edge_buffer_input = edge_buffer_input
-		self.output_width = output_width
-		self.angle_endpoint = angle_endpoint
-		self.contract = StageContract(
-			expected_input=SinoOrder if sinogram_order else ProjOrder,
-			produced_output=ReconOrder,
-			accepts=(ProjOrder, SinoOrder),
-			prefers=SinoOrder,
-			produces=ReconOrder,
-			accepts_domain=(DataDomain.ATTENUATION,),
-			produces_domain=DataDomain.RECON,
-			locality=Locality.SINOGRAM,
-			window_axes=("Y",),
-			consumes_artifacts=() if center is not None else ("center",),
-			resources=ResourceHints(memory_multiplier=2.0, preferred_cpus=self.ncore),
-		)
+	class Params(_ReconstructionParams):
+		ncore: PositiveInt | None = None
+		iterations: Literal[1] | None = None
+		edge_buffer_input: bool = False
+		lateral_pad: int = Field(default=0, ge=0)
+		"""Edge-replicated columns added on each side of every reconstructed sinogram.
+
+		For local (region-of-interest) tomography the specimen extends past the detector; replicating the edge
+		columns suppresses the truncation rim and cupping at the field-of-view edge. The center moves with the
+		padding and the output frame is unchanged. The padded width may at most double Gridrec's Fourier grid."""
+
+		@model_validator(mode="before")
+		@classmethod
+		def resolve_machine_cores(cls, values):
+			values = dict(values)
+			if values.pop("ncore_from_machine", False):
+				# Validate the supplied value before applying the existing override.
+				if values.get("ncore") is not None:
+					try:
+						TypeAdapter(PositiveInt).validate_python(values["ncore"])
+					except ValidationError as error:
+						raise ValueError(f"ncore: {error.errors()[0]['msg']}") from error
+				values["ncore"] = os.cpu_count() or 1
+			return values
 
 	@classmethod
-	def from_config(cls, config: StageConfig) -> "GridrecStage":
-		return cls(**config.params)
+	def contract_for(cls, params: Params) -> StageContract:
+		return replace(
+			cls.contract,
+			consumes_artifacts=() if params.center is not None else ("center",),
+			resources=replace(cls.contract.resources, preferred_cpus=params.ncore),
+		)
 
 	def _angles(self, state: PipelineState, theta_count: int) -> np.ndarray:
-		angles = state.artifacts.get("angles")
-		if angles is None:
-			acquisition = state.scan.acquisition
-			angles = np.linspace(
-				np.deg2rad(acquisition.rotation_start_deg),
-				np.deg2rad(acquisition.rotation_end_deg),
-				theta_count,
-				endpoint=self.angle_endpoint,
-				dtype=np.float32,
-			)
+		angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
 		angles = np.asarray(angles, dtype=np.float32)
 		if angles.ndim != 1 or len(angles) != theta_count:
 			raise ValueError(f"gridrec requires {theta_count} one-dimensional projection angles")
 		return angles
 
-	def _center(self, state: PipelineState, slice_count: int) -> float | np.ndarray:
-		center = self.center if self.center is not None else state.artifacts.get("center")
+	def _center_source(self, artifacts):
+		return self.params.center if self.params.center is not None else artifacts.get("center")
+
+	def _center(
+		self, state: PipelineState, slice_count: int, input_y: slice,
+	) -> float | np.ndarray:
+		center = self._center_source(state.artifacts)
 		if center is None:
 			raise ValueError("recon.gridrec requires a center parameter or center artifact")
 		values = np.asarray(center, dtype=np.float32)
 		if values.ndim == 0:
 			return float(values)
+		if self.params.center is None and values.ndim == 1 \
+				and len(values) == state.working_array.shape.Y:
+			values = values[input_y]
 		if values.ndim != 1 or len(values) != slice_count:
 			raise ValueError(f"gridrec center array must contain one value for each of {slice_count} slices")
 		return values
 
-	def _prepare_input(self, data: np.ndarray,
-			center: float | np.ndarray) -> tuple[np.ndarray, float | np.ndarray]:
-		if not self.edge_buffer_input:
-			return data, center
-		left = self.edge_buffer_left
-		right = data.shape[2] - self.edge_buffer_right
-		if left >= right:
-			raise ValueError("gridrec edge buffers remove the entire reconstruction width")
-		return data[:, :, left:right], center
+	def _input_view(
+		self, state: PipelineState, data: np.ndarray, layout, input_x: slice,
+	) -> tuple[np.ndarray, slice]:
+		input_y = state.source_window.internal.axis_slice("Y")
+		return data[layout.point_index(Y=input_y, X=input_x)], input_y
 
-	def _crop(self, reconstruction: np.ndarray) -> np.ndarray:
-		if not self.edge_buffer_input:
-			left = self.edge_buffer_left
-			right = reconstruction.shape[2] - self.edge_buffer_right
-			if left >= right:
-				raise ValueError("gridrec edge buffers remove the entire reconstruction width")
-			reconstruction = reconstruction[:, :, left:right]
-		if self.output_width is not None:
-			if self.output_width > reconstruction.shape[2]:
+	def _input_window(self, source_window: TomoWindow) -> TomoWindow:
+		"""The part of the source window this Stage reconstructs: without edge-buffer columns when they are input."""
+
+		if not getattr(self.params, "edge_buffer_input", False):
+			return source_window
+		return source_window.with_crop(X(self.params.edge_buffer_left), X(self.params.edge_buffer_right))
+
+	def output_geometry(
+		self, source_shape: ProjOrder | SinoOrder,
+		source_window: TomoWindow,
+	) -> tuple[ReconOrder, ReconOrder, slice, slice]:
+		"""Return allocation/output shapes and their input/output X views."""
+
+		width = source_window.recon_shape().X
+		edge_buffer_input = getattr(self.params, "edge_buffer_input", False)
+		edge_stop = width - self.params.edge_buffer_right
+		if self.params.edge_buffer_left >= edge_stop:
+			raise ValueError("gridrec edge buffers remove the entire reconstruction width")
+		input_start, input_stop = (
+			(self.params.edge_buffer_left, edge_stop) if edge_buffer_input else (0, width)
+		)
+		_check_lateral_pad(input_stop - input_start, getattr(self.params, "lateral_pad", 0))
+		output_start, output_stop = (
+			(0, input_stop - input_start)
+			if edge_buffer_input else (self.params.edge_buffer_left, edge_stop)
+		)
+		if self.params.output_width is not None:
+			if self.params.output_width > output_stop - output_start:
 				raise ValueError("gridrec output_width exceeds the reconstructed width")
-			extra = reconstruction.shape[2] - self.output_width
-			start = extra // 2
-			reconstruction = reconstruction[:, :, start:start + self.output_width]
-		return reconstruction
+			output_start += (output_stop - output_start - self.params.output_width) // 2
+			output_stop = output_start + self.params.output_width
+
+		input_window = self._input_window(source_window)
+		allocation = input_window.recon_shape()
+		output_window = input_window.with_crop(
+			X(output_start), X(input_window.shape.X - output_stop),
+		)
+		output = allocation - X(allocation.X - output_window.shape.X)
+		input_offset = source_window.internal.axis_slice("X").start
+		return (
+			allocation, output,
+			slice(input_offset + input_start, input_offset + input_stop),
+			slice(output_start, output_stop),
+		)
+
+	def _geometry(self, input_spec):
+		return self.output_geometry(input_spec.shape, input_spec.source_window)
+
+	def output_request(self, input_spec):
+		allocation, output, _, _ = input_spec._geometry
+		# Projection-order normalized input may back the output only where the
+		# Stage materializes TomoPy's input first; a lateral pad copies it in any layout.
+		aliased = (
+			self.materializes_tomopy_input and input_spec.layout is ProjOrder and input_spec.role == "normalized"
+		)
+		return OutputRequest(
+			buffer_spec=BufferSpec(output, np.float32),
+			allocation_spec=BufferSpec(allocation, np.float32) if allocation != output else None,
+			role="reconstruction", reuse_from=("raw_staging", "reconstruction"),
+			alias_input="tomopy_input_materialization" if aliased else None,
+		)
+
+	def _finish_reconstruction(
+		self, state: PipelineState, request, output, target: np.ndarray, tomopy,
+		output_x: slice, *, ncore: int | None,
+	) -> PipelineState:
+		if self.params.circle_mask:
+			tomopy.circ_mask(
+				target,
+				axis=0,
+				ratio=self.params.circle_mask_ratio,
+				val=self.params.circle_mask_value,
+				ncore=ncore,
+			)
+		cropped = output[ReconOrder.point_index(X=output_x)]
+		return commit_output(state, cropped, request)
 
 	def run(self, state: PipelineState) -> PipelineState:
 		if state.backend.name != "numpy":
@@ -145,37 +215,47 @@ class GridrecStage(Stage):
 		data = np.asarray(state.working_array)
 		if data.ndim != 3:
 			raise ValueError("recon.gridrec expects a three-dimensional tomography array")
-		sinogram_order = _state_sinogram_order(state, self.sinogram_order, self.name)
-		theta_axis = 1 if sinogram_order else 0
-		slice_axis = 0 if sinogram_order else 1
-		angles = self._angles(state, data.shape[theta_axis])
-		center = self._center(state, data.shape[slice_axis])
-		data, center = self._prepare_input(data, center)
+		layout = state.layout
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		allocation_shape, _, input_x, output_x = input_spec._geometry
+		data, input_y = self._input_view(state, data, layout, input_x)
+		sinogram_order = layout is SinoOrder
+		angles = self._angles(state, data.shape[layout.axis_of("Theta")])
+		center = self._center(state, data.shape[layout.axis_of("Y")], input_y)
+
+		pad = self.params.lateral_pad
+		if pad:
+			# The padded sinograms are TomoPy's contiguous working input, so TomoPy does not copy them again.
+			# Projection-order output may alias this input (output_request), so the copy must be
+			# complete before anything writes the output: keep it ahead of the allocation and tomopy.recon.
+			data = np.pad(
+				state.working_array.shape.transposed_view(data, SinoOrder),
+				((0, 0), (0, 0), (pad, pad)), mode="edge",
+			)
+			sinogram_order = True
 
 		import tomopy
 
-		kwargs = {"filter_name": self.filter_name}
-		if self.filter_parameters is not None:
-			kwargs["filter_par"] = self.filter_parameters
-		reconstruction = tomopy.recon(
+		# The output frame is the unpadded one: TomoPy's num_gridx x num_gridy frame is the middle of the padded one.
+		kwargs = {"filter_name": self.params.filter_name,
+			"num_gridx": allocation_shape.Z, "num_gridy": allocation_shape.X}
+		if self.params.filter_parameters is not None:
+			kwargs["filter_par"] = self.params.filter_parameters
+		output, target = allocate_output(state, request)
+		tomopy.recon(
 			data,
 			angles,
-			center=center,
+			center=center + pad,
 			sinogram_order=sinogram_order,
 			algorithm="gridrec",
-			ncore=self.ncore,
+			ncore=self.params.ncore,
+			init_recon=target,
 			**kwargs,
 		)
-		reconstruction = np.asarray(reconstruction, dtype=np.float32)
-		if self.circle_mask:
-			reconstruction = tomopy.circ_mask(
-				reconstruction,
-				axis=0,
-				ratio=self.circle_mask_ratio,
-				val=self.circle_mask_value,
-				ncore=self.ncore,
-			)
-		return state.with_array(self._crop(np.asarray(reconstruction, dtype=np.float32)))
+		return self._finish_reconstruction(
+			state, request, output, target, tomopy, output_x, ncore=self.params.ncore,
+		)
 
 
 class AstraCudaStage(GridrecStage):
@@ -183,58 +263,33 @@ class AstraCudaStage(GridrecStage):
 
 	method = ""
 	iterative = False
+	contract = replace(
+		GridrecStage.contract,
+		resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+		runtime_requirements=(
+			tomopy_requirement("astra", "circ_mask", "recon"),
+			ASTRA_RUNTIME_REQUIREMENT,
+		),
+	)
 
-	def __init__(
-		self,
-		center: float | list[float] | None = None,
-		sinogram_order: bool | None = None,
-		iterations: int = 1,
-		proj_type: str = "cuda",
-		extra_options: dict | None = None,
-		circle_mask: bool = True,
-		circle_mask_ratio: float = 1.0,
-		circle_mask_value: float = 0.0,
-		filter_name: str = "butterworth",
-		filter_parameters: list[float] | tuple[float, ...] | None = (0.2, 2),
-		edge_buffer_left: int = 0,
-		edge_buffer_right: int = 0,
-		output_width: int | None = None,
-	):
-		if iterations < 1:
-			raise ValueError("ASTRA iterations must be positive")
-		super().__init__(
-			center=center,
-			sinogram_order=sinogram_order,
-			ncore=1,
-			circle_mask=circle_mask,
-			circle_mask_ratio=circle_mask_ratio,
-			circle_mask_value=circle_mask_value,
-			filter_name=filter_name,
-			filter_parameters=filter_parameters,
-			edge_buffer_left=edge_buffer_left,
-			edge_buffer_right=edge_buffer_right,
-			output_width=output_width,
-		)
-		self.iterations = iterations
-		self.proj_type = proj_type
-		self.extra_options = extra_options or {}
-		self.contract = StageContract(
-			expected_input=SinoOrder if sinogram_order else ProjOrder,
-			produced_output=ReconOrder,
-			accepts=(ProjOrder, SinoOrder),
-			prefers=SinoOrder,
-			produces=ReconOrder,
-			accepts_domain=(DataDomain.ATTENUATION,),
-			produces_domain=DataDomain.RECON,
-			locality=Locality.SINOGRAM,
-			window_axes=("Y",),
-			consumes_artifacts=self.contract.consumes_artifacts,
-			resources=ResourceHints(memory_multiplier=3.0, preferred_cpus=1, requires_gpu=True),
-		)
+	class Params(_ReconstructionParams):
+		iterations: int = Field(default=1, ge=1)
+		proj_type: str = "cuda"
+		extra_options: dict = Field(default_factory=dict)
+		filter_name: str = "butterworth"
+		filter_parameters: list[float] | tuple[float, ...] | None = (0.2, 2)
+
+		@model_validator(mode="before")
+		@classmethod
+		def normalize_options(cls, values):
+			values = dict(values)
+			if values.get("extra_options") is None:
+				values["extra_options"] = {}
+			return values
 
 	@classmethod
-	def from_config(cls, config: StageConfig) -> "AstraCudaStage":
-		return cls(**config.params)
+	def contract_for(cls, params: Params) -> StageContract:
+		return replace(cls.contract, consumes_artifacts=() if params.center is not None else ("center",))
 
 	def run(self, state: PipelineState) -> PipelineState:
 		if not state.backend.supports_gpu:
@@ -242,44 +297,42 @@ class AstraCudaStage(GridrecStage):
 		data = np.asarray(state.working_array)
 		if data.ndim != 3:
 			raise ValueError(f"{self.name} expects a three-dimensional tomography array")
-		sinogram_order = _state_sinogram_order(state, self.sinogram_order, self.name)
-		theta_axis = 1 if sinogram_order else 0
-		slice_axis = 0 if sinogram_order else 1
-		angles = self._angles(state, data.shape[theta_axis])
-		center = self._center(state, data.shape[slice_axis])
+		layout = state.layout
+		input_spec = self._input(state)
+		request = self.output_request(input_spec)
+		_, _, input_x, output_x = input_spec._geometry
+		data, input_y = self._input_view(state, data, layout, input_x)
+		sinogram_order = layout is SinoOrder
+		angles = self._angles(state, data.shape[layout.axis_of("Theta")])
+		center = self._center(state, data.shape[layout.axis_of("Y")], input_y)
 
 		import tomopy
 
 		options = {
-			"proj_type": self.proj_type,
+			"proj_type": self.params.proj_type,
 			"method": self.method,
-			"extra_options": dict(self.extra_options),
+			"extra_options": dict(self.params.extra_options),
 		}
 		if self.iterative:
-			options["num_iter"] = self.iterations
-		kwargs = {"filter_name": self.filter_name}
-		if self.filter_parameters is not None:
-			kwargs["filter_par"] = self.filter_parameters
-		reconstruction = tomopy.recon(
+			options["num_iter"] = self.params.iterations
+		kwargs = {"filter_name": self.params.filter_name}
+		if self.params.filter_parameters is not None:
+			kwargs["filter_par"] = self.params.filter_parameters
+		output, target = allocate_output(state, request)
+		tomopy.recon(
 			data,
 			angles,
 			center=center,
 			sinogram_order=sinogram_order,
 			algorithm=tomopy.astra,
 			ncore=1,
+			init_recon=target,
 			options=options,
 			**kwargs,
 		)
-		reconstruction = np.asarray(reconstruction, dtype=np.float32)
-		if self.circle_mask:
-			reconstruction = tomopy.circ_mask(
-				reconstruction,
-				axis=0,
-				ratio=self.circle_mask_ratio,
-				val=self.circle_mask_value,
-				ncore=1,
-			)
-		return state.with_array(self._crop(np.asarray(reconstruction, dtype=np.float32)))
+		return self._finish_reconstruction(
+			state, request, output, target, tomopy, output_x, ncore=1,
+		)
 
 
 class FPCudaStage(AstraCudaStage):

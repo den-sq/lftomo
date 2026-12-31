@@ -1,22 +1,20 @@
 import numpy as np
 import pytest
 
-from lftomo.config import Acquisition, Detector, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import Pipeline, PipelineState
+from lftomo.config import Recon, StageConfig
+from lftomo.pipeline import LocalArray, Pipeline, run_sinogram_stage
 from lftomo.pipeline.stages import STAGE_REGISTRY, create_stage
-from lftomo.util.shapes import ProjOrder
+from lftomo.storage import PipelineRunContext
+from lftomo.util.shapes import ProjOrder, SinoOrder
+from tests.sample_data import attach_source_geometry, synthetic_scan
 
 
-def _state(array, config):
-	return PipelineState(
-		working_array=array,
-		scan=Scan(
-			energy_keV=20, pixel_size_um=1, n_projections=array.shape[1], degrees_per_fov=180,
-			detector=Detector(pixel_size_um=1),
-			acquisition=Acquisition(n_projections=array.shape[1], rotation_end_deg=180),
-			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
-		),
+def _state(array, layout, config, **geometry):
+	return attach_source_geometry(
+		working_array=LocalArray(array, layout(*array.shape)),
+		scan=synthetic_scan(array.shape[layout.axis_of("Theta")]),
 		recon=Recon(pipeline=[config]),
+		**geometry,
 	)
 
 
@@ -40,7 +38,7 @@ def test_registered_vo_stage_mutates_tier1_striped_sinogram(algorithm, params):
 	working = _striped_fixture()
 	before = working.copy()
 
-	result = Pipeline([create_stage(config)]).run(_state(working, config))
+	result = Pipeline([create_stage(config)]).run(_state(working, SinoOrder, config))
 
 	stage = create_stage(config)
 	assert f"stripe.{algorithm}" in STAGE_REGISTRY
@@ -49,7 +47,7 @@ def test_registered_vo_stage_mutates_tier1_striped_sinogram(algorithm, params):
 	assert stage.contract.required_metadata == ()
 	assert stage.contract.consumes_artifacts == ()
 	assert stage.contract.produces_artifacts == ()
-	assert result.working_array is working
+	assert np.asarray(result.working_array) is working
 	assert np.isfinite(working).all()
 	assert not np.array_equal(working, before)
 
@@ -60,16 +58,46 @@ def test_fourier_wavelet_projection_order_matches_sinogram_order():
 	sino_config = StageConfig(
 		kind="stripe", algorithm="fw", params={"level": 2, "wavelet": "db2"},
 	)
-	proj_config = StageConfig(
-		kind="stripe", algorithm="fw",
-		params={"level": 2, "wavelet": "db2", "order": "projection"},
-	)
+	proj_config = sino_config
 
-	create_stage(sino_config).run(_state(sinogram_order, sino_config))
+	create_stage(sino_config).run(_state(sinogram_order, SinoOrder, sino_config))
 	proj_stage = create_stage(proj_config)
-	proj_state = _state(np.transpose(projection_order, (1, 0, 2)), proj_config)
-	proj_state.working_array = projection_order
+	proj_state = _state(projection_order, ProjOrder, proj_config)
 	proj_stage.run(proj_state)
 
-	assert proj_stage.contract.expected_input is ProjOrder
+	assert proj_stage.contract.accepted_layouts == (SinoOrder,)
 	np.testing.assert_allclose(projection_order, np.transpose(sinogram_order, (1, 0, 2)))
+
+
+def test_public_sinogram_helper_copies_returned_values_into_managed_buffer(
+	monkeypatch,
+):
+	config = StageConfig(kind="stripe", algorithm="vo_sort", params={"size": 3})
+	expected = _striped_fixture()
+	stage = create_stage(config)
+	expected_state = _state(expected, SinoOrder, config)
+	for row in expected:
+		stage.run_sinogram(row, expected_state)
+	values = _striped_fixture().transpose(1, 0, 2).copy()
+	with PipelineRunContext() as context:
+		working = context.storage.allocate(
+			ProjOrder(*values.shape), values.dtype, role="normalized",
+		)
+		working.array()[...] = values
+		state = _state(values, ProjOrder, config, y_start=7, physical_y=10)
+		state.working_array = working
+		state.storage = context.storage
+		events_before = context.storage.allocation_events
+		kernel = stage.run_sinogram
+
+		def return_corrected_row(row, row_state):
+			assert not row.flags.c_contiguous
+			replacement = row.copy()
+			kernel(replacement, row_state)
+			return replacement
+
+		monkeypatch.setattr(stage, "run_sinogram", return_corrected_row)
+		assert run_sinogram_stage(stage, state) is state
+		assert state.working_array is working
+		assert context.storage.allocation_events == events_before
+		np.testing.assert_allclose(np.asarray(working), expected.transpose(1, 0, 2))

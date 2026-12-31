@@ -1,13 +1,16 @@
 import numpy as np
 
 from lftomo.config import Acquisition, Detector, Helical, Recon, Scan, StageConfig, TIFFStackProjections
-from lftomo.pipeline import Pipeline, PipelineState
+from lftomo.pipeline import BufferSpec, Pipeline, validate_pipeline
+from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import HelicalIndexRemapStage, STAGE_REGISTRY, create_stage
+from lftomo.util.shapes import SinoOrder
+from tests.sample_data import attach_source_geometry
 
 
-def _state(array, config, pitch_um=1):
-	return PipelineState(
-		working_array=array,
+def _state(array, config, pitch_um=1, **geometry):
+	return attach_source_geometry(
+		working_array=LocalArray(array, SinoOrder(*array.shape)),
 		scan=Scan(
 			energy_keV=20,
 			pixel_size_um=2,
@@ -19,7 +22,31 @@ def _state(array, config, pitch_um=1):
 			projections=TIFFStackProjections(format="tiff_stack", path="projections"),
 		),
 		recon=Recon(pipeline=[config]),
+		**geometry,
 	)
+
+
+def test_helical_plan_and_output_match_valid_rows_for_fractional_pitch():
+	working = np.arange(5 * 3 * 2, dtype=np.float32).reshape(5, 3, 2)
+	config = StageConfig(kind="helical_correct", algorithm="index_remap")
+	state = _state(working, config)
+	stage = HelicalIndexRemapStage(pitch_px_per_projection=0.5)
+	planned = validate_pipeline(
+		[stage], state.scan, initial_buffer=BufferSpec.from_buffer(state.working_array),
+		dataset=state.dataset, source_window=state.source_window,
+	).steps[0].output_buffer
+	result = stage.run(state)
+
+	assert planned.shape == SinoOrder(Y=4, Theta=3, X=2)
+	np.testing.assert_array_equal(result.artifacts["helical_row_shifts"], [0, 0, 1])
+	assert BufferSpec.from_buffer(result.working_array) == planned
+
+
+def test_stale_projection_start_config_fails_loudly():
+	with np.testing.assert_raises_regex(ValueError, "projection_start"):
+		StageConfig(
+			kind="helical_correct", algorithm="index_remap", params={"projection_start": 2},
+		)
 
 
 def test_helical_remap_crops_to_rows_valid_for_every_projection():
@@ -32,10 +59,10 @@ def test_helical_remap_crops_to_rows_valid_for_every_projection():
 	result = Pipeline([create_stage(config)]).run(_state(working, config))
 
 	assert STAGE_REGISTRY["helical_correct.index_remap"] is HelicalIndexRemapStage
-	assert result.working_array.shape == (4, 3, 2)
+	assert np.asarray(result.working_array).shape == (4, 3, 2)
 	for projection in range(3):
 		np.testing.assert_array_equal(
-			result.working_array[:, projection],
+			np.asarray(result.working_array)[:, projection],
 			working[projection:projection + 4, projection],
 		)
 	np.testing.assert_array_equal(result.artifacts["helical_row_shifts"], [0, 1, 2])
@@ -50,9 +77,26 @@ def test_helical_remap_derives_pitch_and_can_preserve_height():
 	working = np.arange(5 * 3).reshape(5, 3, 1)
 	result = Pipeline([create_stage(config)]).run(_state(working, config, pitch_um=2))
 
-	assert result.working_array.shape == working.shape
-	np.testing.assert_array_equal(result.working_array[:-2, 2], working[2:, 2])
-	np.testing.assert_array_equal(result.working_array[-2:, 2], -1)
+	assert np.asarray(result.working_array).shape == working.shape
+	np.testing.assert_array_equal(np.asarray(result.working_array)[:-2, 2], working[2:, 2])
+	np.testing.assert_array_equal(np.asarray(result.working_array)[-2:, 2], -1)
+
+
+def test_helical_remap_uses_strided_global_theta_positions():
+	config = StageConfig(
+		kind="helical_correct", algorithm="index_remap",
+		params={"pitch_px_per_projection": 1, "crop_valid": False, "fill_value": -1},
+	)
+	working = np.broadcast_to(np.arange(8)[:, None, None], (8, 3, 1)).copy()
+	state = _state(
+		working, config, theta_start=1, theta_stride=2, physical_theta=6,
+	)
+
+	result = create_stage(config).run(state)
+
+	np.testing.assert_array_equal(result.artifacts["helical_row_shifts"], [1, 3, 5])
+	for local, shift in enumerate((1, 3, 5)):
+		np.testing.assert_array_equal(np.asarray(result.working_array)[:-shift, local], working[shift:, local])
 
 
 def test_disabled_helical_alias_is_noop_without_pitch():
@@ -64,7 +108,7 @@ def test_disabled_helical_alias_is_noop_without_pitch():
 	working = np.ones((2, 3, 4), dtype=np.float32)
 	result = Pipeline([create_stage(config)]).run(_state(working, config, pitch_um=None))
 
-	assert result.working_array is working
+	assert np.asarray(result.working_array) is working
 
 
 def test_berkeley_source_bottom_row_equation_is_preserved():
@@ -85,4 +129,4 @@ def test_berkeley_source_bottom_row_equation_is_preserved():
 
 	for projection in range(3):
 		expected_row = working.shape[0] - round(projection) - 1
-		assert result.working_array[-1, projection, 0] == working[expected_row, projection, 0]
+		assert np.asarray(result.working_array)[-1, projection, 0] == working[expected_row, projection, 0]

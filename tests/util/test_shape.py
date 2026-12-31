@@ -4,7 +4,10 @@ import numpy as np
 
 from dataclasses import astuple, asdict
 from functools import partial
-from lftomo.util.shapes import ProjOrder, SinoOrder, ImgSlice, Y, DataRange, ReconOrder, Proj, Theta, YSlice, XSlice
+from timeit import repeat
+import lftomo.util.shapes as shape_module
+from lftomo.util.converter import CONVERTER
+from lftomo.util.shapes import ChunkGrid, ImageStack, ProjOrder, ReverseReconOrder, ReverseSinoOrder, SinoOrder, ImgSlice, Y, DataRange, ReconOrder, Proj, Theta, YSlice, XSlice
 from lftomo.util.shapes import IntIter, ContigMemIter, MemAddressIter, SliceIter
 
 
@@ -42,6 +45,50 @@ def test_shape_casting():
 	assert pj.Y == 12
 	assert pj.X == 100
 	assert "Theta" not in asdict(pj)
+
+
+def test_image_stack_has_spatial_xyz_fields():
+	assert astuple(ImageStack(Z=3, Y=5, X=7)) == (3, 5, 7)
+
+
+def test_reverse_orders_reverse_their_forward_twins():
+	assert SinoOrder(Y=5, Theta=7, X=11).transpose(ReverseSinoOrder) == [2, 1, 0]
+	assert ReconOrder(Y=5, Z=7, X=11).transpose(ReverseReconOrder) == [2, 1, 0]
+
+
+@pytest.mark.parametrize("layout", [ProjOrder, ProjOrder(Theta=2, Y=3, X=4)])
+def test_named_axis_accessors_work_on_shape_classes_and_instances(layout):
+	assert layout.names == ("Theta", "Y", "X")
+	assert layout.axis_of("Y") == 1
+	assert layout.point_index(Theta=1, X=2) == (1, slice(None), 2)
+	with pytest.raises(ValueError):
+		layout.axis_of("Z")
+
+
+def test_shape_aggregates_and_transposed_view_share_the_named_axis_model():
+	shape = ProjOrder(Theta=2, Y=3, X=4)
+	array = np.arange(shape.prod()).reshape(shape.as_tuple())
+	view = shape.transposed_view(array, SinoOrder)
+
+	assert shape.as_dict() == {"Theta": 2, "Y": 3, "X": 4}
+	assert shape.max_field() == 4
+	assert shape.nbytes(np.float32) == 96
+	assert shape.stride(np.float32) == ProjOrder(Theta=48, Y=16, X=4)
+	assert view.shape == SinoOrder(Y=3, Theta=2, X=4).as_tuple()
+	assert np.shares_memory(array, view)
+	assert not hasattr(shape, "__dict__")
+	assert hasattr(DataRange(Y(0), Y(1), Y(1)), "__dict__")
+
+
+def test_shape_shallow_tuple_and_same_class_operator_fast_paths(monkeypatch):
+	shape = ProjOrder(Theta=2, Y=3, X=4)
+	globals_ = {"shape": shape, "astuple": astuple}
+	shallow = min(repeat("shape.as_tuple()", globals=globals_, number=100_000, repeat=5))
+	deep = min(repeat("astuple(shape)", globals=globals_, number=100_000, repeat=5))
+	assert deep >= shallow * 5
+
+	monkeypatch.setattr(shape_module, "replace", lambda *_args, **_kwargs: pytest.fail("slow mixed-shape path"))
+	assert shape + ProjOrder(Theta=5, Y=7, X=11) == ProjOrder(Theta=7, Y=10, X=15)
 
 
 def test_cast_errors():
@@ -169,6 +216,32 @@ def test_shape_func():
 
 	daft_seq = Y.drange(Y(0), Y(5), Y(1))
 	assert daft_seq == dr
+	interval = Y.interval(0, 5)
+	assert interval == Y.interval(Y(0), Y(5))
+	assert interval.length == Y(5)
+	assert CONVERTER.structure(CONVERTER.unstructure(interval), type(interval)) == interval
+	assert CONVERTER.structure(CONVERTER.unstructure(dr), DataRange) == dr
+	assert CONVERTER.structure(CONVERTER.unstructure(Y(3)), Y) == Y(3)
+	assert type(CONVERTER.structure(CONVERTER.unstructure(ImgSlice(2, 3)), shape_module.DataShape)) is ImgSlice
+	assert type(CONVERTER.structure(CONVERTER.unstructure(Proj(2, 3)), shape_module.DataShape)) is Proj
+	flat_shape = shape_module.FlatFieldOrder(Flat=4, Y=2, X=3)
+	assert CONVERTER.structure(CONVERTER.unstructure(flat_shape), shape_module.DataShape) == flat_shape
+
+
+def test_chunk_grid_overlap_tail_halo_and_inverse_lookup():
+	clamped = ChunkGrid(size=6, stride=4, length=11, tail="clamp")
+	reanchored = ChunkGrid(size=6, stride=4, length=11, tail="reanchor")
+	assert list(clamped) == [slice(0, 6), slice(4, 10), slice(8, 11)]
+	assert list(reanchored) == [slice(0, 6), slice(4, 10), slice(5, 11)]
+	assert [reanchored.index_of(chunk.start) for chunk in reanchored] == [0, 1, 2]
+
+	haloed = ChunkGrid(size=6, stride=4, length=11, tail="clamp", halo=1)
+	assert list(haloed) == [
+		(slice(0, 6), slice(1, 5)),
+		(slice(4, 10), slice(5, 9)),
+		(slice(8, 11), slice(9, 10)),
+	]
+	assert [haloed.index_of(pos) for pos in (1, 5, 8, 9)] == [0, 1, 1, 2]
 
 
 def test_range_1D():
@@ -183,6 +256,9 @@ def test_range_1D():
 	pos_list_ext = [ProjOrder(Theta=30, Y=y, X=5) for y in range(10, 30, 2)]
 
 	assert dr_pos_list == pos_list_ext
+	bounded = DataRange(ProjOrder(2, 10, 0), ProjOrder(8, 30, 5), Y(4))
+	assert bounded.length == Y(5)
+	assert list(bounded) == [ProjOrder(2, y, 0) for y in range(10, 30, 4)]
 
 	extra_space = Y.drange(0, 12, 5)
 	extra_space_list = list(extra_space)
@@ -251,6 +327,8 @@ def test_custom_iter_1d():
 	drange_mem_iter = Y.drange(1024, 1048, 1).get_iter(partial(MemAddressIter, offset=1024, stride=stride))
 	drange_contig_iter = Y.drange(1024, 1048, 1).get_iter(
 							partial(ContigMemIter, offset=1024, stride=stride, shape=win_shape, jump=["Theta"]))
+	with pytest.raises(TypeError, match="IntIter"):
+		drange_contig_iter[1]
 
 	int_iter_list = list(drange_int_iter)
 	slice_iter_list = list(drange_slice_iter)
@@ -302,6 +380,35 @@ def test_custom_iter_1d():
 	assert skip_contig_iter_list == [1024 + (2048 * 2) * i for i in range(1024, 1048, 2)]
 
 
+def test_int_iter_supports_nonzero_start_and_stride():
+	positions = Y.drange(5, 12, 3).get_iter(IntIter)
+	assert positions[0] == 5
+	assert positions[-1] == 11
+	assert positions[np.int64(1)] == 8
+	assert type(positions[1]) is int
+	assert next(positions) == 5
+	assert positions[0] == 5
+	assert list(positions) == [8, 11]
+	assert positions[1] == 8
+	with pytest.raises(StopIteration):
+		next(positions)
+	for index in (3, -4):
+		with pytest.raises(IndexError):
+			positions[index]
+	for index in (1.0, slice(None)):
+		with pytest.raises(TypeError):
+			positions[index]
+	empty = Y.drange(0, 0, 1).get_iter(IntIter)
+	assert list(empty) == []
+	with pytest.raises(IndexError):
+		empty[0]
+
+
+def test_int_iter_rejects_multidimensional_steps():
+	with pytest.raises(ValueError, match="exactly one stepped axis"):
+		XSlice.drange((0, 2), (3, 6), (1, 2)).get_iter(IntIter)
+
+
 def test_custom_iter_2d():
 	shape = ProjOrder(Theta=1501, Y=2048, X=2048)
 	win_shape = ProjOrder(Theta=1501, Y=24, X=2048)
@@ -316,7 +423,6 @@ def test_custom_iter_2d():
 	stop = XSlice(Theta=1501, Y=1048)
 	step = XSlice(Theta=1, Y=1)
 
-	drange_int_iter = XSlice.drange(start, stop, step).get_iter(IntIter)
 	drange_slice_iter = XSlice.drange(start, stop, step).get_iter(partial(SliceIter, shape=win_shape))
 	drange_mem_iter = XSlice.drange(start, stop, step).get_iter(partial(MemAddressIter, offset=1024, stride=stride))
 	drange_contig_iter = XSlice.drange(start, stop, step).get_iter(
@@ -324,13 +430,10 @@ def test_custom_iter_2d():
 	drange_sino_contig_iter = XSlice.drange(start, stop, step).get_iter(
 							partial(ContigMemIter, offset=1024, stride=sino_stride, shape=sino_shape, jump=["Theta"]))
 
-	int_iter_list = list(drange_int_iter)
 	slice_iter_list = list(drange_slice_iter)
 	mem_iter_list = list(drange_mem_iter)
 	contig_iter_list = list(np.unique(list(drange_contig_iter)))
 	sino_contig_iter_list = list(np.unique(list(drange_sino_contig_iter)))
-
-	print(int_iter_list[:50])
 
 	assert slice_iter_list == list([np.s_[y, x, :] for y in range(0, 1501) for x in range(1024, 1048)])
 

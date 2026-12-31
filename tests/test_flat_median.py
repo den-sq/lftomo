@@ -125,7 +125,47 @@ def test_multipage_tiff_source_is_never_modified(tmp_path, orientation, crop):
 	np.testing.assert_array_equal(tf.imread(path), before)
 
 
-def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path):
+def test_tiff_memmap_format_error_uses_decoder_fallback(tmp_path, monkeypatch):
+	values = np.arange(3 * 4 * 5, dtype=np.uint16).reshape(3, 4, 5)
+	path = tmp_path / "source.tif"
+	tf.imwrite(path, values, photometric="minisblack")
+	source = TIFFFrameSeries(path)
+
+	def unsupported_memmap(*args, **kwargs):
+		raise ValueError("image data are not memory-mappable")
+
+	monkeypatch.setattr(tf, "memmap", unsupported_memmap)
+	actual = source.read_oriented_window(1, 3, "identity")
+	np.testing.assert_array_equal(actual, values[:, 1:3])
+
+
+@pytest.mark.parametrize("multipage", [True, False], ids=["multipage", "frame-series"])
+def test_tiff_memmap_index_error_is_not_swallowed(tmp_path, monkeypatch, multipage):
+	values = np.arange(2 * 3 * 4, dtype=np.uint16).reshape(2, 3, 4)
+	if multipage:
+		path = tmp_path / "source.tif"
+		tf.imwrite(path, values, photometric="minisblack")
+		source = TIFFFrameSeries(path)
+	else:
+		paths = []
+		for index, frame in enumerate(values):
+			path = tmp_path / f"source-{index}.tif"
+			tf.imwrite(path, frame)
+			paths.append(path)
+		source = TIFFFrameSeries(paths)
+
+	def broken_memmap(*args, **kwargs):
+		raise IndexError("unexpected memmap indexing failure")
+
+	monkeypatch.setattr(tf, "memmap", broken_memmap)
+	with pytest.raises(IndexError, match="unexpected memmap indexing failure"):
+		source.read_oriented_window(0, 2, "identity")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.integration)])
+def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path, device):
+	if device == "cuda":
+		pytest.importorskip("cupy")
 	path = tmp_path / "nonfinite.h5"
 	values = np.array([
 		[[1, np.nan], [1, 1]],
@@ -137,7 +177,7 @@ def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path
 	source = HDF5FrameSeries(path, "white")
 	result = generate_four_map_medians(
 		FourMapSources.from_series(source, source, source, source),
-		tmp_path / "finite-maps", y_chunk=1,
+		tmp_path / "finite-maps", y_chunk=1, device=device,
 	)
 	record = yaml.safe_load(result.metadata_path.read_text())
 	assert record["nonfinite_counts"] == {name: 2 for name in FOUR_MAP_ORDER}
@@ -152,11 +192,12 @@ def test_nonfinite_values_are_counted_and_ignored_but_empty_pixels_fail(tmp_path
 	with pytest.raises(FlatMedianSourceError, match="no finite frame value"):
 		generate_four_map_medians(
 			FourMapSources.from_series(bad, bad, bad, bad),
-			tmp_path / "invalid-maps", y_chunk=1,
+			tmp_path / "invalid-maps", y_chunk=1, device=device,
 		)
 	assert not (tmp_path / "invalid-maps").exists()
 
 
+@pytest.mark.system
 def test_generated_maps_run_through_legacy_weighted_pipeline(tmp_path, monkeypatch):
 	pytest.importorskip("tomopy")
 	from lftomo.runner import run_reconstruction
@@ -187,7 +228,7 @@ def test_generated_maps_run_through_legacy_weighted_pipeline(tmp_path, monkeypat
 		{"kind": "normalize", "algorithm": "weighted"},
 		{"kind": "phase", "algorithm": "paganin"},
 		{"kind": "center", "algorithm": "manual", "params": {"value_px": 2}},
-		{"kind": "recon", "algorithm": "gridrec", "params": {"sinogram_order": False, "circle_mask": False}},
+		{"kind": "recon", "algorithm": "gridrec", "params": {"circle_mask": False}},
 		{"kind": "write", "algorithm": "tiff_slices"},
 	]}, sort_keys=False), encoding="utf-8")
 	import tomopy

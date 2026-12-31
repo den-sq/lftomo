@@ -3,23 +3,19 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from lftomo.config import Acquisition, Detector, Scan, TIFFStackProjections
 from lftomo.pipeline import DataDomain, MaterializationKind, validate_pipeline
 from lftomo.pipeline.stages import create_stage
 from lftomo.runner import load_recon
 from lftomo.util.shapes import ProjOrder, SinoOrder
+from tests.sample_data import synthetic_scan
 
 
 ROOT = Path(__file__).parents[2]
 
 
 def scan_config(theta=1969, rows=140, columns=64):
-	return Scan(
-		energy_keV=24, pixel_size_um=0.5, ssd_cm=3,
-		n_projections=theta, degrees_per_fov=180,
-		detector=Detector(pixel_size_um=0.5, rows=rows, columns=columns),
-		acquisition=Acquisition(n_projections=theta, rotation_end_deg=180),
-		projections=TIFFStackProjections(format="tiff_stack", path="projections"),
+	return synthetic_scan(
+		theta, rows=rows, columns=columns, pixel_size_um=0.5, energy_keV=24, ssd_cm=3,
 		metadata={"flat_fields": np.ones((1,), dtype=np.float32)},
 	)
 
@@ -44,17 +40,23 @@ def test_recon_minimal_canonical_pins_fused_sino_to_projection_boundary():
 def test_aaa523_keeps_nonzero_warp_in_projection_order_before_stripe():
 	recon, _ = load_recon(ROOT / "lftomo" / "pipelines" / "phase-contrast-canonical.yaml")
 	stages = [create_stage(config) for config in recon.pipeline]
-	plan = validate_pipeline(stages, scan_config(), mode="complete")
+	plan = validate_pipeline(stages, scan_config(columns=5008), mode="complete")
 	skew_index = next(index for index, stage in enumerate(stages) if stage.name == "skew_correct.cv2_affine")
 	recon_step = next(step for step in plan.steps if step.stage_name == "recon.gridrec")
 
-	assert stages[skew_index].degrees == 0.149
+	assert stages[skew_index].params.degrees == 0.149
 	assert stages[skew_index].contract.fused_transition is False
 	assert stages[skew_index].contract.resamples_detector is True
 	assert plan.steps[skew_index].input_layout is ProjOrder
 	assert plan.steps[skew_index].output_layout is ProjOrder
 	assert plan.steps[skew_index + 2].stage_name == "stripe.fw"
 	assert not any(step.stage_name == "layout.convert" for step in plan.steps)
+	assert all(
+		step.output_layout is ProjOrder
+		for step in plan.steps
+		if step.index < recon_step.index
+	)
+	assert recon_step.input_layout is ProjOrder
 	assert recon_step.materializations[0].kind is MaterializationKind.TOMOPY_BOUNDARY
 
 

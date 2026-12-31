@@ -2,80 +2,171 @@
 
 from __future__ import annotations
 
-import cv2
+from dataclasses import replace
+from typing import Literal
+
 import numpy as np
+from pydantic import Field
 
-from lftomo.config import StageConfig
-from lftomo.pipeline.core import Locality, PipelineState, ResourceHints, Stage, StageContract
+from lftomo.pipeline.core import (
+	BoundedWorkRequest, BufferSpec, PadRequirement, PipelineState,
+	ProjectionStage, ResourceHints, RuntimeRequirement, StageContract, StageParams,
+)
 from lftomo.pipeline.domains import DataDomain, PRESERVE
-from lftomo.pipeline.stages._layout import configured_layout, n_projections, projection_view, resolve_layout
-from lftomo.util.shapes import ProjOrder, SinoOrder
+from lftomo.pipeline.dispatch import DispatchKind, DispatchSpec
+from lftomo.pipeline.stages.read import _fill_generated_edges, _projection_write_region
+from lftomo.util.shapes import Proj, ProjOrder, YSlice
 
 
-class BilateralFilterStage(Stage):
+class ZingerFilterStage(ProjectionStage):
+	"""Replace transmission pixels above 1.5 times their original 3x3 median.
+
+	The median includes the centre pixel, uses only the current projection,
+	and repeats physical edge samples. Real ROI neighbors come from the
+	canonical source window's one-pixel halo.
+	"""
+
+	name = "filter.zinger"
+	contract = replace(
+		ProjectionStage.contract,
+		mutates_input=True,
+		accepts_domain=(DataDomain.TRANSMISSION,),
+		produces_domain=PRESERVE,
+		window_axes=("Y", "Theta"),
+		required_pad=PadRequirement(fixed=Proj(Y=1, X=1)),
+	)
+
+	class Params(StageParams):
+		enabled: bool = True
+		device: Literal["cpu", "cuda"] = "cpu"
+
+	@classmethod
+	def contract_for(cls, params: Params) -> StageContract:
+		contract = replace(cls.contract, mutates_input=params.enabled, no_op=not params.enabled,
+			required_pad=cls.contract.required_pad if params.enabled else PadRequirement())
+		if not params.enabled or params.device == "cpu":
+			return contract
+		return replace(contract, resources=ResourceHints(preferred_cpus=1, requires_gpu=True),
+			runtime_requirements=(RuntimeRequirement(capability="cupy-cuda", package="cupy",
+				module="cupy", probe_attributes=("asarray",),
+				corrective_action="install a CuPy build compatible with the CUDA runtime"),))
+
+	def __init__(self, **params):
+		super().__init__(**params)
+		if self.params.enabled and self.params.device == "cuda":
+			self.dispatch = DispatchSpec(DispatchKind.ENGINE, "internal_core_budget",
+				reason="the coordinator filters projections in a leased CUDA plane")
+
+	def bounded_work_requests(self, input_spec: BufferSpec) -> tuple[BoundedWorkRequest, ...]:
+		if not self.params.enabled or self.params.device == "cuda":
+			return ()
+		return tuple(BoundedWorkRequest(
+			f"_zinger_{name}", BufferSpec(shape, dtype), f"zinger_{name}",
+			required_for_fallback=True,
+		) for name, shape, dtype in (
+			("threshold", input_spec.shape.extract(YSlice), input_spec.dtype),
+			("mask", input_spec.shape.extract(YSlice), np.dtype(bool)),
+		)) + (BoundedWorkRequest(
+			"_zinger_median", BufferSpec(replace(input_spec.shape.to(ProjOrder), Theta=1), input_spec.dtype),
+			"zinger_median", required_for_fallback=True, per_worker=True,
+		),)
+
+	def run(self, state):
+		if self.params.device == "cuda" and self.params.enabled:
+			from lftomo.pipeline.execution import run_cuda_projection_segment
+			return run_cuda_projection_segment(state, (self,))
+		return super().run(state)
+
+	def cuda_kernel(self, state):
+		"""Filter a ``(K, Y, X)`` block of planes, each with its own 3x3 median."""
+		import cupy
+		from cupyx.scipy.ndimage import median_filter
+
+		selection, local = _projection_write_region(state, self)
+
+		def apply(planes):
+			median = median_filter(planes, size=(1, 3, 3), mode="nearest")
+			result = cupy.where(planes > 1.5 * median, median, planes)
+			_fill_generated_edges(result[(slice(None), *selection)], local, ProjOrder)
+			return result
+
+		return apply
+
+	def run_projection(self, image: np.ndarray, state: PipelineState) -> None:
+		if not self.params.enabled:
+			return
+		import cv2
+
+		work = tuple(
+			handle[state.work_index(handle.shape)]
+			for handle in (state.artifacts[f"_zinger_{name}"]
+				for name in ("threshold", "mask"))
+		)
+		# The executor hands each worker its own per-worker median plane.
+		median_work = state.artifacts["_zinger_median"]
+		# Retain sliced handles while NumPy views use their shared mappings.
+		threshold, mask, median = (handle.array()[0] for handle in (*work, median_work))
+		# Compute from the unchanged projection so replacements cannot influence
+		# their neighbors. OpenCV's 3x3 median replicates edge samples, matching
+		# SciPy's nearest mode bit for bit at about 1/50 of the cost, and writes
+		# into this worker's declared median plane.
+		cv2.medianBlur(image, 3, dst=median)
+		selection, local = _projection_write_region(state, self)
+		threshold, mask = threshold[selection[1]], mask[selection[1]]
+		for row, local_median in zip(image[selection], median[selection]):
+			np.multiply(local_median, 1.5, out=threshold)
+			np.greater(row, threshold, out=mask)
+			np.copyto(row, local_median, where=mask)
+		# Duplicate edge rows can retain a hot pixel that the physical edge corrected.
+		_fill_generated_edges(image[selection], local, Proj)
+
+
+class BilateralFilterStage(ProjectionStage):
 	"""Apply OpenCV edge-preserving bilateral filtering per projection.
 
-	OpenCV's bilateral implementation does not accept float64 images. Each
-	projection is therefore evaluated at float32 precision, then assigned back
-	into the original working array. A float64 working array remains float64,
-	but the filtered values have float32 computational precision.
+	OpenCV's bilateral implementation consumes the canonical float32 work buffer
+	selected by the source window.
 	"""
 
 	name = "filter.bilateral"
-	contract = StageContract(
-		expected_input=SinoOrder,
-		produced_output=SinoOrder,
+	contract = replace(
+		ProjectionStage.contract,
 		mutates_input=True,
+		accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
+		produces_domain=PRESERVE,
 		window_axes=("Y", "Theta"),
-		resources=ResourceHints(memory_multiplier=2.0),
 	)
 
-	def __init__(self, diameter: int = 3, sigma_color: float = 1,
-				sigma_space: float = 1, enabled: bool = True,
-				border_type: int = cv2.BORDER_DEFAULT, order: str | None = None):
-		if diameter < 1:
-			raise ValueError("bilateral diameter must be positive")
-		if sigma_color <= 0 or sigma_space <= 0:
-			raise ValueError("bilateral sigma values must be positive")
-		compatibility = configured_layout(order)
-		shape = compatibility or SinoOrder
-		self.contract = StageContract(
-			expected_input=shape, produced_output=shape, mutates_input=enabled,
-			accepts=(ProjOrder, SinoOrder), prefers=ProjOrder, produces=PRESERVE,
-			accepts_domain=(DataDomain.TRANSMISSION, DataDomain.ATTENUATION),
-			produces_domain=PRESERVE, locality=Locality.PROJECTION,
-			window_axes=("Y", "Theta"), resources=ResourceHints(memory_multiplier=2.0),
-		)
-		self.diameter = diameter
-		self.sigma_color = sigma_color
-		self.sigma_space = sigma_space
-		self.enabled = enabled
-		self.border_type = border_type
-		self.order = order
+	class Params(StageParams):
+		diameter: int = Field(default=3, ge=1)
+		sigma_color: float = Field(default=1, gt=0)
+		sigma_space: float = Field(default=1, gt=0)
+		enabled: bool = True
+		border_type: int = 4  # OpenCV BORDER_DEFAULT; keep schema imports lightweight.
 
 	@classmethod
-	def from_config(cls, config: StageConfig) -> "BilateralFilterStage":
-		return cls(**config.params)
+	def contract_for(cls, params: Params) -> StageContract:
+		# A disabled filter returns each projection unchanged and reads no context.
+		return replace(
+			cls.contract,
+			mutates_input=params.enabled,
+			no_op=not params.enabled,
+			required_pad=PadRequirement(
+				fixed=Proj(Y=params.diameter // 2, X=params.diameter // 2),
+			) if params.enabled else PadRequirement(),
+		)
 
-	def run(self, state: PipelineState) -> PipelineState:
-		if state.backend.name != "numpy":
-			raise TypeError("BilateralFilterStage currently requires the NumPy backend")
-		data = np.asarray(state.working_array)
-		layout = resolve_layout(state, self.order, self.name)
-		if data.ndim != 3:
-			raise ValueError("filter.bilateral expects a (Y, Theta, X) sinogram array")
-		if not self.enabled:
-			return state
-		count = n_projections(data, layout)
-		for projection in range(count):
-			image = projection_view(data, layout, projection)
-			# This conversion is intentional and is part of the Stage's public
-			# numerical behavior; cv2.bilateralFilter rejects float64 inputs.
-			image[:] = cv2.bilateralFilter(
-				image.astype(np.float32, copy=False),
-				self.diameter,
-				self.sigma_color,
-				self.sigma_space,
-				borderType=self.border_type,
-			)
-		return state
+	def run_projection(self, image: np.ndarray, state: PipelineState) -> np.ndarray | None:
+		if not self.params.enabled:
+			return None
+		if image.dtype != np.dtype(np.float32):
+			raise TypeError("filter.bilateral requires the canonical float32 work dtype")
+		import cv2
+
+		return cv2.bilateralFilter(
+			image,
+			self.params.diameter,
+			self.params.sigma_color,
+			self.params.sigma_space,
+			borderType=self.params.border_type,
+		)

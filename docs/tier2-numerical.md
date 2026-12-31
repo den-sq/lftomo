@@ -1,23 +1,36 @@
 # Tier-2 numerical regression policy
 
-Tier-2 numerical tests execute the bundled canonical producer pipeline against
+Frozen-reference Tier-2 tests execute the bundled canonical producer pipeline against
 the canonical `scan.yaml`, reconstruct the selected detector-row window, and
 compare it with the immutable TIFF archive. They do not refresh references.
-The runner must use the pinned `environment.yml` contract, particularly
-`numpy<2`, because TomoPy 1.14 is not compatible with NumPy 2 copy semantics.
+The runner keeps the stock TomoPy runtime described by
+`environment-legacy.yml`. The current `environment.yml` selects the corrected
+gridrec fork and changes reconstruction values, so it is not the runtime for
+these frozen producer comparisons. Both environments use a TomoPy version
+compatible with NumPy 2.
 
-The harness bounds memory in three ways:
+The `legacy_gridrec` pytest marker gates the six stored producer comparisons
+on the native build recorded in the active interpreter's `conda-meta`. The
+`gridrec_fixed` marker gates the edge and spatial-gain regressions on the
+`densq1` build. Both groups skip if that native record is unavailable; ordinary
+tests still run. The actual B10 `b10_recon_current` oracle and frozen-output
+acceptance mode also require the legacy environment. Its unit tests use injected
+reconstructors and remain available in both environments.
 
-- it reads only the selected rows plus the producer's recorded processing halo;
-- for projection-domain producers, it retains that row window in projection
-  order, reads and processes bounded Theta batches, and assembles them in a
-  temporary disk-backed array rather than materializing the full volume in RAM;
-- it crops away that halo before center finding and reconstruction;
-- it hashes files in 8 MiB blocks and computes comparison metrics in 256-row
-  image tiles; and
-- it caps producer-era process/core settings at two workers, which does not
-  change the algorithms but avoids replicating large buffers across 12–32
-  workers.
+Each reconstruction's `recon_run.yaml` records `runtime.libtomo.version`
+and `runtime.libtomo.build` (or `libtomo: null` when unknown). Experiment
+environment identities retain that same native identity, so corrected and stock
+builds cannot share a numerical comparison identity merely because both report
+TomoPy 1.15.3. Test gates, acceptance checks, and provenance all use
+`lftomo.pipeline.runtime.collect_libtomo_identity`.
+
+The comparisons use the normal `run_reconstruction` planner and executor with
+selected rows and the producer's halo expressed by `TomoWindow`. AAA523 uses
+bounded Theta batches, the runner's direction-change intermediate, and one-row
+reconstruction windows. Generated TIFF slices are compared from a temporary
+directory; frozen references are never rewritten. Producer-era process/core
+settings remain capped at two workers. Hashing uses 8 MiB blocks and comparison
+metrics use 256-row image tiles.
 
 Each reference TIFF must first match its `recon.sha256` entry. Numerical output
 then passes only when all of these scale-independent conditions hold:
@@ -38,7 +51,8 @@ projection order; Fourier-wavelet stripe removal is applied one sinogram at a
 time without transposing the full array. Reconstruction receives only the ten
 selected rows. The reference runner defaults to four projections per batch;
 `LFTOMO_REFERENCE_THETA_BATCH` may tune that bounded batch size without changing
-the result, and `LFTOMO_TIER2_SCRATCH` selects the temporary-array filesystem.
+the result, and `LFTOMO_TIER2_SCRATCH` selects the filesystem for intermediate
+arrays and generated TIFFs.
 
 The 2026-07-14 mounted AAA523 validation used eight-projection batches and
 passed all 10 selected slices. NRMSE ranged from `0.00456` to `0.00499`, Pearson
@@ -54,3 +68,31 @@ which has 3,935 projections rather than the historical 3,937 inputs, and to the
 B10 R2.54 and `b10_recon.py` outputs, whose surviving unversioned scripts were
 modified after their historical runs. Their immutable outputs remain useful
 archives, but later script bytes are not presented as exact regression inputs.
+
+## B10 interior ROI comparison
+
+`test_b10_bac_row_roi_matches_interior_scan` compares two current executions of
+the accepted B10 beam-band → zinger → BAC → Vo-sort recipe. It compares rows
+1748:1752 with the same rows reconstructed in a wider 1736:1764 selection,
+keeping real scan context around the reference rows. Both runs use all 1,969
+recorded angles and all 2,560 columns; Theta batches are 1,969 and 128. The
+existing BAC ROI bound remains 1% of the reference reconstruction range, with
+zero relative tolerance. Filenames, finiteness, and complete BAC QC are checked.
+This current-run comparison does not require the legacy gridrec build.
+
+Use the existing `LFTOMO_DATASET_PHASE_CONTRAST_HDF5` override for a dataset root
+containing the accepted `p20_voi21` scan metadata (`b10` detector identity and
+`exchange/theta` angle source) and its complete calibration bundle at
+`bundle/calibration.yaml`. A writable directory can link to the read-only
+projections and whole accepted bundle; keep the bundle's relative component
+paths intact. No raw-data copy or calibration regeneration is needed.
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
+python -m pytest -q --run-tier2 --run-system \
+  tests/test_tier2_numerical.py::test_b10_bac_row_roi_matches_interior_scan
+```
+
+Both flags are required; the current Tier-2 workflow does not enable system
+tests. This case replaces the synthetic BAC ROI comparisons and stays outside
+the default unit suite. The small zinger corner and BAC QC regressions remain.

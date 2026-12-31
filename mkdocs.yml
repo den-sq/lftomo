@@ -2,16 +2,36 @@ site_name: "lftomo: Library for Large-format Tomography Computation"
 
 nav:
  - Home: index.md
+ - Getting started:
+   - Quickstart: quickstart.md
+   - Configuration: configuration.md
+   - Using lftomo from Python: library.md
  - Plans:
    - Survey: recon-survey.md
    - Unification plan: recon-unification-plan.md
    - Buildout: Buildout.md
  - Operations:
    - Recon-data runner: recon-data-runner.md
+   - CUDA execution and storage: gpu-resident-development.md
    - Calibration bundles: calibration-bundles.md
+   - Detector optics: detector-optics.md
+   - Candidate spaces: candidate-spaces.md
+   - Stripe-chain invariant: stripe-chain-regression.md
+   - Phase-operation audit: phase-chain-audit.md
+   - Multimaterial phase correction: multimaterial-phase.md
+   - Experiment models: experiment-models.md
+   - Experiment runner: experiment-runner.md
+   - Fidelity experiments: fidelity-experiments.md
+   - Experiment review: experiment-review.md
+   - Experiment operations: experiment-operations.md
+   - Common-prefix cache: prefix-cache.md
+   - Reconstruction evaluation: evaluation.md
+   - Pipeline-core epic acceptance: epic-acceptance.md
  - API reference:
    - Configuration models: api/config.md
    - Pipeline: api-pipeline.md
+   - The window model: window-model.md
+   - Adding a Stage: adding-a-stage.md
 
 plugins:
   - mkdocs-jupyter

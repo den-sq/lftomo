@@ -1,0 +1,110 @@
+name: Package index
+
+on:
+    workflow_call:
+    workflow_dispatch:
+
+permissions:
+    contents: write
+    pages: write
+
+concurrency:
+    group: package-index
+    cancel-in-progress: false
+
+jobs:
+    index:
+        name: Publish the release package index
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Check out the index tool
+              uses: actions/checkout@v7
+              with:
+                  path: source
+
+            - name: Check out the Pages branch
+              uses: actions/checkout@v7
+              with:
+                  ref: documentation/pages
+                  path: pages
+
+            - name: Install Python
+              uses: actions/setup-python@v7
+              with:
+                  python-version: '3.11'
+
+            - name: Regenerate docs/simple from the published releases
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" --jq '.[]' > releases.jsonl
+                  python source/tools/build_package_index.py releases.jsonl pages/docs/simple
+
+            - name: Commit and push the index
+              id: push
+              working-directory: pages
+              run: |
+                  git add -A docs/simple
+                  if git diff --cached --quiet; then
+                      echo "Package index unchanged"
+                      echo "unchanged=true" >> "$GITHUB_OUTPUT"
+                  else
+                      git -c user.name="github-actions[bot]" \
+                          -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                          commit -m "Update package index"
+                      git push origin HEAD:documentation/pages
+                  fi
+                  echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+            - name: Build Pages and wait for the index commit
+              shell: python
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  SHA: ${{ steps.push.outputs.sha }}
+                  UNCHANGED: ${{ steps.push.outputs.unchanged }}
+              run: |
+                  import json
+                  import os
+                  import subprocess
+                  import time
+
+                  sha = os.environ["SHA"]
+                  endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/pages/builds"
+                  pushed = os.environ["UNCHANGED"] != "true"
+                  prior_builds = set()
+                  allow_late_push = False
+                  # Check immediately, then every ten seconds for ten minutes.
+                  for attempt in range(61):
+                      if attempt:
+                          time.sleep(10)
+                      pages = json.loads(subprocess.check_output([
+                          "gh", "api", "--paginate", "--slurp", f"{endpoint}?per_page=100",
+                      ]))
+                      builds = [b for page in pages for b in page if b["commit"] == sha]
+                      if any(b["status"] == "built" for b in builds):
+                          print(f"Pages built {sha}")
+                          break
+                      active = any(b["status"] != "errored" for b in builds)
+                      # The token push's build can still look active before it fails.
+                      if attempt == 0 and (pushed or not active):
+                          prior_builds = {b["url"] for b in builds}
+                          allow_late_push = pushed and not prior_builds
+                          subprocess.run(["gh", "api", "-X", "POST", "--silent", endpoint], check=True)
+                          continue
+
+                      if active:
+                          continue
+                      # The push's failure can appear after the POST. Give the
+                      # requested build one more poll to show up beside it.
+                      if allow_late_push and len(builds) == 1:
+                          allow_late_push = False
+                          continue
+                      failures = [
+                          f"{b['url']}: {b['error']['message']}" for b in builds
+                          if b["url"] not in prior_builds
+                      ]
+                      if failures:
+                          raise SystemExit(f"Pages build of {sha} failed\n" + "\n".join(failures))
+                  else:
+                      raise SystemExit(f"Pages build of {sha} did not finish within 10 minutes")

@@ -18,6 +18,7 @@ class Tier2Dataset:
 	default_path: Path
 	pixel_size_um: float
 	producers: tuple[str, ...]
+	canonical_layout: bool = True
 
 
 DATASETS = {
@@ -42,7 +43,7 @@ DATASETS = {
 			"/mnt/z/gpfs/Daphnia_Phase_ALS_B8_Oct_2023/AAA523_110mm_20keV/"
 			"1696573090_1969projs_175000ussection2_projections_tiff"
 		),
-		pixel_size_um=0.365,
+		pixel_size_um=0.5945,
 		producers=("phase_contrast",),
 	),
 	"helical_tiff": Tier2Dataset(
@@ -54,6 +55,17 @@ DATASETS = {
 		),
 		pixel_size_um=0.7046,
 		producers=("r254",),
+	),
+	"dropped_frame_tiff": Tier2Dataset(
+		name="dropped_frame_tiff",
+		environment_variable="LFTOMO_DATASET_DROPPED_FRAME_TIFF",
+		default_path=Path(
+			"/mnt/wsl/PHYSICALDRIVE2p1/ru_samples/AAA388_20kV/"
+			"1653171676_3937projs_200000us_redo_scan"
+		),
+		pixel_size_um=0.5,
+		producers=(),
+		canonical_layout=False,
 	),
 }
 
