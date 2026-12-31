@@ -41,6 +41,10 @@ waits for in-flight executors to reach checkpoints between windows and Stages. I
 each affected attempt as explicitly resumable, flushes events, and returns structured
 `CancellationDetails`. Compatible successes remain reusable.
 
+Trial identity excludes external Stage code, so after editing an
+[out-of-tree Stage](adding-a-stage.md#out-of-tree-stages), use `rerun` to
+recompute completed trials that `resume` could reuse.
+
 Fidelity timeouts are enforced independently at each spawned candidate-process boundary,
 including non-cooperative native work. The deadline ends at confirmed process exit;
 durable coordinator finalization is infrastructure work. Timeout emits a structured

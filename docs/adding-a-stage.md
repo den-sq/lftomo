@@ -83,6 +83,37 @@ once before the loop and index it with each assigned ordinal. A loop over the wh
 serial tests, where the assignment is the whole buffer, but under process dispatch
 it repeats the whole buffer in every worker.
 
+### What a kernel can read from `state`
+
+| Field | What it gives you |
+| --- | --- |
+| `state.scan` | [Scan metadata](api/config.md#lftomo.config.models.Scan), including `energy_keV`, effective sample pitch `pixel_size_um`, propagation distance `ssd_cm` (when known), `projections`, `helical` and `metadata`. |
+| `state.dataset` | The source's `physical_shape` and `dtype`, plus `angles` in radians and `acquisition_indices` for each recorded projection. |
+| `state.source_window` | The held [window](window-model.md) in source coordinates, including the sampling stride and padding information. |
+| `state.recon` | The resolved run configuration. Read this Stage's validated parameters from `self.params`. |
+| `state.domain` / `state.layout` | What the values represent (such as attenuation) and how the working buffer's axes are ordered (such as `ProjOrder`). |
+| `state.artifacts` | Named results from earlier Stages and the [managed buffers](#managed-buffers-and-artifacts) available to this invocation. |
+
+Each `run_sinogram` call is assigned exactly one detector row (`Y`).
+The state retains the full working buffer. In the `(Theta, X)` sinogram
+passed to the kernel, each array row corresponds to one projection.
+
+```python
+def run_sinogram(self, sinogram, state):
+    # One angle in radians per projection in this sinogram.
+    angles = state.dataset.angles[state.source_window.axis_slice("Theta")]
+
+    # Map the assigned buffer position to the source detector row.
+    (ordinal,) = state.work_indices("Y")
+    row = state.source_window.with_pad().int_iter("Y")[ordinal]
+```
+
+For example, with `y_start: 5`, `y_stop: 15`, `theta_start: 10` and
+`theta_stop: 100` at unit stride without padding, ordinals 0–9 map to
+detector rows 5–14. Each call gets the 90 angles for projections 10–99.
+
+### Managed buffers and artifacts
+
 For reusable work in a bounded segment or composite Stage, override
 `Stage.bounded_work_requests(input_spec)` and return `BoundedWorkRequest`
 values. Each request names its temporary artifact key and allocation role,
@@ -142,6 +173,8 @@ override in `reuse_from`, `alias_input` and `retire_input_as`. Set
 `alias_retained` to the key of the artifact carrying the previous window's
 buffer when the output needs its contents. The parallel fill path calls the
 Stage's `_fill_output` with the allocated buffer.
+
+### Layout, domain and parameters
 
 Declare layouts and numerical domains separately: `ProjOrder` and `SinoOrder`
 describe memory axes; `RAW`, `TRANSMISSION`, `ATTENUATION`, and `RECON` describe
