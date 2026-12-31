@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import mmap
 import os
@@ -532,7 +533,11 @@ class _ReadStage(Stage):
 		if started.futures:
 			started.executor._collect(started.futures)
 		result = _bind_source_state(state, started.memory)
+		self._finish_read(result, started)
 		return _keep_rows(result, started.request, started.read_window, self._release)
+
+	def _finish_read(self, result, started):
+		"""Finish source-specific work once the read's workers have all returned."""
 
 	def _start_read(self, state: PipelineState, *, deferred=False) -> _StartedRead:
 		"""Start a whole read now, or refill the retained buffer by finished batch."""
@@ -652,89 +657,94 @@ class HDF5DxchangeReadStage(_ReadStage):
 		finally:
 			_release_bounded_work(state, requests)
 
-	def run(self, state: PipelineState) -> PipelineState:
-		import h5py
-
+	def _shares(self, state, started):
 		if state.backend.name != "numpy":
 			raise TypeError("HDF5DxchangeReadStage currently requires the NumPy backend")
 		source = state.scan.projections
 		if not isinstance(source, HDF5DxchangeProjections):
 			raise TypeError("read.hdf5_dxchange requires HDF5DxchangeProjections scan metadata")
-		read_window = _read_window(state)
-		dataset = state.dataset
-		layout = self.contract.produces
+		# Divide the existing 32-projection scratch allowance across the run's workers.
+		started.workers = min(32, started.executor.max_workers) if started.executor is not None else 1
+		args = source, state.dataset, started.read_window, 32 // started.workers
+		return lambda projections: (_read_hdf5_share, args)
 
+	def _finish_read(self, result, started):
+		"""Issue advice once for the window and apply noise only to the fresh rows."""
+
+		source = result.scan.projections
+		window, rows = started.read_window, started.rows
 		self._wait_for_prefetch()
-		by_row = (
-			layout is ProjOrder and dataset.step.names == ("Y",) and len(dataset.frange) > 1
-			and read_window.shape.X == dataset.physical_shape.X
-		)
-		if by_row:
-			# The padded destination splits a strip into many short runs.
-			# Give HDF5 enough space to gather them with one read per angle.
-			access = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
-			access.set_sieve_buf_size(_strip_bytes(read_window, dataset))
-			handle = h5py.File(h5py.h5f.open(os.fsencode(source.path), h5py.h5f.ACC_RDONLY, fapl=access))
-		else:
-			handle = h5py.File(source.path, "r")
-		with handle:
-			if source.data_path not in handle:
-				raise ValueError(
-					f"dxchange projection dataset {source.data_path!r} is missing from {source.path}"
-				)
-			data = handle[source.data_path]
-			if data.ndim != 3:
-				raise ValueError(f"{source.data_path!r} must have (Theta, Y, X) dimensions")
-			if ProjOrder(*data.shape) != dataset.physical_shape:
-				raise ValueError(
-					"HDF5 source shape changed after the plan-time metadata probe"
-				)
-			if np.dtype(data.dtype) != np.dtype(dataset.dtype):
-				raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
-			memory, rows, request, _ = self._allocate_read(state, read_window)
-			target = memory.array()
-			direct = layout is ProjOrder and data.chunks is None and data.compression is None
-			read_strategy = "direct" if direct else "bounded_scratch"
+		with _hdf5_data(source, result.dataset, window, result.layout) as (data, direct, by_row):
+			result.artifacts["hdf5_read_strategy"] = "direct" if direct else "bounded_scratch"
 			if rows is not None and direct:
-				data.read_direct(target, source_sel=rows.index, dest_sel=rows.internal.index)
 				if by_row:
 					self._prefetch = _advise_rows(
-						state, data, read_window, rows, self._following, request.alias_retained is not None,
+						result, data, window, rows, self._following, started.request.alias_retained is not None,
 					)
 				else:
-					_advise_following_frames(source.path, data, read_window.axis_slice("Theta"))
-			elif rows is not None:
-				selected_count = read_window.internal.shape.Theta
-				chunk = min(32, selected_count)
-				theta_slice = rows.axis_slice("Theta")
-				y_slice = rows.axis_slice("Y")
-				for offset in range(0, selected_count, chunk):
-					count = min(chunk, selected_count - offset)
-					start = theta_slice.start + offset * theta_slice.step
-					stop = start + count * theta_slice.step
-					scratch = np.empty(
-						(count, rows.shape.Y, dataset.physical_shape.X), dtype=dataset.dtype,
-					)
-					data.read_direct(
-						scratch,
-						source_sel=np.s_[start:stop:theta_slice.step, y_slice, :],
-					)
-					target[layout.point_index(
-						Theta=slice(offset, offset + count), Y=rows.internal.axis_slice("Y"),
-						X=rows.internal.axis_slice("X"),
-					)] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
-
+					_advise_following_frames(source.path, data, window.axis_slice("Theta"))
 			if self.params.calibration_policy == "required":
-				missing = [path for path in (source.white_path, source.dark_path) if path not in handle]
+				missing = [path for path in (source.white_path, source.dark_path) if path not in data.file]
 				if missing:
 					raise ValueError("dxchange calibration dataset(s) missing: " + ", ".join(missing))
-			result = _bind_source_state(state, memory)
-			result.artifacts["hdf5_read_strategy"] = read_strategy
-			# Kept rows already carry their noise; it depends only on each row and projection.
 			if self.params.noise is not None and rows is not None:
-				self._add_noise(result, handle, rows)
-		_fill_generated_edges(target, read_window.internal, layout)
-		return _keep_rows(result, request, read_window)
+				self._add_noise(result, data.file, rows)
+				# Generated edges must repeat the noisy detector samples.
+				_fill_generated_edges(started.memory.array(), window.internal, result.layout)
+
+
+@contextmanager
+def _hdf5_data(source, dataset, window, layout):
+	"""Open and check the source in the process using it. No h5py object crosses a process boundary."""
+
+	import h5py
+
+	by_row = (
+		layout is ProjOrder and dataset.step.names == ("Y",) and len(dataset.frange) > 1
+		and window.shape.X == dataset.physical_shape.X
+	)
+	if by_row:
+		# Gather a padded destination's short runs with one read per angle.
+		access = h5py.h5p.create(h5py.h5p.FILE_ACCESS)
+		access.set_sieve_buf_size(_strip_bytes(window, dataset))
+		handle = h5py.File(h5py.h5f.open(os.fsencode(source.path), h5py.h5f.ACC_RDONLY, fapl=access))
+	else:
+		handle = h5py.File(source.path, "r")
+	with handle:
+		if source.data_path not in handle:
+			raise ValueError(f"dxchange projection dataset {source.data_path!r} is missing from {source.path}")
+		data = handle[source.data_path]
+		if data.ndim != 3:
+			raise ValueError(f"{source.data_path!r} must have (Theta, Y, X) dimensions")
+		if ProjOrder(*data.shape) != dataset.physical_shape:
+			raise ValueError("HDF5 source shape changed after the plan-time metadata probe")
+		if np.dtype(data.dtype) != np.dtype(dataset.dtype):
+			raise ValueError("HDF5 source dtype changed after the plan-time metadata probe")
+		yield data, layout is ProjOrder and data.chunks is None and data.compression is None, by_row
+
+
+def _read_hdf5_share(memory, rows, projections, source, dataset, window, chunk):
+	"""Read the assigned packed projections from their physical, possibly strided, Theta positions."""
+
+	layout, target = type(memory.shape), memory.array()
+	angles = rows.int_iter("Theta")
+	first, end = projections.start.Theta, projections.stop.Theta
+	with _hdf5_data(source, dataset, window, layout) as (data, direct, _):
+		if direct:
+			chunk = end - first
+		for offset in range(first, end, chunk):
+			stop = min(end, offset + chunk)
+			selection = slice(angles[offset], angles[stop - 1] + 1, rows.axis_slice("Theta").step)
+			source_sel = (selection, rows.axis_slice("Y"), rows.axis_slice("X"))
+			dest_sel = layout.point_index(
+				Theta=slice(offset, stop), Y=rows.internal.axis_slice("Y"), X=rows.internal.axis_slice("X"),
+			)
+			if direct:
+				data.read_direct(target, source_sel=source_sel, dest_sel=dest_sel)
+			else:
+				scratch = np.empty((stop - offset, rows.shape.Y, rows.shape.X), dtype=dataset.dtype)
+				data.read_direct(scratch, source_sel=source_sel)
+				target[dest_sel] = scratch if layout is ProjOrder else scratch.transpose(1, 0, 2)
 
 
 class TIFFStackReadStage(_ReadStage):

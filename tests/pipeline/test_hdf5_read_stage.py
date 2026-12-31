@@ -22,7 +22,7 @@ from lftomo.pipeline import (
 from lftomo.pipeline import validate_pipeline
 from lftomo.storage import LocalArray
 from lftomo.pipeline.stages import BilateralFilterStage, STAGE_REGISTRY, create_stage
-from lftomo.util.mem import SharedNPArray
+from lftomo.util.mem import SharedNPArray, SharedNPManager
 from lftomo.util.shapes import ProjOrder, SinoOrder, Y
 
 
@@ -97,8 +97,9 @@ def test_y_sweep_prefetches_only_the_following_physical_strip(tmp_path, monkeypa
 	monkeypatch.setattr(h5py.Dataset, "read_direct", observe)
 	monkeypatch.setattr(io, "advise_runs", advise)
 	windows = list(state.dataset)
-	with PipelineRunContext() as context:
-		state.storage = context.storage
+	# Observe h5py calls in this process using the same reader without an executor.
+	with SharedNPManager() as (manager,):
+		state.storage = manager
 		for window, following in zip(windows, windows[1:] + [None]):
 			state.source_window = window
 			stage._following = following
@@ -107,7 +108,7 @@ def test_y_sweep_prefetches_only_the_following_physical_strip(tmp_path, monkeypa
 				np.asarray(result.working_array)[window.internal.index], data[window.index],
 			)
 			state.artifacts = result.artifacts
-			context.storage.retire(result.working_array)
+			manager.retire(result.working_array)
 	# A clipped first halo, sixteen retained rows, then a shorter final
 	# window whose layout requires its entire strip to be read again.
 	row = data.strides[1]

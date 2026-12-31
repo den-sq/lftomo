@@ -611,9 +611,9 @@ def _device_handoff_start(plan: PipelinePlan) -> int | None:
 def _reads_ahead(stages: list[Stage], plan: PipelinePlan, dataset: TomoDataSet):
 	"""Plan each transition once, for both capacity replay and the coordinator."""
 
-	from lftomo.pipeline.stages.read import TIFFStackReadStage
+	from lftomo.pipeline.stages.read import _ReadStage
 
-	if len(dataset.frange) < 2 or not stages or not isinstance(stages[0], TIFFStackReadStage):
+	if len(dataset.frange) < 2 or not stages or not isinstance(stages[0], _ReadStage):
 		return ()
 	kept = plan.steps[0].output_request.alias_retained is not None
 	windows = iter(dataset)
@@ -662,11 +662,9 @@ class _ReadAhead:
 					self.next = error
 			return current
 
-		reader = copy(self.stage)
-		reader._started = begin
-		if mode is _ReadMode.RETAINED:
-			reader._release = self._release
-		return reader
+		self.stage._started = begin
+		self.stage._release = self._release if mode is _ReadMode.RETAINED else None
+		return self.stage
 
 	def _release(self, projections=None):
 		"""Start just the shares whose raw input the normalizer has finished using."""
@@ -849,7 +847,7 @@ def _run_streaming_pipeline(
 	if incoming is None and stages and isinstance(stages[0], HDF5DxchangeReadStage):
 		row_reader = copy(stages[0])
 	if incoming is None and any(buffer_plan._read_ahead):
-		reads = _ReadAhead(stages[0])
+		reads = _ReadAhead(row_reader if row_reader is not None else copy(stages[0]))
 		log.write("Read ahead", f"{stages[0].name} reads the next window on the run's workers", LOG.INFO)
 	started = time.perf_counter()
 	declared = _artifact_keys(buffer_plan.steps)
@@ -955,9 +953,7 @@ def _run_streaming_pipeline(
 			)
 
 		window_stages = list(stages)
-		if reads is not None:
-			window_stages[0] = reads.take(following, mode)
-		elif row_reader is not None:
+		if row_reader is not None:
 			row_reader._following = following
 			window_stages[0] = row_reader
 		window_initial = {**initial_artifacts, **carried, "timings": []}
@@ -992,6 +988,8 @@ def _run_streaming_pipeline(
 				else stage
 				for stage in window_stages
 			]
+		if reads is not None:
+			window_stages[0] = reads.take(following, mode)
 		writer_start, reconstruction_start, fused = _window_phases(window_stages)
 		compute_stages = window_stages[:writer_start]
 		writer_stages = window_stages[writer_start:]
