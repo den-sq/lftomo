@@ -12,8 +12,9 @@ Source discovery validates two aligned arrays:
 	one for each recorded projection;
 - `angles`: the corresponding per-projection angles in radians.
 
-The acquisition convention divides the interval from `rotation_start_deg` to
-`rotation_end_deg` into `Acquisition.n_projections` endpoint-exclusive slots.
+The `Acquisition.n_projections` slots are evenly spaced from `rotation_start_deg`
+to `rotation_end_deg`, with the first slot on the start angle and the last slot
+on the end angle.
 Explicit indices and angles must agree with that convention.  TIFF scan logs
 can declare `angle_source.kind: hardware_timestamps`; timestamp gaps are
 converted to per-interval slot increments and cumulatively summed.  HDF5 scans
@@ -21,12 +22,16 @@ can use `angle_source.kind: hdf5` to import an angle dataset.  `explicit`
 accepts embedded acquisition-index and/or degree arrays for small or generated
 metadata.
 
-If an imported final angle matches `acquisition.rotation_end_deg`, the bounds
-error explains that the configured endpoint is exclusive and suggests the
-endpoint-exclusive value. For example, 1969 uniformly spaced angles from 0° to 180°
-need `acquisition.rotation_end_deg: 180.09146341463415`
-(`180 + 180 / 1968`). The imported angles and acquisition convention are
-unchanged; the configuration must describe that convention.
+When every planned slot was recorded, the last imported angle must equal
+`acquisition.rotation_end_deg`; otherwise the error reports both values. For
+example, 1969 uniformly spaced angles from 0° to 180° need
+`acquisition.rotation_end_deg: 180.0`.
+
+lftomo releases up to 0.4.0 treated `rotation_end_deg` as one step past the last
+slot. A scan file written for them with a compensated end, such as
+`180.09146341463415` for that scan, must go back to `180.0`. A scan whose last
+projection really is one step short of the nominal range now needs that angle:
+`end - (end - start) / n_projections` gives the same angles as before.
 
 Hardware-timestamp inference anchors the first recorded projection to planned
 slot zero.  A leading dropped frame is therefore not observable from the

@@ -416,7 +416,7 @@ def test_hdf5_stage_reads_strided_theta_window_with_matching_angles(tmp_path):
 	np.testing.assert_array_equal(result.working_array, data[1:6:2])
 	np.testing.assert_allclose(
 		result.dataset.angles[result.source_window.axis_slice("Theta")],
-		np.deg2rad([30, 90, 150]),
+		np.deg2rad([36, 108, 180]),
 	)
 	assert result.source_window.shape.Theta == 5
 	assert result.working_array.shape.Theta == 3
@@ -429,7 +429,7 @@ def test_hdf5_stage_imports_explicit_angles_and_derives_indices(tmp_path):
 	path = tmp_path / "scan.h5"
 	_write(path, data)
 	with h5py.File(path, "a") as handle:
-		handle.create_dataset("exchange/theta", data=[0, 36, 108, 144])
+		handle.create_dataset("exchange/theta", data=[0, 45, 135, 180])
 	config = StageConfig(kind="read", algorithm="hdf5_dxchange")
 	state = _state(path, count, size, config, acquisition=Acquisition(
 		n_projections=5,
@@ -439,11 +439,11 @@ def test_hdf5_stage_imports_explicit_angles_and_derives_indices(tmp_path):
 
 	result = _run(state, create_stage(config))
 
-	np.testing.assert_allclose(np.rad2deg(result.dataset.angles), [0, 36, 108, 144])
+	np.testing.assert_allclose(np.rad2deg(result.dataset.angles), [0, 45, 135, 180])
 
 
 @pytest.mark.parametrize("units", ["degrees", "radians"])
-def test_hdf5_endpoint_inclusive_angles_explain_rotation_end(tmp_path, units):
+def test_hdf5_imported_angles_end_at_rotation_end(tmp_path, units):
 	count, size = 1969, 1
 	angles_degrees = np.linspace(0, 180, count)
 	angles = angles_degrees if units == "degrees" else np.deg2rad(angles_degrees)
@@ -456,16 +456,11 @@ def test_hdf5_endpoint_inclusive_angles_explain_rotation_end(tmp_path, units):
 	state.scan.acquisition.angle_source = HDF5AngleSource(units=units)
 	stage = create_stage(config)
 
-	with pytest.raises(ValueError) as error:
-		resolve_streaming_plan([stage], state.scan)
-	message = str(error.value)
-	assert f"acquisition index {count} is outside {count} planned slots" in message
-	assert "last imported angle matches acquisition.rotation_end_deg=180" in message
-	assert "endpoint-exclusive" in message
-	assert "acquisition.rotation_end_deg=180.09146341463415" in message
-	assert state.scan.acquisition.rotation_end_deg == 180
-
 	state.scan.acquisition.rotation_end_deg = 180 + 180 / (count - 1)
+	with pytest.raises(ValueError, match="last imported angle is 180 degrees.*rotation_end_deg=180.09146"):
+		resolve_streaming_plan([stage], state.scan)
+
+	state.scan.acquisition.rotation_end_deg = 180
 	dataset = resolve_streaming_plan([stage], state.scan)
 	np.testing.assert_array_equal(dataset.acquisition_indices, np.arange(count))
 	np.testing.assert_array_equal(dataset.angles, np.deg2rad(angles_degrees).astype(np.float32))

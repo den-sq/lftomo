@@ -131,7 +131,7 @@ class Helical(ConfigModel):
 
 
 class UniformAngleSource(ConfigModel):
-	"""Uniform endpoint-exclusive angles with no missing acquisition slots."""
+	"""Uniform angles, both rotation ends included, with no missing acquisition slots."""
 
 	kind: Literal["uniform"] = "uniform"
 
@@ -181,8 +181,8 @@ class Acquisition(ConfigModel):
 		gt=0,
 		description="Number of planned acquisition/trigger slots, including dropped slots.",
 	)
-	rotation_start_deg: float = Field(default=0.0, description="Start angle in degrees.")
-	rotation_end_deg: float = Field(description="End angle in degrees.")
+	rotation_start_deg: float = Field(default=0.0, description="Angle of the first planned slot in degrees.")
+	rotation_end_deg: float = Field(description="Angle of the last planned slot in degrees (inclusive).")
 	exposure_ms: float | None = Field(default=None, gt=0, description="Exposure time in milliseconds.")
 	angle_source: AngleSource = Field(
 		default_factory=UniformAngleSource,

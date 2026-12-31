@@ -12,9 +12,8 @@ def validate_acquisition_indices(
 	*,
 	recorded_count: int,
 	planned_count: int,
-	out_of_range_hint: str | None = None,
 ) -> np.ndarray:
-	"""Validate projection indices, optionally explaining a bounds failure."""
+	"""Validate the planned-slot index of each recorded projection."""
 
 	values = np.asarray(indices)
 	if values.ndim != 1:
@@ -33,11 +32,14 @@ def validate_acquisition_indices(
 	if len(values) > 1 and np.any(np.diff(values) <= 0):
 		raise ValueError("acquisition indices must be strictly increasing")
 	if len(values) and values[-1] >= planned_count:
-		message = f"acquisition index {values[-1]} is outside {planned_count} planned slots"
-		if out_of_range_hint is not None:
-			message += f"; {out_of_range_hint}"
-		raise ValueError(message)
+		raise ValueError(f"acquisition index {values[-1]} is outside {planned_count} planned slots")
 	return values
+
+
+def _slot_step(planned_count: int, rotation_start_deg: float, rotation_end_deg: float) -> float:
+	"""Radians between planned slots; the first and last sit on the start and end angles."""
+
+	return np.deg2rad(rotation_end_deg - rotation_start_deg) / max(planned_count - 1, 1)
 
 
 def angles_from_indices(
@@ -47,9 +49,9 @@ def angles_from_indices(
 	rotation_start_deg: float,
 	rotation_end_deg: float,
 ) -> np.ndarray:
-	"""Map planned-slot indices to endpoint-exclusive angles in radians."""
+	"""Map planned-slot indices to angles in radians, both rotation ends included."""
 
-	step = np.deg2rad(rotation_end_deg - rotation_start_deg) / planned_count
+	step = _slot_step(planned_count, rotation_start_deg, rotation_end_deg)
 	start = np.deg2rad(rotation_start_deg)
 	return np.asarray(start + np.asarray(indices, dtype=np.float64) * step, dtype=np.float32)
 
@@ -73,31 +75,21 @@ def indices_from_angles(
 	if not np.all(np.isfinite(angles)):
 		raise ValueError("angles must be finite")
 	start = np.deg2rad(rotation_start_deg)
-	step = np.deg2rad(rotation_end_deg - rotation_start_deg) / planned_count
+	step = _slot_step(planned_count, rotation_start_deg, rotation_end_deg)
 	if step == 0:
 		raise ValueError("rotation start and end angles must differ")
-	indices = np.rint((angles - start) / step).astype(np.int64)
 	tolerance = max(1e-6, abs(step) * 1e-4)
-	out_of_range_hint = None
-	if (
-		len(indices) and indices[-1] == planned_count
-		and np.isclose(angles[-1], np.deg2rad(rotation_end_deg), rtol=0, atol=tolerance)
+	if recorded_count == planned_count > 1 and not np.isclose(
+		angles[-1], np.deg2rad(rotation_end_deg), rtol=0, atol=tolerance,
 	):
-		out_of_range_hint = (
-			"the last imported angle matches "
-			f"acquisition.rotation_end_deg={rotation_end_deg}, which is endpoint-exclusive"
+		raise ValueError(
+			f"the last imported angle is {np.rad2deg(angles[-1]):.10g} degrees, but "
+			f"acquisition.rotation_end_deg={rotation_end_deg}; rotation_end_deg is the angle "
+			"of the last planned slot"
 		)
-		if planned_count > 1:
-			endpoint_exclusive = (
-				rotation_end_deg + (rotation_end_deg - rotation_start_deg) / (planned_count - 1)
-			)
-			out_of_range_hint += (
-				f"; for {planned_count} endpoint-inclusive acquisition slots, use "
-				f"acquisition.rotation_end_deg={endpoint_exclusive}"
-			)
 	indices = validate_acquisition_indices(
-		indices, recorded_count=recorded_count, planned_count=planned_count,
-		out_of_range_hint=out_of_range_hint,
+		np.rint((angles - start) / step).astype(np.int64),
+		recorded_count=recorded_count, planned_count=planned_count,
 	)
 	expected = angles_from_indices(
 		indices,

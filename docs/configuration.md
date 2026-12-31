@@ -41,7 +41,7 @@ it to measured facts.
 | `detector.pixel_size_um` | Detector pixel size | Detector metadata |
 | `detector.rows`, `detector.columns` | Projection image height and width. Optional in the model, but the runner plans its read windows from them and fails without them. | Projection stack shape |
 | `acquisition.n_projections` | Number of planned acquisition slots, including any dropped frames | Scan setup; equal to `n_projections` when nothing was dropped |
-| `acquisition.rotation_end_deg` | End of the rotation, endpoint-exclusive (see below) | Scan setup / angle dataset |
+| `acquisition.rotation_end_deg` | Angle of the last planned projection, inclusive (see below) | Scan setup / angle dataset |
 | `projections` | Where the projections are (see below) | — |
 
 ### Fields to set when they apply
@@ -95,12 +95,12 @@ never effective values that could disagree with them. Supplying both
 
 ### Angles
 
-`rotation_start_deg` to `rotation_end_deg` is divided into
-`acquisition.n_projections` endpoint-exclusive slots. A scan that records both
-its first and last angle (for example 1969 images from 0° to 180° inclusive)
-therefore has `rotation_end_deg = 180 + 180/1968`, one step past the last
-angle. With `180.0` the angles do not fit the slots, and reading fails with
-`acquisition index … is outside … planned slots`.
+`rotation_start_deg` is the angle of the first planned projection and
+`rotation_end_deg` the angle of the last. The `acquisition.n_projections` slots
+are evenly spaced between them, so 1969 images from 0° to 180° inclusive have
+`rotation_end_deg: 180.0` and a step of 180/1968°. A scan that stops one step
+short of its nominal range needs the angle it really stopped at: 1800 images in
+0.1° steps from 0° end at `179.9`.
 
 `acquisition.angle_source` selects where per-projection angles come from:
 
@@ -296,7 +296,7 @@ scan = Scan(
 	n_projections=1969, degrees_per_fov=180.0,
 	detector=Detector(pixel_size_um=0.637, rows=2160, columns=2560),
 	acquisition=Acquisition(
-		n_projections=1969, rotation_end_deg=180 + 180 / 1968,
+		n_projections=1969, rotation_end_deg=180.0,
 		angle_source={"kind": "hdf5", "path": "exchange/theta"},
 	),
 	projections=HDF5DxchangeProjections(format="hdf5_dxchange", path="scan.h5"),

@@ -421,7 +421,7 @@ class TomoDataSet(DataRef):
 			if self.physical_shape.Theta != self.fov.Theta * self.fov.Count:
 				raise Exception("Missing Angle Steps for handling Missing Frames")
 			angles = np.linspace(
-				0, np.deg2rad(self.fov.Degrees), self.fov.Theta, endpoint=False,
+				0, np.deg2rad(self.fov.Degrees), self.fov.Theta,
 			)
 		else:
 			angles = np.asarray(angle_steps) * np.deg2rad(self.fov.Degrees) / self.fov.Count

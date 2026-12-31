@@ -69,7 +69,7 @@ detector:
 acquisition:
   n_projections: 1969
   rotation_start_deg: 0.0
-  rotation_end_deg: 180.0914634   # 180 + 180/1968: one step past the last angle
+  rotation_end_deg: 180.0         # angle of the last projection
   angle_source:
     kind: hdf5
     path: exchange/theta
@@ -85,11 +85,9 @@ scintillator distance from the instrument metadata (in this file,
 `exchange/data` shape. The [Configuration guide](configuration.md#scan) explains
 each field.
 
-The `rotation_end_deg` line is the one most often wrong. lftomo divides
-`rotation_start_deg` to `rotation_end_deg` into `n_projections`
-endpoint-exclusive slots. A scan that records both 0° and 180° has 1968 steps
-of 180/1968°, so its exclusive end is 180 + 180/1968. Setting `180.0` there
-fails with `acquisition index 1969 is outside 1969 planned slots`. See
+`rotation_end_deg` is the angle of the last planned projection, not one step past
+it. Imported angles that end elsewhere are refused. Without imported angles
+nothing can check the value, so take it from the acquisition. See
 [Irregular projection angles](irregular-projection-angles.md).
 
 ## 4. Adjust the pipeline
