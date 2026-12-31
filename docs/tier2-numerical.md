@@ -1,8 +1,20 @@
 # Tier-2 numerical regression policy
 
-Frozen-reference Tier-2 tests execute the bundled canonical producer pipeline against
-the canonical `scan.yaml`, reconstruct the selected detector-row window, and
-compare it with the immutable TIFF archive. They do not refresh references.
+For each reproducible dataset and producer, Tier-2 loads the expanded
+`reference/<producer>/pipeline.yaml` beside the frozen TIFFs. It checks the
+dataset and producer against the archive metadata and the dataset against
+`scan.yaml`. A missing or mismatched recipe stops the comparison. There is no
+fallback from an R2.54 TIFF scan to the HDF5 pipeline.
+
+The archive adapter translates historical input and layout settings before
+current Stage validation. It preserves the archived processing order and
+parameters, supplying omitted producer defaults such as the AAA523 BAC input
+clipping and the AAA592 nonpositive BAC output floor. The archived writer
+and `output_path` never control the destination. A temporary TIFF writer
+produces the unified slices. The optional `generated_output_dir` argument
+to `run_reference_archive` keeps copies as `unified_XXXXX.tif` outside the
+archive and refuses to replace existing files.
+
 The runner keeps the stock TomoPy runtime described by
 `environment-legacy.yml`. The current `environment.yml` selects the corrected
 gridrec fork and changes reconstruction values, so it is not the runtime for
@@ -24,13 +36,30 @@ builds cannot share a numerical comparison identity merely because both report
 TomoPy 1.15.3. Test gates, acceptance checks, and provenance all use
 `lftomo.pipeline.runtime.collect_libtomo_identity`.
 
-The comparisons use the normal `run_reconstruction` planner and executor with
-selected rows and the producer's halo expressed by `TomoWindow`. AAA523 uses
-bounded Theta batches, the runner's direction-change intermediate, and one-row
-reconstruction windows. Generated TIFF slices are compared from a temporary
-directory; frozen references are never rewritten. Producer-era process/core
-settings remain capped at two workers. Hashing uses 8 MiB blocks and comparison
-metrics use 256-row image tiles.
+AAA523 and AAA592 use the normal `run_reconstruction` planner and executor.
+A `TomoWindow` selects the rows and halo. The runner processes bounded Theta
+batches, stores the intermediate at the direction change and reconstructs one
+row at a time. The R2.54 striping comparison uses the archived gain and dark
+maps and the unified Fourier-wavelet and Vo sorting stages. The harness caps
+producer-era process and core settings at two workers. Hashing uses 8 MiB
+blocks and comparison metrics use 256-row image tiles.
+
+The helical R2.54 archive selects 8,000 raw projections in `[8350, 16350)`.
+The output IDs `8350..8359` name ten positions within the frozen chunk.
+The remapper uses the local rotation index to select detector rows from
+the 3,056-row frames. A subset keeps its positions within the original chunk.
+The TIFF reader reads only those rows and applies the selected calibration
+to the same rows. The resulting managed transmission buffer retains the raw
+acquisition indices and a local, endpoint-inclusive 0–360° angle sequence.
+The unified pipeline then applies negative log and the archived geometry,
+center and gridrec settings. The July executable copy took a negative log and
+named no filter (`butts=False`), so TomoPy applied its default `shepp` filter.
+Both are implicit in its expanded record.
+
+The report identifies the expanded pipeline by absolute path. For ordinary
+scans, `window` and `core_window` are detector-row intervals. For
+`helical_projection`, they are the raw projection interval and the selected
+output ID interval respectively. All intervals are half-open.
 
 Each reference TIFF must first match its `recon.sha256` entry. Numerical output
 then passes only when all of these scale-independent conditions hold:
@@ -63,11 +92,11 @@ By default the recon-data workflow evaluates every selected reference slice.
 For a diagnostic smoke run, `LFTOMO_TIER2_SLICES=N` limits each contiguous
 selection to its first `N` rows. A reference is skipped, with its archival reason
 reported, when metadata explicitly says that the exact producer or its input is
-no longer available. This applies to AAA592's recovered thresholded variant,
-which has 3,935 projections rather than the historical 3,937 inputs, and to the
-B10 R2.54 and `b10_recon.py` outputs, whose surviving unversioned scripts were
-modified after their historical runs. Their immutable outputs remain useful
-archives, but later script bytes are not presented as exact regression inputs.
+no longer available. This applies to both B10 references, whose surviving
+scripts were modified after the historical runs, and to AAA592
+`recon_minimal`, whose original input is unavailable. AAA592 R2.54 was
+frozen against the recovered stack of 3,935 thresholded interiors and two
+restored raw endpoints. Its 3,937-frame input is reproducible.
 
 ## B10 interior ROI comparison
 

@@ -2,25 +2,31 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as package_version
 import os
 from pathlib import Path
+from shutil import copyfileobj
 from tempfile import TemporaryDirectory, gettempdir
 from typing import Any
 
 import numpy as np
 import tifffile as tf
-import yaml
 
-from lftomo.config import StageConfig
-from lftomo.pipeline import WindowConfig
+from lftomo.angles import angles_from_indices
+from lftomo.config import Recon, Scan, TIFFStackProjections, UniformAngleSource
+from lftomo.pipeline import DataDomain, Pipeline, PipelineRunContext, PipelineState, WindowConfig
 from lftomo.pipeline.runtime import tomopy_numpy_incompatible
-from lftomo.runner import ResolvedScan, _LEGACY_COMPONENTS, _resolve_path, load_recon, load_scan, run_reconstruction
+from lftomo.pipeline.stages import HelicalIndexRemapStage, TIFFStackReadStage, create_stage
+from lftomo.pipeline.stages.normalize import _normalize_with_maps
+from lftomo.runner import (
+	ResolvedScan, _LEGACY_COMPONENTS, _load_yaml, _resolve_path, load_scan, run_reconstruction,
+)
 from lftomo.util.converter import CONVERTER
-from lftomo.util.shapes import ChunkGrid, Interval, Y
-from lftomo.util.window import TomoWindow
+from lftomo.util.io import _read_tiff_files, _tiff_window_sources
+from lftomo.util.shapes import ChunkGrid, Interval, ProjOrder, Theta, Y
+from lftomo.util.window import CTFov, TomoDataSet, TomoWindow
 
 
 class ReferenceNotReproducible(RuntimeError):
@@ -90,22 +96,6 @@ class ReferenceReport:
 		result["core_window"] = CONVERTER.unstructure(self.core_window)
 		result["passed"] = self.passed
 		return result
-
-
-_TEMPLATES = {
-	"b10_recon": "b10-recon-canonical",
-	"r254": "r254-canonical",
-	"phase_contrast": "phase-contrast-canonical",
-	"recon_minimal": "recon-minimal-canonical",
-}
-
-
-def _yaml(path: Path) -> dict[str, Any]:
-	with path.open("r", encoding="utf-8") as stream:
-		value = yaml.safe_load(stream)
-	if not isinstance(value, dict):
-		raise ValueError(f"expected YAML mapping in {path}")
-	return value
 
 
 def sha256_file(path: Path, chunk_bytes: int = 8 * 1024 * 1024) -> str:
@@ -235,14 +225,195 @@ def _cap_parallelism(recon, workers: int = 2) -> None:
 			stage.params["ncore"] = min(stage.params["ncore"], workers)
 
 
-def run_reference_archive(root: str | Path, producer: str,
-			tolerance: NumericalTolerance | None = None,
-			slices: list[int] | tuple[int, ...] | None = None,
-			theta_batch_size: int | None = None) -> ReferenceReport:
-	"""Regenerate selected rows with their canonical producer and compare them."""
-	root = Path(root)
-	archive = root / "reference" / producer
-	metadata = _yaml(archive / "metadata.yaml")
+@dataclass(frozen=True)
+class _HelicalInput:
+	"""The raw acquisition and the remapped transmission have different coordinates."""
+
+	raw: TomoWindow
+	reader: TIFFStackReadStage
+	remap: HelicalIndexRemapStage
+	gain: Path
+	dark: Path
+	dataset: TomoDataSet
+
+
+def _helical_input(stages, write, scan, root, available, selected) -> _HelicalInput:
+	"""Resolve the R2.54 read/normalize/remap prefix into a bounded source."""
+	read, normalize, remap = stages[:3]
+	if (normalize["kind"], normalize["algorithm"]) != ("normalize", "helical_pre_gain_dark") or (
+		remap["kind"], remap["algorithm"]
+	) != ("helical_correct", "index_remap"):
+		raise ValueError("expected R2.54 helical normalization followed by index remapping")
+	params = read["params"]
+	maps = normalize["params"]
+	geometry = remap["params"]
+	start, count = params["window_start"], params["window_count"]
+	first = write["params"]["start"]
+	if available != list(range(first, first + len(available))):
+		raise ValueError("helical slice identifiers must match the archived writer")
+	if params["source_projection_count"] != scan.n_projections or geometry["detector_rows"] != scan.detector.rows:
+		raise ValueError("helical archive dimensions differ from scan.yaml")
+	if not isinstance(scan.acquisition.angle_source, UniformAngleSource) or not params["theta_endpoint"]:
+		raise ValueError("R2.54 helical windows require uniform endpoint-inclusive angles")
+	if geometry["projection_start"] != 0 or count != geometry["projections_per_rotation"]:
+		raise ValueError("expected one complete helical rotation with local projection indices")
+	active = maps["active_calibration"]
+	if active not in ("pre", "post") or maps["pre_subtracted"]:
+		raise ValueError("expected an unsubtracted pre or post helical calibration")
+	raw = TomoWindow.from_bounds(scan.projection_shape(), theta=(start, start + count))
+	# The archived producer reconstructs one turn from zero, even though the
+	# corresponding files are thousands of projections into the acquisition.
+	angles = angles_from_indices(
+		np.asarray(raw.internal.int_iter("Theta")), planned_count=raw.shape.Theta,
+		rotation_start_deg=params["theta_start_degrees"], rotation_end_deg=params["theta_stop_degrees"],
+	)
+	degrees = params["theta_stop_degrees"] - params["theta_start_degrees"]
+	dataset = TomoDataSet.from_range(
+		CTFov(raw.shape.Theta, degrees, 1), ProjOrder(raw.shape.Theta, len(available), raw.shape.X),
+		Y.drange(selected[0] - first, selected[-1] - first + 1, len(selected)),
+		dtype=np.float32, angles=angles, acquisition_indices=np.asarray(raw.int_iter("Theta")),
+	)
+	# The expanded producer record predates the explicit negative-log Stage.
+	# The executed copy takes minus-log and, with ``butts=False``, names no filter,
+	# so TomoPy applied its default.
+	stages[:3] = [{"kind": "phase", "algorithm": "negative_log", "params": {"epsilon": None}}]
+	gridrec = next(stage["params"] for stage in stages if (stage["kind"], stage["algorithm"]) == ("recon", "gridrec"))
+	if gridrec.pop("angular_range_degrees") != degrees:
+		raise ValueError("helical gridrec and source angular ranges differ")
+	gridrec.setdefault("filter_name", "shepp")
+	return _HelicalInput(
+		raw, TIFFStackReadStage(pattern=params["pattern"]),
+		HelicalIndexRemapStage(
+			going_up=geometry["going_up"],
+			pitch_px_per_projection=(raw.shape.Y + 1) / geometry["detector_height_traversal_projections"],
+		),
+		_resolve_path(maps[f"{active}_gain"], root), _resolve_path(maps[f"{active}_dark"], root), dataset,
+	)
+
+
+def _materialize_helical(scan: Scan, source: _HelicalInput, window: TomoWindow, context: PipelineRunContext):
+	"""Gather only the requested diagonal rows into a managed transmission buffer."""
+	raw = source.raw
+	files = source.reader._source_files(scan.projections)
+	if len(files) != scan.n_projections:
+		raise ValueError(f"expected {scan.n_projections} helical projections, found {len(files)}")
+	shape, dtype, sources = _tiff_window_sources(files[raw.axis_slice("Theta")], raw.internal)
+	if shape != raw.shape:
+		raise ValueError("helical projection shape differs from scan.yaml")
+	gain, dark = (tf.memmap(path, mode="r") for path in (source.gain, source.dark))
+	if gain.shape != dark.shape or gain.shape != (raw.shape.Y, raw.shape.X):
+		raise ValueError("helical calibration shape differs from scan.yaml")
+	_, shifts, start, stop = source.remap.output_geometry(
+		raw.shape, source.remap.params.pitch_px_per_projection, raw.internal,
+	)
+	# The upward producer anchors the *whole frozen chunk* at the bottom.
+	# Selecting just its first slice must not move that slice to the last row.
+	if stop - start < source.dataset.physical_shape.Y:
+		raise ValueError("helical output chunk exceeds the valid detector rows")
+	anchor = stop - source.dataset.physical_shape.Y if source.remap.params.going_up else start
+	target = context.storage.allocate(window.internal.shape, window.work_dtype, role="helical_transmission")
+	plane = window.internal.rescope(shape=Theta(1))
+	scratch = context.storage.allocate(plane.shape, dtype.newbyteorder("="), role="helical_raw_rows")
+	try:
+		for index, shift, file in zip(window.internal.int_iter("Theta"), shifts, sources, strict=True):
+			rows = plane.rescope(pos=Y(int(anchor + window.pos.Y + shift)))
+			_read_tiff_files(scratch, rows, raw.shape, Theta.drange(0, plane.shape.Theta, 1), [file])
+			image = scratch.array()[0]
+			if not dtype.isnative:
+				image.byteswap(inplace=True)
+			selection = rows.axis_slice("Y")
+			target.array()[index] = _normalize_with_maps(
+				image.astype(np.float32), np.asarray(gain[selection], dtype=np.float32),
+				np.asarray(dark[selection], dtype=np.float32), False,
+			)
+	finally:
+		context.storage.retire(scratch)
+	return target
+
+
+def _run_helical_reference(scan, recon, source, scratch_root):
+	with PipelineRunContext(max_workers=recon.process_workers, intermediate_root=scratch_root) as context:
+		window = source.dataset.full_window()
+		state = PipelineState(
+			working_array=_materialize_helical(scan, source, window, context), scan=scan, recon=recon,
+			storage=context.storage, executor=context.executor, dataset=source.dataset,
+			source_window=window, domain=DataDomain.TRANSMISSION,
+		)
+		Pipeline(
+			[create_stage(config) for config in recon.pipeline],
+			initial_layout=state.layout, initial_domain=state.domain,
+		).run(state)
+
+
+def _adapt_archive_stages(stages, producer: str, root: Path) -> None:
+	"""Apply producer defaults omitted by the original records, preserving explicit values."""
+	for stage in stages:
+		key = stage["kind"], stage["algorithm"]
+		params = stage.setdefault("params", {})
+		if key == ("recon", "gridrec"):
+			# Layout is now supplied by the bound buffer, angles by the acquisition.
+			if params.pop("sinogram_order", False) or not params.pop("angle_endpoint", True):
+				raise ValueError("unsupported archived gridrec layout or angle convention")
+			if producer == "phase_contrast":
+				params.setdefault("edge_buffer_input", True)
+				params.setdefault("circle_mask", False)
+		elif key in (("normalize", "theta_switch"), ("normalize", "taper_blended")):
+			params.setdefault("floor_nonpositive", True)
+			for name in _LEGACY_COMPONENTS:
+				if params.get(name) is not None:
+					params[name] = str(_resolve_path(params[name], root))
+		elif key == ("phase", "bronnikov_aided"):
+			params.setdefault("clip_input" if producer == "phase_contrast" else "floor_output_nonpositive", True)
+		elif key[0] == "write":
+			raise ValueError("only a terminal archive writer is supported")
+
+
+def _archive_pipeline(
+		path: Path, scan: Scan, dataset: str, producer: str, available, selected,
+) -> tuple[Recon, _HelicalInput | None]:
+	"""Translate the frozen producer vocabulary once, before Stage validation."""
+	document = _load_yaml(path)
+	identity = document["metadata"]
+	if (identity["dataset"], identity["producer"]) != (dataset, producer) or scan.metadata["dataset"] != dataset:
+		raise ValueError(f"scan, archive and expanded pipeline must match {dataset}/{producer}")
+	if (dataset, producer) not in {
+		("striping_tiff", "r254"), ("helical_tiff", "r254"), ("phase_contrast_tiff", "phase_contrast"),
+	}:
+		raise ValueError(f"no executable archive recipe for {dataset}/{producer}")
+	stages = document["pipeline"]
+	read, write = stages[0], stages[-1]
+	if (read["kind"], read["algorithm"]) != ("read", "tiff_stack") or not isinstance(
+		scan.projections, TIFFStackProjections,
+	):
+		raise ValueError(f"{dataset}/{producer} requires a TIFF stack")
+	if (write["kind"], write["algorithm"]) != ("write", "tiff_slices"):
+		raise ValueError("expected an archived TIFF slice writer")
+	root = path.parents[2]
+	params = read["params"]
+	if _resolve_path(params.pop("path"), root) != scan.projections.path.resolve():
+		raise ValueError("archived projection path differs from scan.yaml")
+	# Only the harness chooses where and how to write the comparison slices.
+	stages.pop()
+	helical = None
+	if dataset == "helical_tiff":
+		helical = _helical_input(stages, write, scan, root, available, selected)
+	elif producer == "r254":
+		if (params.pop("theta_start_degrees"), params.pop("theta_stop_degrees")) != (
+			scan.acquisition.rotation_start_deg, scan.acquisition.rotation_end_deg,
+		):
+			raise ValueError("archived rotation differs from scan.yaml")
+		params["projection_count"] = params.pop("theta_count")
+
+	_adapt_archive_stages(stages, producer, root)
+	stages.append({"kind": "write", "algorithm": "tiff_slices", "params": {
+		"naming_template": "rec_{slice:05d}.tif", "slice_start": 0 if helical is None else write["params"]["start"],
+	}})
+	recon = Recon(pipeline=stages, metadata=identity)
+	_cap_parallelism(recon)
+	return recon, helical
+
+
+def _check_provenance(metadata: dict[str, Any]) -> None:
 	input_metadata = metadata.get("input") or {}
 	if input_metadata.get("recovered_input_note"):
 		raise ReferenceNotReproducible(str(input_metadata["recovered_input_note"]))
@@ -256,97 +427,112 @@ def run_reference_archive(root: str | Path, producer: str,
 	if exact_producer_unavailable or legacy_unversioned_copy:
 		reason = source_metadata.get("reproduction_note") or provenance_note
 		raise ReferenceNotReproducible(str(reason))
-	_validate_tomopy_numpy_runtime()
-	selected = list(slices or metadata["reference_selection"]["slices"])
+
+
+def _reference_selection(metadata, producer, slices):
+	available = metadata["reference_selection"]["slices"]
+	selected = list(available if slices is None else slices)
 	if not selected:
 		raise ValueError("reference selection must not be empty")
 	if selected != list(range(min(selected), max(selected) + 1)):
 		raise ValueError("Tier-2 reference selection must be a contiguous row window")
-	try:
-		template = _TEMPLATES[producer]
-	except KeyError as error:
-		raise ValueError(f"no canonical template registered for producer {producer!r}") from error
-	recon, pipeline_path = load_recon(template)
-	scan, scan_path = load_scan(root / "scan.yaml")
-	_cap_parallelism(recon)
-	if producer == "phase_contrast":
-		read = next(config for config in recon.pipeline if config.kind == "read")
-		chunk_size = int(read.params["sinogram_chunk_size"])
-		overlap = int(read.params.get("chunk_overlap", 0))
-		window, core_window = aligned_producer_window(
-			selected, scan.detector.projection_shape().Y, chunk_size, overlap,
-		)
-	else:
-		halo = _processing_halo(recon)
-		window = Y.interval(
-			max(0, min(selected) - halo),
-			min(scan.detector.projection_shape().Y, max(selected) + halo + 1),
-		)
-		core_window = Y.interval(min(selected), max(selected) + 1)
-		for config in recon.pipeline:
-			if config.kind == "read":
-				config.params["order"] = "sinogram"
+	if not set(selected).issubset(available):
+		raise ValueError("requested slices are outside the frozen reference selection")
+	if metadata["producer"] != producer:
+		raise ValueError("archive producer does not match the requested producer")
+	return available, selected
 
-	source_window = TomoWindow.from_bounds(
-		scan.projection_shape(), y=(min(selected), max(selected) + 1),
-		halo=(min(selected) - window.start.Y, window.stop.Y - max(selected) - 1),
-	)
-	# Archives locate their legacy maps beside the projection source. Resolve
-	# those paths before writing the executable configuration to scratch.
-	for config in recon.pipeline:
-		if config.kind == "normalize":
-			for name in _LEGACY_COMPONENTS:
-				if config.params.get(name) is not None:
-					config.params[name] = str(_resolve_path(config.params[name], Path(scan.projections.path).parent))
-	recon.pipeline = [config for config in recon.pipeline if config.kind != "write"] + [
-		StageConfig(kind="write", algorithm="tiff_slices", params={"naming_template": "rec_{slice:05d}.tif"}),
-	]
-	batch_size = (theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))) if producer == "phase_contrast" else None
-	layout = "projection" if producer == "phase_contrast" else "sinogram"
+
+def _compare_output(archive, output, selected, tolerance, diagnostics) -> tuple[SliceComparison, ...]:
+	manifest = checksum_manifest(archive / "recon.sha256")
+	comparisons = []
+	for slice_index in selected:
+		reference_path = _reference_file(archive, slice_index)
+		relative = str(reference_path.relative_to(archive))
+		expected_digest = manifest.get(relative)
+		if expected_digest is None:
+			raise ValueError(f"reference checksum missing for {relative}")
+		digest = sha256_file(reference_path)
+		if digest != expected_digest:
+			raise ValueError(f"reference checksum mismatch for {relative}")
+		generated = output / f"rec_{slice_index:05d}.tif"
+		comparison = compare_slice(tf.memmap(generated, mode="r"), reference_path, tolerance)
+		if diagnostics is not None:
+			diagnostics.mkdir(parents=True, exist_ok=True)
+			# Exclusive creation also protects frozen TIFFs reached through links.
+			with generated.open("rb") as src, (diagnostics / f"unified_{slice_index:05d}.tif").open("xb") as dst:
+				copyfileobj(src, dst)
+		comparisons.append(replace(comparison, slice=slice_index, sha256=digest))
+	return tuple(comparisons)
+
+
+def run_reference_archive(root: str | Path, producer: str,
+			tolerance: NumericalTolerance | None = None,
+			slices: list[int] | tuple[int, ...] | None = None,
+			theta_batch_size: int | None = None,
+			generated_output_dir: str | Path | None = None) -> ReferenceReport:
+	"""Run the matching expanded pipeline and compare with immutable producer TIFFs."""
+	root = Path(root)
+	archive = root / "reference" / producer
+	metadata = _load_yaml(archive / "metadata.yaml")
+	_check_provenance(metadata)
+	_validate_tomopy_numpy_runtime()
+	available, selected = _reference_selection(metadata, producer, slices)
+	pipeline_path = archive / "pipeline.yaml"
+	scan, scan_path = load_scan(root / "scan.yaml")
+	recon, helical = _archive_pipeline(pipeline_path, scan, metadata["dataset"], producer, available, selected)
+	batch_size = None
+	if helical is not None:
+		window = helical.raw.interval("Theta")
+		core_window = Theta.interval(selected[0], selected[-1] + 1)
+		layout = "helical_projection"
+	else:
+		layout = "projection"
+		batch_size = theta_batch_size or int(os.environ.get("LFTOMO_REFERENCE_THETA_BATCH", "4"))
+		producer_core = None
+		if producer == "phase_contrast":
+			read = recon.pipeline[0]
+			chunk, producer_core = aligned_producer_window(
+				selected, scan.detector.projection_shape().Y,
+				int(read.params["sinogram_chunk_size"]), int(read.params.get("chunk_overlap", 0)),
+			)
+			halo = (selected[0] - chunk.start.Y, chunk.stop.Y - selected[-1] - 1)
+		else:
+			halo = _processing_halo(recon)
+		source_window = TomoWindow.from_bounds(
+			scan.projection_shape(), y=(selected[0], selected[-1] + 1), halo=halo,
+		)
+		window = source_window.with_pad().interval("Y")
+		core_window = producer_core or source_window.interval("Y")
 	scratch_root = Path(os.environ.get("LFTOMO_TIER2_SCRATCH", gettempdir()))
+	diagnostics = None if generated_output_dir is None else Path(generated_output_dir).resolve()
+	for destination in (scratch_root.resolve(), diagnostics):
+		if destination is not None and destination.is_relative_to(archive.resolve()):
+			raise ValueError("generated output must be outside the immutable reference archive")
 	scratch_root.mkdir(parents=True, exist_ok=True)
 	with TemporaryDirectory(prefix=".lftomo-reference-", dir=scratch_root) as temporary:
 		output = Path(temporary) / "recon"
-		resolved_pipeline = Path(temporary) / "pipeline.yaml"
-		resolved_pipeline.write_text(recon.to_yaml(), encoding="utf-8")
-		run_reconstruction(
-			resolved_pipeline, ResolvedScan(scan, scan_path), output,
-			source_window=source_window,
-			window_config=WindowConfig(
-				axis="Theta" if batch_size is not None else "Y", theta=batch_size,
-				rows=1 if batch_size is not None else None, intermediate_root=scratch_root,
-			),
-		)
+		if helical is not None:
+			recon.output_path = output
+			_run_helical_reference(scan, recon, helical, scratch_root)
+		else:
+			resolved_pipeline = Path(temporary) / "pipeline.yaml"
+			resolved_pipeline.write_text(recon.to_yaml(), encoding="utf-8")
+			run_reconstruction(
+				resolved_pipeline, ResolvedScan(scan, scan_path), output,
+				source_window=source_window,
+				window_config=WindowConfig(axis="Theta", theta=batch_size, rows=1, intermediate_root=scratch_root),
+			)
 		tolerance = tolerance or NumericalTolerance()
-		manifest = checksum_manifest(archive / "recon.sha256")
-		comparisons = []
-		for slice_index in selected:
-			reference_path = _reference_file(archive, slice_index)
-			relative = str(reference_path.relative_to(archive))
-			expected_digest = manifest.get(relative)
-			if expected_digest is None:
-				raise ValueError(f"reference checksum missing for {relative}")
-			digest = sha256_file(reference_path)
-			if digest != expected_digest:
-				raise ValueError(f"reference checksum mismatch for {relative}")
-			comparison = compare_slice(tf.memmap(output / f"rec_{slice_index:05d}.tif", mode="r"), reference_path, tolerance)
-			comparisons.append(SliceComparison(
-				slice=slice_index,
-				file=comparison.file,
-				sha256=digest,
-				nrmse=comparison.nrmse,
-				correlation=comparison.correlation,
-				normalized_bias=comparison.normalized_bias,
-				passed=comparison.passed,
-			))
+		comparisons = _compare_output(archive, output, selected, tolerance, diagnostics)
 		return ReferenceReport(
 			dataset=str(metadata["dataset"]),
 			producer=producer,
-			pipeline=str(pipeline_path),
+			pipeline=str(pipeline_path.resolve()),
 			window=window,
 			core_window=core_window,
 			layout=layout,
 			theta_batch_size=batch_size,
 			tolerance=tolerance,
-			comparisons=tuple(comparisons),
+			comparisons=comparisons,
 		)

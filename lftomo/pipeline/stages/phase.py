@@ -817,6 +817,8 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 	class Params(BronnikovAidedCorrectionFilterStage.Params):
 		invert: bool = False
 		device: str | None = None
+		floor_output_nonpositive: bool = False
+		output_floor_value: float = Field(default=1e-9, gt=0)
 
 	@classmethod
 	def contract_for(cls, params: Params) -> StageContract:
@@ -872,7 +874,14 @@ class BronnikovAidedCorrectionStage(BronnikovAidedCorrectionFilterStage):
 
 	def _correct(self, image: np.ndarray, state: PipelineState) -> np.ndarray:
 		corrected = np.asarray(self._operator(state)(image), dtype=np.float32)
-		return -corrected if self.params.invert else corrected
+		return self._finish_bac(corrected, np)
+
+	def _finish_bac(self, corrected, xp):
+		if self.params.floor_output_nonpositive:
+			corrected[(corrected <= 0) | ~xp.isfinite(corrected)] = self.params.output_floor_value
+		if self.params.invert:
+			xp.negative(corrected, out=corrected)
+		return corrected
 
 	def cuda_kernel(self, state: PipelineState):
 		self.prepare_projections(state)
@@ -903,9 +912,7 @@ class _CudaBAC:
 			for start in range(0, len(planes), _CUDA_FFT_PLANES):
 				block = slice(start, start + _CUDA_FFT_PLANES)
 				target[block].copy_(self.operator(source[block]))
-		if self.stage.params.invert:
-			cupy.negative(result, out=result)
-		return result
+		return self.stage._finish_bac(result, cupy)
 
 	def observe(self, written):
 		"""Count only the samples the span actually wrote, after the working-dtype cast."""
