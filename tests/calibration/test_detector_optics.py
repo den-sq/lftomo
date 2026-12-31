@@ -38,7 +38,27 @@ def test_packaged_table_is_valid_and_covers_the_b7_setup_changes():
 	assert table.window_at(_utc(2023, 10, 6, 6)).id == "b8"
 	for window in table.windows:
 		if window.status != "unmeasured":
-			assert window.calibration.frames
+			for frame in window.calibration.frames:      # paths only, so they can be resolved
+				assert frame.startswith("Z:/") and "(" not in frame, frame
+
+
+@pytest.mark.parametrize("folder_timestamp, expected", [
+	# Acquisition folder timestamps on the lab share: each trip's first and last scan, the scans either side of a
+	# setup change, and the scans tests and Tier-2 use.
+	(1652561811, "b4"), (1653171676, "b4"), (1653290425, "b4"),
+	(1666180225, "b5"), (1666763868, "b5"),
+	(1670325880, "b6_before_beam_refocus"), (1670377803, "b6_before_beam_refocus"),
+	(1670537991, "b6_between_refocus"),
+	(1670563526, "b6_after_refocus"), (1670804974, "b6_after_refocus"),
+	(1687283430, "b7_before_reseat"), (1687445435, "b7_before_reseat"),
+	(1687449247, "b7_after_reseat"), (1687581222, "b7_after_reseat"), (1687665956, "b7_after_reseat"),
+	(1687668230, "b7_new_scintillator"), (1687760485, "b7_new_scintillator"), (1687766272, "b7_new_scintillator"),
+	(1696505353, "b8"), (1696573090, "b8"), (1696838409, "b8"),
+	(1714600304, "b9"), (1714902053, "b9"),
+])
+def test_known_acquisitions_resolve_to_their_window(folder_timestamp, expected):
+	acquired = datetime.fromtimestamp(folder_timestamp, tz=timezone.utc)
+	assert load_detector_optics().window_at(acquired).id == expected
 
 
 def test_every_measured_record_carries_its_evidence_and_unmeasured_ones_a_reason():

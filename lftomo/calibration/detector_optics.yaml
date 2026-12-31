@@ -12,8 +12,8 @@ model: observed = c + (u - c) * (1 + k1 * r**2), r = |u - c| / 1000 px; u ideal,
 windows:
 - id: b4
   trip: B4 (May 2022)
-  valid_from: '2022-05-14T00:00:00Z'
-  valid_until: '2022-05-24T00:00:00Z'
+  valid_from: '2022-05-14T00:00:00-07:00'
+  valid_until: '2022-05-24T00:00:00-07:00'
   status: measured
   pixel_um: 0.5983
   pixel_um_uncertainty: 0.0012
@@ -41,12 +41,16 @@ windows:
     offset_yx: [1984.0, 16.0]
     uncertainty_px: 0.0
     method: acquisition crop setting
+  - scans: AAA388 (hardware crop 4464 x 3984)
+    offset_yx: [2096.0, 3504.0]
+    uncertainty_px: 0.0
+    method: hardware crop in the scan's A2_Hardware_Trigger_v1.3.6.py (dimm_1_1, dimm_2_1)
   notes: 'Centre weakly constrained: fixing it at the sensor centre or at B8''s fits almost as well (k1 4.4-4.5e-4). AAA588''s
     0/180 data put the horizontal centre near sensor x 5800.'
 - id: b5
   trip: B5 (October 2022)
-  valid_from: '2022-10-19T00:00:00Z'
-  valid_until: '2022-10-27T00:00:00Z'
+  valid_from: '2022-10-19T00:00:00-07:00'
+  valid_until: '2022-10-26T00:00:00-07:00'
   status: pixel_only
   pixel_um: 0.5962
   pixel_um_uncertainty: 0.0012
@@ -64,7 +68,7 @@ windows:
   notes: Chip width 0.5966 / 0.5958 um (x / y) and star spacing 0.5962 um agree.
 - id: b6_before_beam_refocus
   trip: B6 (December 2022)
-  valid_from: '2022-12-06T00:00:00Z'
+  valid_from: '2022-12-06T00:00:00-08:00'
   valid_until: '2022-12-08T20:59:36Z'
   status: unmeasured
   reason: 'The only phantom frames of this state (Dec 6, 26 keV focus stack) show two usable chip edges and an obscured
@@ -80,7 +84,7 @@ windows:
 - id: b6_after_refocus
   trip: B6 (December 2022)
   valid_from: '2022-12-09T05:04:40Z'
-  valid_until: '2022-12-13T00:00:00Z'
+  valid_until: '2022-12-12T00:00:00-08:00'
   status: pixel_only
   pixel_um: 0.599
   pixel_um_uncertainty: 0.002
@@ -94,7 +98,7 @@ windows:
     method: Face-on QRM-70119 frames, gain-corrected; Siemens-star centres by point symmetry; chip edges every 20 px; plumb-line
       fit of the radial model over all views; pixel from the chip width
     frames:
-    - Z:/gpfs/phenome/Berkeley/B6_2022_December/Setup/Phantom_20 keV/1670563526_f3937projs_Refocus
+    - Z:/gpfs/phenome/Berkeley/B6_2022_December/Setup/Phantom_20 keV/1670563526_f3937projs_Refocus/projections_140000us
     evidence:
     - recon/shared_findings/2026-12-29_ALS_B6_B7_B9_pixel_and_distortion.md
     - AAA523_work/scripts/pixel/{qrm_views,qrm_cands,qrm_fit,plumb,lattice}.py
@@ -103,7 +107,7 @@ windows:
     as the two routes compare on B7 and B9. Frames are 3-D TIFFs (1, 8742, 11648), 12-bit.
 - id: b7_before_reseat
   trip: B7 (June 2023)
-  valid_from: '2023-06-20T00:00:00Z'
+  valid_from: '2023-06-20T00:00:00-07:00'
   valid_until: '2023-06-22T15:54:07Z'
   status: measured
   pixel_um: 0.5964
@@ -155,7 +159,11 @@ windows:
       fit of the radial model over all views; pixel at the centre = 1634.2 um / undistorted star spacing (scale anchored
       on the chip's 100 um point grid)
     frames:
-    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV/1687449247_50projs_175000us_left_50stack_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV/1687451342_50projs_175000us_lefttop_50stack2_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV/1687451443_50projs_175000us_leftbottom_50stack_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV/1687451529_50projs_175000us_rightbottom_50stack_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/qrmphantom_post_reseat_20keV/1687451580_50projs_175000us_righttop_50stack_tiff
     evidence:
     - recon/shared_findings/2026-12-29_ALS_B6_B7_B9_pixel_and_distortion.md
     - AAA523_work/scripts/pixel/{qrm_views,qrm_cands,qrm_fit,plumb,lattice}.py
@@ -164,7 +172,7 @@ windows:
 - id: b7_new_scintillator
   trip: B7 (June 2023)
   valid_from: '2023-06-25T04:43:50Z'
-  valid_until: '2023-06-27T00:00:00Z'
+  valid_until: '2023-06-27T00:00:00-07:00'
   status: measured
   pixel_um: 0.5966
   pixel_um_uncertainty: 0.0012
@@ -183,7 +191,13 @@ windows:
       fit of the radial model over all views; pixel at the centre = 1634.2 um / undistorted star spacing (scale anchored
       on the chip's 100 um point grid)
     frames:
-    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV (NewScint_Refocus series, Jun 25)
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687668869_50projs_175000us_NewScint_Refocus_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687669230_50projs_175000us_NewScint_Refocus_TopRight_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687669619_50projs_175000us_NewScint_Refocus_TopLeft_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687669885_50projs_175000us_NewScint_Refocus_TopLeft_Shift_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687670374_50projs_175000us_NewScint_Refocus_TopRight_Shift_Rotate_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687670650_50projs_175000us_NewScint_Refocus_TopLeftActual_tiff
+    - Z:/gpfs/phenome/Berkeley/B7_2023_June/Setup/Phantom_20keV/1687671094_50projs_175000us_NewScint_Refocus_Moved_tiff
     evidence:
     - recon/shared_findings/2026-12-29_ALS_B6_B7_B9_pixel_and_distortion.md
     - AAA523_work/scripts/pixel/{qrm_views,qrm_cands,qrm_fit,plumb,lattice}.py
@@ -191,8 +205,8 @@ windows:
   notes: New scintillator, refocused; seven 50-frame views of Jun 25.
 - id: b8
   trip: B8 (October 2023)
-  valid_from: '2023-10-05T00:00:00Z'
-  valid_until: '2023-10-10T00:00:00Z'
+  valid_from: '2023-10-05T00:00:00-07:00'
+  valid_until: '2023-10-10T00:00:00-07:00'
   status: measured
   pixel_um: 0.5964
   pixel_um_uncertainty: 0.0012
@@ -230,7 +244,7 @@ windows:
 - id: b9
   trip: B9 (May 2024)
   valid_from: '2024-05-01T16:07:39Z'
-  valid_until: '2024-05-06T00:00:00Z'
+  valid_until: '2024-05-06T00:00:00-07:00'
   status: measured
   pixel_um: 0.5948
   pixel_um_uncertainty: 0.0012
@@ -249,7 +263,8 @@ windows:
       fit of the radial model over all views; pixel at the centre = 1634.2 um / undistorted star spacing (scale anchored
       on the chip's 100 um point grid)
     frames:
-    - Z:/gpfs/phenome/Berkeley/B9_2024_may/acquisition/Setup/focus_series_postwipe_5_14keV
+    - Z:/gpfs/phenome/Berkeley/B9_2024_may/acquisition/Setup/focus_series_postwipe_5_14keV/1714579659_100projs_300000usphantom_50mm_100stack_real_tiff
+    - Z:/gpfs/phenome/Berkeley/B9_2024_may/acquisition/Setup/focus_series_postwipe_5_14keV/1714584210_100projs_300000usphantom_50mm_100stack_scan_tiff
     evidence:
     - recon/shared_findings/2026-12-29_ALS_B6_B7_B9_pixel_and_distortion.md
     - AAA523_work/scripts/pixel/{qrm_views,qrm_cands,qrm_fit,plumb,lattice}.py
