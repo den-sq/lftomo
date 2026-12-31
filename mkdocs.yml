@@ -14,6 +14,7 @@ nav:
    - Recon-data runner: recon-data-runner.md
    - CUDA execution and storage: gpu-resident-development.md
    - Calibration bundles: calibration-bundles.md
+   - Detector optics: detector-optics.md
    - Candidate spaces: candidate-spaces.md
    - Stripe-chain invariant: stripe-chain-regression.md
    - Phase-operation audit: phase-chain-audit.md
