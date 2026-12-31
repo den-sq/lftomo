@@ -189,7 +189,7 @@ because the check covers the largest allowed overlap and reserves each role
 at its largest planned size. A run that would fit with a favorable thread
 order can therefore fail the capacity check.
 
-Every multi-window TIFF source sweep reads one window ahead on the run's
+Every multi-window TIFF or HDF5 source sweep reads one window ahead on the run's
 worker processes, including CPU sweeps and sweeps that reconstruct. An
 automatic-center prepass takes the prefetched window. The main pass reuses
 its rows and alone releases projections for the next window.
@@ -215,6 +215,13 @@ ones before releasing their buffers. Reads share the process pool with CPU
 Stages. A task's `worker_timeout_seconds` deadline includes time spent
 waiting behind other queued work.
 
+Each HDF5 worker opens the source read-only for its share of projections.
+Contiguous, uncompressed data in projection order goes straight to shared
+storage. For other layouts or compressed data, workers divide the existing
+32-projection scratch allowance. The consuming Stage checks calibration
+and adds any seeded noise to newly read rows once, then repeats the noisy
+edge samples into generated padding.
+
 For full-width projection-order Y sweeps, the HDF5 reader sizes its data
 sieve from the physical strip in one projection. Generated detector edges
 do not contribute. On contiguous, uncompressed input with file-range advice,
@@ -222,8 +229,9 @@ the reader releases consumed pages and asks the filesystem to cache the next
 window's strip during processing. It uses the next planned window, skips rows
 that will be reused in shared memory, and includes the forward bytes HDF5
 can read into its sieve. A short final window can require a full fresh strip.
-The sweep joins the advice thread before reading again and on exit. This
-uses reclaimable filesystem cache without allocating another raw window.
+The sweep joins the advice thread before issuing the next strip's advice
+and on exit. These hints use reclaimable filesystem cache alongside the
+managed read-ahead buffer.
 Theta sweeps retain their frame-based advice.
 
 `TomoWindow.packed_index` translates global source

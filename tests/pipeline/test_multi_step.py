@@ -204,7 +204,10 @@ def test_direction_changes_match_whole_and_charge_repeated_reads(tmp_path, direc
 	size = 6 * 13 * 15
 	assert [b["payload_bytes"] for b in report["boundaries"]] == [size * 8, size * 4, size * 4]
 	assert [b["estimated_read_bytes"] for b in report["boundaries"]] == [size * 8, size * 12, size * 4]
-	assert windowed.artifacts["shared_memory_check"]["planned"] == windowed.artifacts["measured_shared_memory_bytes"]
+	# The Theta sweep holds the following raw HDF5 window alongside the current one.
+	check = windowed.artifacts["shared_memory_check"]
+	assert check["overlap"] > 0
+	assert check["planned"] + check["overlap"] == windowed.artifacts["measured_shared_memory_bytes"]
 
 
 def _smooth(state):

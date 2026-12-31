@@ -589,10 +589,11 @@ def test_shared_memory_preflight_uses_window_plan_before_read_or_manager(
 	monkeypatch.setattr(runner_module.PipelineRunContext, "__enter__", stop_before_manager)
 
 	window_config = WindowConfig(rows=window_rows) if window_rows is not None else None
+	# A failed first check may retry without the second raw buffer.
 	if not fits:
 		with pytest.raises(MemoryError) as error:
 			run_reconstruction(pipeline_path, scan_path, window_config=window_config)
-		peak, = checked_peaks
+		peak = checked_peaks[-1]
 		assert peak > available
 		message = str(error.value)
 		assert f"planned peak {peak} bytes" in message
@@ -602,8 +603,10 @@ def test_shared_memory_preflight_uses_window_plan_before_read_or_manager(
 	else:
 		with pytest.raises(ReachedManager):
 			run_reconstruction(pipeline_path, scan_path, window_config=window_config)
-		peak, = checked_peaks
+		peak = checked_peaks[-1]
 		assert 0 < peak < available
+	if len(checked_peaks) > 1:
+		assert checked_peaks[0] > available and checked_peaks[0] > peak
 
 
 def test_shared_memory_preflight_does_not_assume_linux_mount_on_other_platforms(monkeypatch):
@@ -692,12 +695,17 @@ def test_shared_memory_preflight_names_overlapping_windows_and_intermediates_on_
 
 	# One sweep of row windows: the next window allocates while one reconstructs.
 	(peak,), _ = preflight(_NEGATIVE_LOG, tmp_path, 2**62)
-	_, error = preflight(_NEGATIVE_LOG, tmp_path, peak - 1)
+	(first, minimum), outcome = preflight(_NEGATIVE_LOG, tmp_path, peak - 1)
+	assert isinstance(outcome, ReachedManager)
+	assert first == peak and minimum < peak
+	_, error = preflight(_NEGATIVE_LOG, tmp_path, minimum - 1)
 	assert isinstance(error, MemoryError)
 	parts = _peak_parts(str(error))
 	assert parts.keys() == {"planned", "overlap"}
-	assert parts["planned"] + parts["overlap"] == peak
+	assert parts["planned"] + parts["overlap"] == minimum
 
+	# Isolate the intermediate cost from the optional extra buffer.
+	monkeypatch.setattr(runner_module, "_reads_ahead", lambda *args: ())
 	# Two candidates whose phase sweep publishes intermediates, both retained.
 	# The root on /dev/shm is never created: planning stops before the manager.
 	elsewhere = tmp_path / "intermediates"
@@ -982,7 +990,8 @@ def test_shared_memory_preflight_covers_the_buffers_of_overlapping_windows(
 	peak, = peaks
 	measured = result.artifacts["measured_shared_memory_bytes"]
 	assert measured <= peak
-	room["available"] = peak - 1
+	# Below even the sequential plan neither the full nor the fallback sweep can run.
+	room["available"] = result.artifacts["shared_memory_check"]["planned"] - 1
 	with pytest.raises(MemoryError) as error:
 		run_reconstruction(
 			pipeline, directional_scan, tmp_path / "again", window_config=WindowConfig(rows=4),
@@ -1537,6 +1546,7 @@ def test_shared_memory_preflight_counts_the_window_read_ahead(
 
 
 @pytest.mark.system
+@pytest.mark.parametrize("source", ["tiff_stack", "hdf5_dxchange"])
 @pytest.mark.parametrize("device, rows, center, padded", [
 	("cpu", 4, False, True),
 	("cpu", 3, True, True),
@@ -1544,7 +1554,7 @@ def test_shared_memory_preflight_counts_the_window_read_ahead(
 	("cuda", 3, False, True),
 ])
 def test_read_ahead_matches_serial_reconstruction(
-	tmp_path, monkeypatch, tiff_stack_scan, device, rows, center, padded,
+	tmp_path, monkeypatch, tiff_stack_scan, directional_scan, source, device, rows, center, padded,  # noqa: F811
 ):
 	"""Compare the same windows with and without early reads, including a shorter last window."""
 
@@ -1557,8 +1567,9 @@ def test_read_ahead_matches_serial_reconstruction(
 		pytest.importorskip("cupy")
 		# More than two batches exercise a refill while the span still reads later projections.
 		monkeypatch.setattr(execution, "_CUDA_BATCH_BYTES", 1)
+	scan = tiff_stack_scan if source == "tiff_stack" else directional_scan
 	stages = [
-		{"kind": "read", "algorithm": "tiff_stack"},
+		{"kind": "read", "algorithm": source},
 		{"kind": "normalize", "algorithm": "weighted", "params": {"device": device}},
 		_SLOPE_PAGANIN if padded else _NEGATIVE_LOG,
 	]
@@ -1576,7 +1587,7 @@ def test_read_ahead_matches_serial_reconstruction(
 
 	def run(output):
 		result, = run_reconstruction(
-			pipeline, tiff_stack_scan, output, backend=Backend(name="numpy", supports_gpu=device == "cuda"),
+			pipeline, scan, output, backend=Backend(name="numpy", supports_gpu=device == "cuda"),
 			window_config=WindowConfig(rows=rows),
 		)
 		peak = result.artifacts["shared_memory_check"]["total"]
@@ -1596,6 +1607,39 @@ def _record_window_events(events):
 	def observe(phase, index, stage, error, source_window):
 		events.append((phase, stage.name, source_window.pos.Theta))
 	return observe
+
+
+@pytest.mark.system
+def test_hdf5_read_ahead_reports_a_missing_external_file_in_its_own_window(
+	tmp_path, directional_scan,  # noqa: F811
+):
+	"""The last five frames are offline. A worker can still read the first two windows."""
+
+	from lftomo.pipeline import WindowConfig
+
+	with h5py.File(tmp_path / "scan.h5", "r+") as handle:
+		data = handle["exchange/data"][...]
+		del handle["exchange/data"]
+		first = tmp_path / "first.raw"
+		data[:8].tofile(first)
+		handle.create_dataset("exchange/data", shape=data.shape, dtype=data.dtype, external=[
+			(str(first), 0, data[:8].nbytes), (str(tmp_path / "missing.raw"), 0, data[8:].nbytes),
+		])
+
+	pipeline = tmp_path / "pipeline.yaml"
+	write_yaml(pipeline, {"process_workers": 2, "pipeline": [
+		{"kind": "read", "algorithm": "hdf5_dxchange"},
+		{"kind": "normalize", "algorithm": "weighted"},
+		_NEGATIVE_LOG,
+	]})
+	events = []
+	with pytest.raises(OSError, match="external"):
+		run_reconstruction(
+			pipeline, directional_scan, stage_observer=_record_window_events(events),
+			window_config=WindowConfig(theta=4, axis="Theta"),
+		)
+	assert [start for phase, name, start in events if phase == "completed" and name == "phase.negative_log"] == [0, 4]
+	assert events[-1] == ("failed", "read.hdf5_dxchange", 8)
 
 
 @pytest.mark.system
