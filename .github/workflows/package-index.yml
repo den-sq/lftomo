@@ -48,6 +48,7 @@ jobs:
                   git add -A docs/simple
                   if git diff --cached --quiet; then
                       echo "Package index unchanged"
+                      echo "unchanged=true" >> "$GITHUB_OUTPUT"
                   else
                       git -c user.name="github-actions[bot]" \
                           -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
@@ -57,35 +58,53 @@ jobs:
                   echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
             - name: Build Pages and wait for the index commit
+              shell: python
               env:
                   GH_TOKEN: ${{ github.token }}
                   SHA: ${{ steps.push.outputs.sha }}
+                  UNCHANGED: ${{ steps.push.outputs.unchanged }}
               run: |
-                  latest() {
-                      gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
-                          --jq '"\(.created_at) \(.status) \(.commit)"'
-                  }
-                  read -r before status commit < <(latest)
-                  if [ "$commit" = "$SHA" ] && [ "$status" = built ]; then
-                      echo "Pages already built ${SHA}"
-                      exit 0
-                  fi
-                  gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" > /dev/null
-                  for attempt in $(seq 60); do
-                      sleep 10
-                      read -r created status commit < <(latest)
-                      if [ "$commit" = "$SHA" ] && [[ "$created" > "$before" ]]; then
-                          case "$status" in
-                              built)
-                                  echo "Pages built ${SHA}"
-                                  exit 0
-                                  ;;
-                              errored)
-                                  gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" --jq '.error.message'
-                                  exit 1
-                                  ;;
-                          esac
-                      fi
-                  done
-                  echo "Pages build of ${SHA} did not finish within 10 minutes"
-                  exit 1
+                  import json
+                  import os
+                  import subprocess
+                  import time
+
+                  sha = os.environ["SHA"]
+                  endpoint = f"repos/{os.environ['GITHUB_REPOSITORY']}/pages/builds"
+                  pushed = os.environ["UNCHANGED"] != "true"
+                  prior_builds = set()
+                  allow_late_push = False
+                  # Check immediately, then every ten seconds for ten minutes.
+                  for attempt in range(61):
+                      if attempt:
+                          time.sleep(10)
+                      pages = json.loads(subprocess.check_output([
+                          "gh", "api", "--paginate", "--slurp", f"{endpoint}?per_page=100",
+                      ]))
+                      builds = [b for page in pages for b in page if b["commit"] == sha]
+                      if any(b["status"] == "built" for b in builds):
+                          print(f"Pages built {sha}")
+                          break
+                      active = any(b["status"] != "errored" for b in builds)
+                      # The token push's build can still look active before it fails.
+                      if attempt == 0 and (pushed or not active):
+                          prior_builds = {b["url"] for b in builds}
+                          allow_late_push = pushed and not prior_builds
+                          subprocess.run(["gh", "api", "-X", "POST", "--silent", endpoint], check=True)
+                          continue
+
+                      if active:
+                          continue
+                      # The push's failure can appear after the POST. Give the
+                      # requested build one more poll to show up beside it.
+                      if allow_late_push and len(builds) == 1:
+                          allow_late_push = False
+                          continue
+                      failures = [
+                          f"{b['url']}: {b['error']['message']}" for b in builds
+                          if b["url"] not in prior_builds
+                      ]
+                      if failures:
+                          raise SystemExit(f"Pages build of {sha} failed\n" + "\n".join(failures))
+                  else:
+                      raise SystemExit(f"Pages build of {sha} did not finish within 10 minutes")
