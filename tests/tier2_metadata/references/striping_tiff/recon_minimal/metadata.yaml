@@ -21,11 +21,13 @@ input:
   recovered_variant: thresholded_with_restored_raw_endpoints
   recovered_projections: 3937
   recovered_input_note: >-
-    The restored physical-drive copy contains the later thresholded 3,935-frame
-    interior plus the first and last frames copied byte-for-byte from the
-    surviving raw acquisition. Thresholding required two-sided temporal
-    neighbors and therefore produced no endpoint outputs. The historical
-    output remains authoritative and must not be refreshed.
+    The restored physical-drive copy is not byte-identical to the original
+    input directory: it contains the later thresholded 3,935-frame interior
+    plus the first and last frames copied byte-for-byte from the surviving raw
+    acquisition. Thresholding required two-sided temporal neighbors and
+    therefore produced no endpoint outputs. An exact producer rerun requires
+    the original 3,937 projection files. The historical output remains
+    authoritative and must not be refreshed.
   shape: [3000, 11648]
   dtype: uint16
   flats:
